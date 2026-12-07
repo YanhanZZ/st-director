@@ -47,6 +47,9 @@ def skip_reason(
     retry_failed: bool,
 ) -> str | None:
     """返回跳过原因；None 表示这条值得抽取。"""
+    safety = (record.get("signals") or {}).get("safety") or {}
+    if safety.get("triggered"):
+        return "安全事件（不写入记忆库）"
     if record.get("error"):
         return "上游出错"
     status = (record.get("upstream") or {}).get("status")

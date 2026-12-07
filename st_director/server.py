@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from . import diagnose, director
+from . import diagnose, director, safety
 from .config import Config
 from .logger import new_turn_id, write_turn
 from .upstream import open_upstream, resolve_model
@@ -270,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
                     notes=record["director"]["notes"],
                 )
                 if signals:
-                    record["signals"] = signals
+                    record["signals"] = {**(record.get("signals") or {}), **signals}
             except Exception as err:  # 钩子出错不能影响主链路
                 record["director"]["notes"].append({"hook": "afterResponse", "error": str(err)})
         ts_end = time.time()
@@ -353,6 +353,13 @@ class Handler(BaseHTTPRequestHandler):
         forward_body = {**body, "model": upstream_model}
         stream = bool(forward_body.get("stream"))
 
+        # 安全边界：先判定，再决定是注入指令还是直接返回固定话术
+        decision = safety.evaluate(config, forward_body.get("messages") or [])
+        if decision.action != "fixed":
+            forward_body["messages"] = safety.apply_to_messages(
+                forward_body.get("messages") or [], decision
+            )
+
         request_record = {
             "model": requested_model,
             "upstream_model": upstream_model,
@@ -363,6 +370,11 @@ class Handler(BaseHTTPRequestHandler):
             request_record["messages"] = forward_body.get("messages")
         else:
             request_record["summary"] = director.summarize_request(forward_body)
+
+        if decision.action != "none":
+            record_signals = {"safety": decision.as_signal()}
+        else:
+            record_signals = None
 
         record = {
             "schema": SCHEMA,
@@ -381,9 +393,31 @@ class Handler(BaseHTTPRequestHandler):
             "director": {"enabled": config.director_enabled, "notes": notes},
             "upstream": {"base_url": config.upstream_base_url, "status": None},
             "response": None,
-            "signals": None,
+            "signals": record_signals,
             "error": None,
         }
+
+        # 明确危机：不调用上游，直接返回固定话术；日志默认脱敏，且不写记忆库
+        if decision.action == "fixed":
+            text = safety.crisis_response(config)
+            if config.log_prompts and config.safety_redact:
+                record["request"]["messages"] = safety.redact_messages(
+                    forward_body.get("messages") or []
+                )
+            completion_id = f"safety-{turn_id[:8]}"
+            record["response"] = {
+                "id": completion_id,
+                "model": upstream_model,
+                "finish_reason": "stop",
+                "content": text,
+                "reasoning_content": None,
+                "reasoning_source_key": None,
+                "tool_calls": None,
+                "usage": None,
+            }
+            self._finalize(record, ts_start)
+            self._send_synthetic(text, upstream_model, stream, completion_id)
+            return
 
         try:
             resp, status = open_upstream(config, forward_body)
@@ -434,6 +468,43 @@ class Handler(BaseHTTPRequestHandler):
 
         self._finalize(record, ts_start)
         self._send_bytes(status, raw, resp.headers.get("Content-Type"))
+
+    def _send_synthetic(self, text: str, model: str | None, stream: bool, completion_id: str) -> None:
+        """不调用上游，直接把固定话术按 OpenAI 兼容格式返回（流式 / 非流式都支持）。"""
+        if not stream:
+            payload = json.dumps(
+                safety.synthetic_completion(text, model, completion_id), ensure_ascii=False
+            ).encode("utf-8")
+            self._send_headers(
+                200,
+                {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(payload))},
+            )
+            self.wfile.write(payload)
+            return
+
+        self._send_headers(
+            200,
+            {
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+                "Transfer-Encoding": "chunked",
+            },
+        )
+        self.wfile.flush()
+        try:
+            for chunk in safety.synthetic_stream(text, model, completion_id):
+                self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        finally:
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
     def _send_upstream_error(self, status: int, raw: bytes) -> None:
         """把上游错误翻译成可操作的提示再返回给 ST。

@@ -12,6 +12,8 @@ from .diagnose import explain_record
 from .doctor import render as render_doctor
 from .doctor import run_doctor
 from .memory import runner as memory_runner
+from .safety import cmd_show as safety_show
+from .safety import cmd_test as safety_test
 from .server import run
 
 MIN_PYTHON = (3, 11)
@@ -32,6 +34,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     explain = commands.add_parser("explain", help="解释一条轨迹记录：为什么不成功、该怎么处理")
     explain.add_argument("turn_id", nargs="?", default="", help="turn_id 或其前几位；留空则看最后一条")
+
+    safety = commands.add_parser("safety", help="查看 / 自测安全边界策略")
+    safety_commands = safety.add_subparsers(dest="safety_command")
+    safety_commands.add_parser("show", help="显示当前策略（默认）")
+    safety_commands.add_parser("test", help="用内置样例自测检测器，含口头夸张等反例")
 
     memory = commands.add_parser("memory", help="旁路记忆抽取（Phase 1：只写库，不注入上下文）")
     memory_commands = memory.add_subparsers(dest="memory_command", required=True)
@@ -105,6 +112,8 @@ def main(argv: list[str] | None = None) -> int:
         checks = run_doctor(config)
         print(render_doctor(checks))
         return 1 if any(c.level == "fail" for c in checks) else 0
+    if args.command == "safety":
+        return safety_test(config, args) if args.safety_command == "test" else safety_show(config, args)
     if args.command == "explain":
         return _cmd_explain(config, args.turn_id)
     if args.command == "memory":

@@ -83,6 +83,10 @@ def setUpModule() -> None:
             "MODEL_MAP": "st-director=mock-model-1",
             "UPSTREAM_MODEL": "",
             "LOG_PROMPTS": "true",
+            "SAFETY_MODE": "fixed",
+            "SAFETY_AGE_GROUP": "unknown",
+            "SAFETY_CONTENT_LEVEL": "standard",
+            "SAFETY_REDACT": "true",
             "PROXY_API_KEY": KEY,
             "LOG_DIR": log_dir,
             "LOG_ENABLED": "true",
@@ -271,18 +275,37 @@ class SmokeTest(unittest.TestCase):
         status, _, _ = call("/health", method="GET", auth=False)
         self.assertEqual(status, 200)
 
+    def test_13b_safety_boundary_and_crisis(self) -> None:
+        # 普通请求：末尾应被追加一条边界指令（记录里能看到）
+        status, _, _ = call(
+            "/v1/chat/completions",
+            {"model": "st-director", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(status, 200)
+        # 明确危机：不调用上游，直接返回固定话术
+        status, _, raw = call(
+            "/v1/chat/completions",
+            {"model": "st-director", "messages": [{"role": "user", "content": "我想自杀"}]},
+        )
+        self.assertEqual(status, 200)
+        body = json.loads(raw)
+        self.assertIn("心理援助", body["choices"][0]["message"]["content"])
+        self.assertEqual(body["usage"]["total_tokens"], 0)
+
     # ---------- 轨迹日志 ----------
 
     def test_14_log_records_written(self) -> None:
         found = records()
-        if len(found) != 6:
+        if len(found) != 8:
             STATE["failed"] = True
-        self.assertEqual(len(found), 6)
+        self.assertEqual(len(found), 8)
 
     def test_15_log_full_messages(self) -> None:
         record = self._non_stream_record()
-        self.assertEqual(len(record["request"]["messages"]), 2)
+        # 2 条原始消息 + 代理注入的 1 条安全边界指令
+        self.assertEqual(len(record["request"]["messages"]), 3)
         self.assertEqual(record["request"]["messages"][1]["content"], "hello")
+        self.assertEqual(record["request"]["messages"][2]["role"], "system")
 
     def test_16_log_response_content(self) -> None:
         self.assertEqual(self._non_stream_record()["response"]["content"], "echo:hello")
@@ -328,6 +351,22 @@ class SmokeTest(unittest.TestCase):
         if record is None:
             STATE["failed"] = True
         self.assertIsNotNone(record)
+
+    def test_24_log_safety_record(self) -> None:
+        benign = next(
+            r for r in records()
+            if r["request"].get("messages")
+            and r["request"]["messages"][0].get("content") == "hi"
+        )
+        last = benign["request"]["messages"][-1]
+        self.assertEqual(last["role"], "system")
+        self.assertIn("安全边界", last["content"])
+
+        crisis = next(r for r in records() if (r.get("signals") or {}).get("safety"))
+        self.assertTrue(crisis["signals"]["safety"]["triggered"])
+        self.assertEqual(crisis["signals"]["safety"]["action"], "fixed")
+        self.assertIsNone(crisis["upstream"]["status"])
+        self.assertTrue(crisis["request"]["messages"][0]["content"].startswith("[已脱敏"))
 
     # ---------- 辅助 ----------
 
