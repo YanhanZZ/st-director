@@ -240,8 +240,11 @@ class SmokeTest(unittest.TestCase):
             "/v1/chat/completions",
             {"model": "mock-fail", "messages": [{"role": "user", "content": "x"}]},
         )
+        error = json.loads(raw)["error"]
         self.assertEqual(status, 500)
-        self.assertIn("mock upstream failure", json.loads(raw)["error"]["message"])
+        # message 给 ST 看，是可操作的提示；上游原话保留在 upstream_message
+        self.assertIn("上游自己出错了", error["message"])
+        self.assertIn("mock upstream failure", error["upstream_message"])
 
     def test_12_unknown_route(self) -> None:
         status, _, _ = call("/v1/nope", {})
