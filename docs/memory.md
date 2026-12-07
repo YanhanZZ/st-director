@@ -34,6 +34,28 @@ MEMORY_MODEL=            # 留空则复用 MODEL_IDS 第一个；抽取建议用
 MEMORY_REASONING_EFFORT=none
 ```
 
+## 后台自动抽取
+
+代理内置一个 worker：`MEMORY_AUTO=true`（默认）时，**对话空闲时**自动把新的轨迹记录抽成记忆。
+
+- **只在没有对话请求在飞的时候抽取**。本地 Ollama 只有一个 GPU，抽取请求和主对话会互相排队；
+  空闲判断基本避免了拖慢用户的下一句话。
+- **游标只读新增日志**，不会每次轮询都重扫全量。
+- **失败的轮次进待重试队列**，每轮重试直到成功或达到 `MEMORY_MAX_ATTEMPTS`（默认 3）。
+  游标读过就前进，所以不单独维护队列的话 `retry_failed` 形同虚设。
+- 抽到东西时代理会在 stderr 打一行：`[memory] 抽取 1 轮：事实 +3，事件 +1，冲突 0`。
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `MEMORY_AUTO` | `true` | 关掉后要手动跑 `memory extract` |
+| `MEMORY_POLL_SECONDS` | `20` | 轮询间隔 |
+| `MEMORY_BATCH` | `2` | 每轮最多抽几轮对话 |
+| `MEMORY_MAX_ATTEMPTS` | `3` | 单轮失败后最多重试几次 |
+| `MEMORY_DB` | `data/memory.sqlite3` | 记忆库位置 |
+| `MEMORY_MODEL` | 空 | 抽取用的模型，留空复用 `MODEL_IDS` 第一个 |
+
+触发安全事件的轮次不会进记忆库（见 [safety.md](safety.md)）。
+
 ## 数据模型
 
 | 表 | 内容 |

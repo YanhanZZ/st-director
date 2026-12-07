@@ -49,12 +49,17 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 跑自带测试（不需要外网、不需要 key）：
 
 ```bash
-/Users/yanhan/anaconda3/bin/python -m unittest tests.test_smoke tests.test_memory -v
+/Users/yanhan/anaconda3/bin/python -m unittest tests.test_smoke tests.test_memory tests.test_diagnose tests.test_doctor tests.test_safety -v
 ```
 
-- `tests.test_smoke`（23 项）：起一个本地假上游，跑非流式 / SSE 流式 / `tool_calls` 分片拼接 /
-  鉴权 / CORS / 上游错误透传 / 客户端中断 / 日志完整性
-- `tests.test_memory`（34 项）：提示词解析、容错、记忆库去重与冲突、幂等、过滤规则，全部用 stub LLM
+142 项，全部不联网（需要本地端口的用假上游）：
+
+- `test_smoke`（25）：非流式 / SSE / `tool_calls` 分片拼接 / 鉴权 / CORS / 上游错误透传 /
+  客户端中断 / 安全边界端到端 / 日志完整性
+- `test_memory`（46）：提示词解析、容错、记忆库去重与冲突、幂等、过滤规则、游标、worker 重试
+- `test_diagnose`（18）：错误分类与记录解释
+- `test_doctor`（29）：各项自检的判定
+- `test_safety`（24）：检测器（含反例）、注入顺序、合成响应、脱敏、记忆库跳过
 
 ## 接口
 
@@ -103,13 +108,48 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 st_director/server.py     HTTP 服务、路由、CORS、SSE 透传与拼装
 st_director/upstream.py   转发到真实模型服务、模型名映射
 st_director/director.py   Director 钩子（before_request / after_response），当前为空
-st_director/memory/       Phase 1 旁路记忆抽取（store / extract / runner）
+st_director/diagnose.py   把上游错误和异常响应翻译成可操作的提示
+st_director/doctor.py     自检：上游、模型、上下文长度、思考模型、落盘、策略
+st_director/safety.py     安全边界：危机检测、年龄门槛、内容边界
+st_director/memory/       Phase 1 旁路记忆抽取（store / extract / runner / worker）
 st_director/logger.py     JSONL 轨迹日志
 st_director/config.py     环境变量 + .env
 st_director/cli.py        命令行入口
 tests/                    假上游 + 冒烟测试（unittest）
 tools/preflight_st_shape.py  用 ST 形状的请求预检上游兼容性
 docs/                     接入说明、日志 schema、整体架构
+```
+
+## 命令
+
+| 命令 | 作用 |
+|---|---|
+| `st-director` / `serve` | 启动代理（默认） |
+| `st-director check` | 打印解析后的配置 |
+| `st-director doctor` | 自检：上游通不通、模型在不在、上下文多大、是不是思考模型、策略是否偏弱 |
+| `st-director explain [turn_id]` | 解释一条轨迹记录：为什么不成功、该怎么处理 |
+| `st-director safety` / `safety test` | 查看安全策略 / 用内置样例自测检测器 |
+| `st-director memory extract/list/conflicts/stats` | 记忆抽取与查看 |
+
+## 诊断与自检
+
+ST 只会显示「API 错误」。代理把上游错误翻译成可操作的提示再返回给它（原错误留在
+`upstream_message` 和日志里），`explain` 还能逐条解释：正文为空、回复被截断、
+上下文被截断、安全事件等。
+
+```bash
+python -m st_director doctor          # 装完先跑这个
+python -m st_director explain         # 看最后一条记录为什么不成功
+```
+
+## 安全边界
+
+陪伴场景的红线：危机检测（明确表达返回固定话术、不调用上游；模糊表达只注入关怀指令）、
+年龄门槛、内容边界档位。触发时日志脱敏，且该轮不写入记忆库。详见 [docs/safety.md](docs/safety.md)。
+
+```bash
+python -m st_director safety          # 看当前策略
+python -m st_director safety test     # 12 个样例自测，含「累死了」「想死你了」等反例
 ```
 
 ## 记忆抽取（Phase 1）
@@ -157,6 +197,10 @@ python tools/preflight_st_shape.py --skip long_prompt_40k --json report.json
 - ST 的 swipe（重答）选择、用户编辑/删除消息这些**用户反馈信号还没采集**，
   而它们是后面做偏好学习最值钱的数据。采集方式见 `docs/architecture.md` 的待办。
 - 日志含完整对话内容。`logs/` 已进 `.gitignore`；不想落盘 prompt 就设 `LOG_PROMPTS=false`。
+- 安全边界只在**输入侧**检测，模型回复没有审核；检测靠关键词和正则，抓不住隐喻和反话。
+  上线前请核对危机话术里的热线号码（可用 `SAFETY_CRISIS_RESPONSE` 覆盖）。
+- SillyTavern 是 AGPL-3.0。本项目是独立进程、不含 ST 代码，所以用 MIT；
+  但如果以后写 ST 扩展，那部分要按 AGPL 处理。
 
 ## 下一步
 
