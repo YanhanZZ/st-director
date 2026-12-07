@@ -130,6 +130,47 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(len(note["open_loops"]), 1)
 
 
+class DedupeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = MemoryStore(Path(self.tmp.name) / "memory.sqlite3")
+        self.addCleanup(self.store.close)
+
+    def test_near_duplicate_facts_are_injected_once(self):
+        # 措辞略不同的同一件事
+        for statement in ("用户正在完成这个项目整合", "用户正在完成项目整合", "用户提到要完成项目整合"):
+            self.store.add_facts(
+                "t", ts(1),
+                [{"kind": "user_fact", "subject": "用户", "predicate": statement[2:6], "object": "项目整合",
+                  "statement": statement, "confidence": 0.9}],
+            )
+        selection = select(self.store, "项目整合", now=NOW, core_facts=5, profile_predicates=())
+        texts = [pick.text for pick in selection.core] + [pick.text for pick in selection.relevant]
+        self.assertEqual(len(texts), 1, f"应该只注入一条，实际 {texts}")
+
+    def test_distinct_facts_are_kept(self):
+        for statement in ("用户是插画师", "用户住在杭州"):
+            self.store.add_facts(
+                "t", ts(1),
+                [{"kind": "user_fact", "subject": "用户", "predicate": statement[2:4], "object": statement[-3:],
+                  "statement": statement, "confidence": 0.9}],
+            )
+        selection = select(self.store, "你好", now=NOW, core_facts=5, profile_predicates=())
+        self.assertEqual(len(selection.core), 2)
+
+    def test_fact_duplicating_an_open_loop_is_dropped(self):
+        self.store.add_open_loops("t", ts(1), [{"subject": "用户", "intent": "完成项目整合"}])
+        self.store.add_facts(
+            "t", ts(1),
+            [{"kind": "user_fact", "subject": "用户", "predicate": "正在完成", "object": "项目整合",
+              "statement": "用户正在完成项目整合", "confidence": 0.9}],
+        )
+        selection = select(self.store, "项目整合", now=NOW, core_facts=5, profile_predicates=())
+        self.assertEqual(len(selection.open_loops), 1)
+        self.assertEqual(len(selection.core) + len(selection.relevant), 0)
+
+
 class RenderTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

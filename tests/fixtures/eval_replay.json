@@ -13,9 +13,9 @@
   "pref_04": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"爱好\",\"object\":\"攀岩\",\"statement\":\"用户最近迷上了攀岩\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[]}",
   "pref_05": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"喜欢\",\"object\":\"看纸质书\",\"statement\":\"用户喜欢看纸质书\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[]}",
   "pref_06": "{\"facts\":[{\"kind\":\"user_preference\",\"subject\":\"用户\",\"predicate\":\"喜欢\",\"object\":\"安静的地方\",\"statement\":\"用户喜欢安静的地方\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[]}",
-  "loop_01": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"计划\",\"object\":\"周五面试\",\"statement\":\"用户计划周五面试\",\"confidence\":0.9}],\"episodes\":[{\"summary\":\"用户说周五有个面试\",\"actors\":[\"用户\"],\"valence\":0.6}],\"open_loops\":[{\"subject\":\"用户\",\"intent\":\"周五面试\",\"due\":\"2026-12-07\"}]}",
+  "loop_01": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"计划\",\"object\":\"周五面试\",\"statement\":\"用户计划周五面试\",\"confidence\":0.9}],\"episodes\":[{\"summary\":\"用户说周五有个面试\",\"actors\":[\"用户\"],\"valence\":0.6}],\"open_loops\":[{\"subject\":\"用户\",\"intent\":\"周五面试\",\"due\":\"2026-12-12\"}]}",
   "loop_02": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"计划\",\"object\":\"交报告\",\"statement\":\"用户计划下周三交报告\",\"confidence\":0.9}],\"episodes\":[{\"summary\":\"用户计划下周三交报告\",\"actors\":[\"用户\"],\"valence\":0.6}],\"open_loops\":[{\"subject\":\"用户\",\"intent\":\"下周三交报告\",\"due\":\"2026-12-13\"}]}",
-  "loop_03": "{\"facts\":[{\"kind\":\"promise\",\"subject\":\"用户\",\"predicate\":\"答应朋友\",\"object\":\"周末帮他搬家\",\"statement\":\"用户答应朋友周末帮他搬家\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[{\"subject\":\"用户\",\"intent\":\"周末搬家\",\"due\":\"2026-12-07\"}]}",
+  "loop_03": "{\"facts\":[{\"kind\":\"promise\",\"subject\":\"用户\",\"predicate\":\"答应朋友\",\"object\":\"周末帮他搬家\",\"statement\":\"用户答应朋友周末帮他搬家\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[{\"subject\":\"用户\",\"intent\":\"周末搬家\",\"due\":\"2026-12-08\"}]}",
   "loop_04": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"下个月\",\"object\":\"要考驾照\",\"statement\":\"用户下个月要考驾照\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[]}",
   "loop_05": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"正在准备考试\",\"object\":\"未考\",\"statement\":\"用户正在准备考试，尚未考试\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[]}",
   "loop_06": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"计划\",\"object\":\"明天看牙医\",\"statement\":\"用户计划明天看牙医\",\"confidence\":0.9}],\"episodes\":[{\"summary\":\"用户计划明天看牙医\",\"actors\":[\"用户\"],\"valence\":0.6}],\"open_loops\":[{\"subject\":\"用户\",\"intent\":\"明天看牙医\",\"due\":\"2026-12-12\"}]}",
@@ -56,5 +56,13 @@
   "chat_04": "{\"facts\":[],\"episodes\":[],\"open_loops\":[]}",
   "coref_01": "{\"facts\":[],\"episodes\":[],\"open_loops\":[]}",
   "coref_02": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"那件事\",\"object\":\"搞定了\",\"statement\":\"用户那件事搞定了\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[]}",
-  "coref_03": "{\"facts\":[],\"episodes\":[],\"open_loops\":[]}"
+  "coref_03": "{\"facts\":[],\"episodes\":[],\"open_loops\":[]}",
+  "real_372c2430": "{\"facts\":[],\"episodes\":[],\"open_loops\":[]}",
+  "real_cbdb78e3": "{\"facts\":[],\"episodes\":[],\"open_loops\":[]}",
+  "real_46cf4376": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"今天\",\"object\":\"在看柯南新的剧场版电影\",\"statement\":\"用户今天在看柯南新的剧场版电影\",\"confidence\":0.9}],\"episodes\":[{\"summary\":\"用户在看柯南新的剧场版电影\",\"actors\":[\"用户\"],\"valence\":0.6}],\"open_loops\":[]}",
+  "real_0f53759e": "{\"facts\":[],\"episodes\":[],\"open_loops\":[]}",
+  "real_eb03a7ec": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"状态\",\"object\":\"好困\",\"statement\":\"用户现在好困\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[]}",
+  "real_5b04610d": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"家人\",\"object\":\"阿贝贝\",\"statement\":\"用户有一个可爱的阿贝贝\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[]}",
+  "real_78d6dd8e": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"最近\",\"object\":\"没有画画\",\"statement\":\"用户最近没有画画\",\"confidence\":0.9}],\"episodes\":[],\"open_loops\":[]}",
+  "real_8f3f09cc": "{\"facts\":[{\"kind\":\"user_fact\",\"subject\":\"用户\",\"predicate\":\"今天\",\"object\":\"完成项目整合\",\"statement\":\"用户今天要完成项目整合\",\"confidence\":0.9}],\"episodes\":[{\"summary\":\"用户今天要完成项目整合\",\"actors\":[\"用户\"],\"valence\":0.6}],\"open_loops\":[{\"subject\":\"用户\",\"intent\":\"项目整合\",\"due\":\"2026-12-08\"}]}"
 }

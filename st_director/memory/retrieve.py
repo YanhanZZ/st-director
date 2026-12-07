@@ -90,6 +90,7 @@ class Pick:
     turn_ts: str
     parts: dict = field(default_factory=dict)
     due: str | None = None
+    key: tuple | None = None  # 事实的 (kind, subject, object)，用来抓「同一件事不同措辞」
 
 
 @dataclass
@@ -113,6 +114,52 @@ class Selection:
             "relevant": [p.id for p in self.relevant],
             "episodes": [p.id for p in self.episodes],
         }
+
+
+DEDUPE_THRESHOLD = 0.8
+
+
+def _is_duplicate(pick: Pick, other: Pick) -> bool:
+    """两条是不是在说同一件事。
+
+    三种判据，从强到弱：
+    1. (kind, subject, object) 完全相同——抽取器对同一件事换了谓语措辞
+    2. 语句的二元组重合度 ≥ 0.8
+    3. 一条是未闭合事件、另一条是事实，且事实的 object 出现在事件描述里
+       （「完成项目整合」和「用户正在完成项目整合」是同一件事）
+    """
+    if pick.key is not None and other.key is not None and pick.key == other.key:
+        return True
+    if relevance(pick.text, other.text) >= DEDUPE_THRESHOLD:
+        return True
+    if pick.key is not None and other.kind == "open_loop":
+        obj = str(pick.key[2] or "")
+        if obj and (obj in other.text or other.text in obj or other.text in pick.text):
+            return True
+    if other.key is not None and pick.kind == "open_loop":
+        obj = str(other.key[2] or "")
+        if obj and (obj in pick.text or pick.text in obj or pick.text in other.text):
+            return True
+    return False
+
+
+def _dedupe(candidates: list[Pick], kept: list[Pick], limit: int) -> list[Pick]:
+    """丢掉和已选内容说的是同一件事的条目。
+
+    抽取器对同一件事会给出措辞略有不同的几条（「用户正在完成这个项目整合」/
+    「用户提到要完成项目整合」），入库时按 (kind, subject, predicate, object) 去重挡不住，
+    结果同一条事实被注入三遍——既浪费预算，也让模型更容易照着啰嗦。
+    """
+    chosen = list(kept)
+    result: list[Pick] = []
+    for pick in candidates:
+        if any(_is_duplicate(pick, other) for other in chosen):
+            continue
+        chosen.append(pick)
+        result.append(pick)
+        if len(result) >= limit:
+            break
+    return result
 
 
 def select(
@@ -165,6 +212,7 @@ def select(
                 score,
                 row["turn_ts"],
                 {"relevance": round(rel, 3), "recency": round(rec, 3), "salience": round(sal, 3)},
+                key=(row["kind"], row["subject"], row["object"]),
             )
         )
 
@@ -196,7 +244,8 @@ def select(
     core_ids = {pick.id for pick in selection.core}
     rest = [pick for pick in scored if pick.id not in core_ids and pick.score >= min_score]
     rest.sort(key=lambda pick: pick.score, reverse=True)
-    selection.relevant = rest[:top_k]
+    selection.core = _dedupe(selection.core, selection.open_loops, len(selection.core))
+    selection.relevant = _dedupe(rest[: top_k * 3], [*selection.open_loops, *selection.core], top_k)
 
     episode_picks: list[Pick] = []
     for row in episodes:
@@ -217,12 +266,20 @@ def select(
             )
         )
     episode_picks.sort(key=lambda pick: pick.score, reverse=True)
-    selection.episodes = episode_picks[:top_k]
+    selection.episodes = _dedupe(
+        episode_picks[: top_k * 3],
+        [*selection.open_loops, *selection.core, *selection.relevant],
+        top_k,
+    )
     return selection
 
 
-HEADER = "【长期记忆】以下是关于用户和你们过往对话的记录。请自然地用上，不要逐条罗列，也不要说「根据记忆」之类的话。"
-LOOP_HEADER = "【还没完成的事】用户提到过下面这些事。如果合适，可以主动问起进展："
+HEADER = (
+    "【长期记忆】以下是关于**对方**（正在和你聊天的那个人）的记录，不是关于你自己的。\n"
+    "你是角色本身，请始终以角色身份说话，绝不能说「我是用户」「我就是你」之类的话。\n"
+    "请自然地用上这些信息，不要逐条罗列，也不要说「根据记忆」之类的话。"
+)
+LOOP_HEADER = "【还没完成的事】对方提到过下面这些事。如果合适，可以主动问起进展："
 
 
 def render(selection: Selection, *, max_chars: int = 600) -> str | None:
