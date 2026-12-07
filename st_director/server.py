@@ -351,9 +351,9 @@ class Handler(BaseHTTPRequestHandler):
 
         body = incoming
         notes: list = []
-        if config.director_enabled:
+        if config.director_enabled or config.memory_inject:
             try:
-                result = director.before_request(body=body, turn_id=turn_id)
+                result = director.before_request(body=body, turn_id=turn_id, config=config)
                 if result.get("body") is not None:
                     body = result["body"]
                 notes = list(result.get("notes") or [])

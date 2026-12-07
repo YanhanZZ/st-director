@@ -1,6 +1,9 @@
 """记忆库：SQLite（标准库），零依赖。
 
 Phase 1 只做三件事：落事实、落事件、标记冲突。
+Phase 2 加了两样：
+- `open_loops`：还没完成、需要跟进的事（"周五面试"），检索时优先注入
+- `facts.status`：用户可以在面板里否认一条事实（retracted），否认后不再注入
 
 **不做破坏性更新**：发现同一 (kind, subject, predicate) 有不同取值时，两条都留着，
 另开一条冲突记录等后续裁决。这样「用户改口」和「用户其实有两项」都不会被悄悄覆盖，
@@ -29,6 +32,8 @@ CREATE TABLE IF NOT EXISTS facts (
     object      TEXT NOT NULL,
     statement   TEXT NOT NULL,
     confidence  REAL NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'active',
+    note        TEXT,
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_facts_key ON facts (kind, subject, predicate);
@@ -44,6 +49,20 @@ CREATE TABLE IF NOT EXISTS episodes (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_turn ON episodes (turn_id);
+
+CREATE TABLE IF NOT EXISTS open_loops (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id     TEXT NOT NULL,
+    turn_ts     TEXT NOT NULL,
+    subject     TEXT NOT NULL,
+    intent      TEXT NOT NULL,
+    due         TEXT,
+    status      TEXT NOT NULL DEFAULT 'open',
+    closed_at   TEXT,
+    note        TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_open_loops_status ON open_loops (status);
 
 CREATE TABLE IF NOT EXISTS conflicts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,9 +117,15 @@ class MemoryStore:
 
     def _migrate(self) -> None:
         """给早先建的库补上后加的列（schema 只增不改）。"""
-        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(processed_turns)").fetchall()}
-        if "attempts" not in columns:
-            self.conn.execute("ALTER TABLE processed_turns ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        for table, column, ddl in (
+            ("processed_turns", "attempts", "attempts INTEGER NOT NULL DEFAULT 0"),
+            ("facts", "status", "status TEXT NOT NULL DEFAULT 'active'"),
+            ("facts", "note", "note TEXT"),
+            ("open_loops", "note", "note TEXT"),
+        ):
+            columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in columns:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
 
     def close(self) -> None:
         self.conn.close()
@@ -191,7 +216,7 @@ class MemoryStore:
 
             # 冲突：同 (kind, subject, predicate) 但取值不同
             others = self.conn.execute(
-                "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND id != ?",
+                "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND id != ? AND status='active'",
                 (kind, subject, predicate, new_id),
             ).fetchall()
             for other in others:
@@ -237,15 +262,95 @@ class MemoryStore:
         self.conn.commit()
         return added
 
+    def add_open_loops(self, turn_id: str, turn_ts: str, loops: list[dict]) -> int:
+        """记一条待跟进的事。同一个人 + 同一件事只留一条（还开着的那条）。"""
+        added = 0
+        for loop in loops:
+            subject = normalize(loop.get("subject"))
+            intent = normalize(loop.get("intent"))
+            if not (subject and intent):
+                continue
+            dup = self.conn.execute(
+                "SELECT 1 FROM open_loops WHERE subject=? AND intent=? AND status='open'",
+                (subject, intent),
+            ).fetchone()
+            if dup:
+                continue
+            self.conn.execute(
+                """INSERT INTO open_loops (turn_id, turn_ts, subject, intent, due, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'open', ?)""",
+                (turn_id, turn_ts, subject, intent, loop.get("due") or None, now_iso()),
+            )
+            added += 1
+        self.conn.commit()
+        return added
+
+    # ---------- 用户纠错 ----------
+
+    def retract_fact(self, fact_id: int, note: str = "") -> bool:
+        """用户否认一条事实：标记为 retracted，之后不再注入。"""
+        cursor = self.conn.execute(
+            "UPDATE facts SET status='retracted', note=? WHERE id=? AND status='active'",
+            (note or None, fact_id),
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def edit_fact(self, fact_id: int, changes: dict) -> bool:
+        """用户改一条事实。只允许改内容字段，不动 provenance。"""
+        allowed = {"kind", "subject", "predicate", "object", "statement", "confidence"}
+        updates = {k: v for k, v in changes.items() if k in allowed}
+        if not updates:
+            return False
+        if "kind" in updates and updates["kind"] not in ALLOWED_KINDS:
+            return False
+        assignments = ", ".join(f"{column}=?" for column in updates)
+        cursor = self.conn.execute(
+            f"UPDATE facts SET {assignments} WHERE id=?", (*updates.values(), fact_id)
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def close_open_loop(self, loop_id: int, status: str = "done", note: str = "") -> bool:
+        if status not in ("done", "dropped"):
+            return False
+        cursor = self.conn.execute(
+            "UPDATE open_loops SET status=?, closed_at=?, note=? WHERE id=? AND status='open'",
+            (status, now_iso(), note or None, loop_id),
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
     # ---------- 读取 ----------
 
-    def list_facts(self, kind: str = "", limit: int = 50) -> list[dict]:
+    def list_facts(self, kind: str = "", limit: int = 50, include_retracted: bool = True) -> list[dict]:
         sql = "SELECT * FROM facts"
         params: list = []
+        conditions = []
         if kind:
-            sql += " WHERE kind = ?"
+            conditions.append("kind = ?")
             params.append(kind)
+        if not include_retracted:
+            conditions.append("status = 'active'")
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
+    def list_episodes(self, limit: int = 200) -> list[dict]:
+        return [
+            dict(row)
+            for row in self.conn.execute("SELECT * FROM episodes ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        ]
+
+    def list_open_loops(self, status: str = "open", limit: int = 50) -> list[dict]:
+        sql = "SELECT * FROM open_loops"
+        params: list = []
+        if status:
+            sql += " WHERE status = ?"
+            params.append(status)
+        sql += " ORDER BY COALESCE(due, turn_ts) ASC, id DESC LIMIT ?"
         params.append(limit)
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
@@ -270,7 +375,7 @@ class MemoryStore:
         by_kind = {
             row["kind"]: row["n"]
             for row in self.conn.execute(
-                "SELECT kind, COUNT(*) AS n FROM facts GROUP BY kind ORDER BY n DESC"
+                "SELECT kind, COUNT(*) AS n FROM facts WHERE status='active' GROUP BY kind ORDER BY n DESC"
             ).fetchall()
         }
         by_status = {
@@ -280,11 +385,13 @@ class MemoryStore:
             ).fetchall()
         }
         return {
-            "facts": count("SELECT COUNT(*) FROM facts"),
+            "facts": count("SELECT COUNT(*) FROM facts WHERE status='active'"),
+            "facts_retracted": count("SELECT COUNT(*) FROM facts WHERE status='retracted'"),
             "facts_by_kind": by_kind,
             "episodes": count("SELECT COUNT(*) FROM episodes"),
+            "open_loops_open": count("SELECT COUNT(*) FROM open_loops WHERE status='open'"),
+            "open_loops_total": count("SELECT COUNT(*) FROM open_loops"),
             "conflicts_unresolved": count("SELECT COUNT(*) FROM conflicts WHERE resolved = 0"),
             "turns_processed": count("SELECT COUNT(*) FROM processed_turns"),
             "turns_by_status": by_status,
         }
-

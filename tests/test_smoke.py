@@ -87,6 +87,10 @@ def setUpModule() -> None:
             "SAFETY_AGE_GROUP": "unknown",
             "SAFETY_CONTENT_LEVEL": "standard",
             "SAFETY_REDACT": "true",
+            # 冒烟测试只测代理本身：关掉记忆注入和后台 worker，避免依赖开发者本机的记忆库
+            "MEMORY_INJECT": "false",
+            "MEMORY_AUTO": "false",
+            "MEMORY_DB": str(Path(log_dir) / "memory.sqlite3"),
             "PROXY_API_KEY": KEY,
             "LOG_DIR": log_dir,
             "LOG_ENABLED": "true",

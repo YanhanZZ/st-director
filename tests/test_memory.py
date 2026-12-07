@@ -87,7 +87,7 @@ GOOD_PAYLOAD = {
 
 class ParseTest(unittest.TestCase):
     def test_plain_json(self):
-        facts, episodes, warnings = parse_extraction(json.dumps(GOOD_PAYLOAD, ensure_ascii=False))
+        facts, episodes, _, warnings = parse_extraction(json.dumps(GOOD_PAYLOAD, ensure_ascii=False))
         self.assertEqual(len(facts), 1)
         self.assertEqual(facts[0]["kind"], "user_preference")
         self.assertEqual(facts[0]["object"], "咖啡")
@@ -96,13 +96,13 @@ class ParseTest(unittest.TestCase):
 
     def test_fenced_json(self):
         text = "```json\n" + json.dumps(GOOD_PAYLOAD, ensure_ascii=False) + "\n```"
-        facts, _, warnings = parse_extraction(text)
+        facts, _, _, warnings = parse_extraction(text)
         self.assertEqual(len(facts), 1)
         self.assertEqual(warnings, [])
 
     def test_json_with_prose_around(self):
         text = "好的，结果如下：\n" + json.dumps(GOOD_PAYLOAD, ensure_ascii=False) + "\n希望有帮助。"
-        facts, _, _ = parse_extraction(text)
+        facts, _, _, _ = parse_extraction(text)
         self.assertEqual(len(facts), 1)
 
     def test_no_json_raises(self):
@@ -110,19 +110,19 @@ class ParseTest(unittest.TestCase):
             parse_extraction("抱歉，我无法抽取。")
 
     def test_empty_payload_is_fine(self):
-        facts, episodes, _ = parse_extraction('{"facts":[],"episodes":[]}')
+        facts, episodes, _, _ = parse_extraction('{"facts":[],"episodes":[]}')
         self.assertEqual(facts, [])
         self.assertEqual(episodes, [])
 
     def test_invalid_kind_dropped_with_warning(self):
         payload = {"facts": [{"kind": "random", "subject": "a", "predicate": "b", "object": "c"}]}
-        facts, _, warnings = parse_extraction(json.dumps(payload))
+        facts, _, _, warnings = parse_extraction(json.dumps(payload))
         self.assertEqual(facts, [])
         self.assertTrue(any("kind 非法" in w for w in warnings))
 
     def test_missing_fields_dropped(self):
         payload = {"facts": [{"kind": "user_fact", "subject": "用户", "predicate": "职业"}]}
-        facts, _, warnings = parse_extraction(json.dumps(payload))
+        facts, _, _, warnings = parse_extraction(json.dumps(payload))
         self.assertEqual(facts, [])
         self.assertTrue(any("缺 subject" in w for w in warnings))
 
@@ -133,13 +133,13 @@ class ParseTest(unittest.TestCase):
             ],
             "episodes": [{"summary": "s", "valence": -9}],
         }
-        facts, episodes, _ = parse_extraction(json.dumps(payload))
+        facts, episodes, _, _ = parse_extraction(json.dumps(payload))
         self.assertEqual(facts[0]["confidence"], 1.0)
         self.assertEqual(episodes[0]["valence"], -1.0)
 
     def test_statement_defaults_to_triple(self):
         payload = {"facts": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师"}]}
-        facts, _, _ = parse_extraction(json.dumps(payload))
+        facts, _, _, _ = parse_extraction(json.dumps(payload))
         self.assertEqual(facts[0]["statement"], "用户职业插画师")
 
     def test_non_numeric_confidence_falls_back(self):
@@ -148,9 +148,37 @@ class ParseTest(unittest.TestCase):
                 {"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "confidence": "高"}
             ]
         }
-        facts, _, warnings = parse_extraction(json.dumps(payload))
+        facts, _, _, warnings = parse_extraction(json.dumps(payload))
         self.assertEqual(facts[0]["confidence"], 0.5)
         self.assertTrue(any("不是数字" in w for w in warnings))
+
+
+class OpenLoopParseTest(unittest.TestCase):
+    def test_parses_open_loops(self):
+        payload = {"open_loops": [{"subject": "用户", "intent": "周五面试", "due": "2026-12-12"}]}
+        _, _, loops, warnings = parse_extraction(json.dumps(payload))
+        self.assertEqual(len(loops), 1)
+        self.assertEqual(loops[0]["intent"], "周五面试")
+        self.assertEqual(loops[0]["due"], "2026-12-12")
+        self.assertEqual(warnings, [])
+
+    def test_bad_due_becomes_null_with_warning(self):
+        payload = {"open_loops": [{"subject": "用户", "intent": "下周面试", "due": "下周五"}]}
+        _, _, loops, warnings = parse_extraction(json.dumps(payload))
+        self.assertIsNone(loops[0]["due"])
+        self.assertTrue(any("due 格式不对" in w for w in warnings))
+
+    def test_missing_fields_dropped(self):
+        payload = {"open_loops": [{"subject": "用户"}, {"intent": "面试"}]}
+        _, _, loops, warnings = parse_extraction(json.dumps(payload))
+        self.assertEqual(loops, [])
+        self.assertEqual(len(warnings), 2)
+
+    def test_null_due_is_fine(self):
+        payload = {"open_loops": [{"subject": "用户", "intent": "改简历", "due": None}]}
+        _, _, loops, warnings = parse_extraction(json.dumps(payload))
+        self.assertIsNone(loops[0]["due"])
+        self.assertEqual(warnings, [])
 
 
 class ContentTest(unittest.TestCase):
@@ -232,6 +260,78 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.store.processed_status("t1"), "parse_error")
 
 
+class OpenLoopStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = MemoryStore(Path(self.tmp.name) / "memory.sqlite3")
+        self.addCleanup(self.store.close)
+
+    def test_add_and_list(self):
+        added = self.store.add_open_loops("t1", "ts", [{"subject": "用户", "intent": "周五面试", "due": "2026-12-12"}])
+        self.assertEqual(added, 1)
+        loops = self.store.list_open_loops("open")
+        self.assertEqual(loops[0]["intent"], "周五面试")
+        self.assertEqual(loops[0]["due"], "2026-12-12")
+
+    def test_dedupes_open_loop(self):
+        loop = {"subject": "用户", "intent": "周五面试"}
+        self.assertEqual(self.store.add_open_loops("t1", "ts", [loop]), 1)
+        self.assertEqual(self.store.add_open_loops("t2", "ts", [loop]), 0)
+
+    def test_close_then_can_add_again(self):
+        self.store.add_open_loops("t1", "ts", [{"subject": "用户", "intent": "面试"}])
+        loop_id = self.store.list_open_loops("open")[0]["id"]
+        self.assertTrue(self.store.close_open_loop(loop_id, "done", "已问过"))
+        self.assertEqual(self.store.list_open_loops("open"), [])
+        self.assertEqual(self.store.add_open_loops("t2", "ts", [{"subject": "用户", "intent": "面试"}]), 1)
+
+    def test_close_rejects_bad_status(self):
+        self.store.add_open_loops("t1", "ts", [{"subject": "用户", "intent": "面试"}])
+        loop_id = self.store.list_open_loops("open")[0]["id"]
+        self.assertFalse(self.store.close_open_loop(loop_id, "whatever"))
+        self.assertEqual(len(self.store.list_open_loops("open")), 1)
+
+    def test_stats_counts_open_loops(self):
+        self.store.add_open_loops("t1", "ts", [{"subject": "用户", "intent": "面试"}])
+        self.assertEqual(self.store.stats()["open_loops_open"], 1)
+
+
+class CorrectionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = MemoryStore(Path(self.tmp.name) / "memory.sqlite3")
+        self.addCleanup(self.store.close)
+        self.store.add_facts(
+            "t1",
+            "2026-12-07T08:00:00.000Z",
+            [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "confidence": 0.9}],
+        )
+        self.fact_id = self.store.list_facts()[0]["id"]
+
+    def test_retract_hides_from_active_list(self):
+        self.assertTrue(self.store.retract_fact(self.fact_id, "用户否认"))
+        self.assertEqual(self.store.list_facts(include_retracted=False), [])
+        self.assertEqual(self.store.stats()["facts"], 0)
+        self.assertEqual(self.store.stats()["facts_retracted"], 1)
+
+    def test_retract_twice_is_noop(self):
+        self.assertTrue(self.store.retract_fact(self.fact_id))
+        self.assertFalse(self.store.retract_fact(self.fact_id))
+
+    def test_edit_fact(self):
+        self.assertTrue(self.store.edit_fact(self.fact_id, {"object": "程序员", "statement": "用户是程序员"}))
+        fact = self.store.list_facts()[0]
+        self.assertEqual(fact["object"], "程序员")
+        self.assertEqual(fact["turn_id"], "t1")  # provenance 不动
+
+    def test_edit_rejects_unknown_fields_and_bad_kind(self):
+        self.assertFalse(self.store.edit_fact(self.fact_id, {"turn_id": "hacked"}))
+        self.assertFalse(self.store.edit_fact(self.fact_id, {"kind": "bogus"}))
+        self.assertTrue(self.store.edit_fact(self.fact_id, {"kind": "user_preference"}))
+
+
 class ExtractTurnTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -268,6 +368,17 @@ class ExtractTurnTest(unittest.TestCase):
         self.assertEqual(result.status, "parse_error")
         self.assertIn("我不知道", result.raw_output)
         self.assertEqual(self.store.processed_status("t1"), "parse_error")
+
+    def test_writes_open_loops(self):
+        payload = {
+            "facts": [],
+            "episodes": [],
+            "open_loops": [{"subject": "用户", "intent": "周五面试", "due": "2026-12-12"}],
+        }
+        result = extract_turn(self.store, self.record, llm=stub_llm(payload))
+        self.assertEqual(result.status, "extracted")
+        self.assertEqual(result.open_loops_added, 1)
+        self.assertEqual(self.store.list_open_loops("open")[0]["intent"], "周五面试")
 
     def test_warnings_are_returned(self):
         payload = {"facts": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师"}, {"kind": "bogus"}]}

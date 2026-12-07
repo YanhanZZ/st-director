@@ -1,8 +1,11 @@
-"""Director 钩子层（当前是空实现，只做「观察」）。
+"""Director 钩子层。
 
 后续所有编排逻辑都挂在这两个函数里，代理本身不用改：
     before_request  —— 注入记忆 / 世界状态 / 导演指令，可改写 messages
     after_response  —— 抽取事实、判定是否写入记忆、算奖励信号
+
+Phase 2 起 before_request 负责把检索到的长期记忆注入请求：
+未闭合事件优先 + 情感显著度 + 时间衰减 + 语义相关，详见 memory/retrieve.py。
 
 设计约定：Director 只决定「发生什么」，不生成角色台词，
 台词仍由 ST 里的角色卡 + 上游模型负责（导演 / 演员分离）。
@@ -64,9 +67,51 @@ def summarize_request(body: dict) -> dict:
     }
 
 
-def before_request(*, body: dict, turn_id: str) -> dict:
-    """转发前调用。返回 {"body": ..., "notes": [...]}；body 可以是改写后的请求体。"""
-    return {"body": body, "notes": []}
+def before_request(*, body: dict, turn_id: str, config=None) -> dict:
+    """转发前调用。返回 {"body": ..., "notes": [...]}；body 可以是改写后的请求体。
+
+    记忆注入：把检索到的长期记忆作为一条 system 消息追加到请求末尾。
+    安全边界指令在它之后由 server 追加，所以顺序是「原消息 → 记忆 → 边界」。
+    """
+    notes: list[dict] = []
+    if config is None or not getattr(config, "memory_inject", False):
+        return {"body": body, "notes": notes}
+
+    try:
+        from .memory.extract import content_to_text
+        from .memory.retrieve import render, select
+        from .memory.store import MemoryStore
+
+        messages = body.get("messages") or []
+        query = ""
+        for message in reversed(messages):
+            if isinstance(message, dict) and message.get("role") == "user":
+                query = content_to_text(message.get("content"))
+                break
+        if not query.strip():
+            return {"body": body, "notes": notes}
+
+        with MemoryStore(config.memory_db) as store:
+            selection = select(
+                store,
+                query,
+                core_facts=config.memory_core_facts,
+                top_k=config.memory_top_k,
+                open_loops=config.memory_open_loops,
+                half_life_days=config.memory_half_life_days,
+                min_score=config.memory_min_score,
+            )
+            text = render(selection, max_chars=config.memory_inject_max_chars)
+        if not text:
+            return {"body": body, "notes": notes}
+
+        body = {**body, "messages": [*messages, {"role": "system", "content": text}]}
+        note = selection.as_note()
+        note["chars"] = len(text)
+        notes.append({"memory": note})
+    except Exception as err:  # 注入失败不能影响对话
+        notes.append({"memory_error": f"{type(err).__name__}: {err}"})
+    return {"body": body, "notes": notes}
 
 
 def after_response(*, request: dict, response: dict | None, notes: list) -> dict:

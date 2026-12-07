@@ -78,6 +78,13 @@ class Config:
     memory_poll_seconds: float
     memory_max_attempts: int
     memory_batch: int
+    memory_inject: bool
+    memory_inject_max_chars: int
+    memory_core_facts: int
+    memory_top_k: int
+    memory_open_loops: int
+    memory_half_life_days: float
+    memory_min_score: float
     safety_mode: str
     safety_age_group: str
     safety_content_level: str
@@ -104,6 +111,8 @@ class Config:
             "memory_model": self.memory_model or None,
             "memory_reasoning_effort": self.memory_reasoning_effort or None,
             "memory_auto": self.memory_auto,
+            "memory_inject": self.memory_inject,
+            "memory_inject_max_chars": self.memory_inject_max_chars,
             "memory_poll_seconds": self.memory_poll_seconds,
             "safety_mode": self.safety_mode,
             "safety_age_group": self.safety_age_group,
@@ -139,6 +148,13 @@ def load_config() -> Config:
         memory_poll_seconds=_num(env.get("MEMORY_POLL_SECONDS"), 20.0),
         memory_max_attempts=_num(env.get("MEMORY_MAX_ATTEMPTS"), 3),
         memory_batch=_num(env.get("MEMORY_BATCH"), 2),
+        memory_inject=_bool(env.get("MEMORY_INJECT"), True),
+        memory_inject_max_chars=_num(env.get("MEMORY_INJECT_MAX_CHARS"), 600),
+        memory_core_facts=_num(env.get("MEMORY_CORE_FACTS"), 3),
+        memory_top_k=_num(env.get("MEMORY_TOP_K"), 5),
+        memory_open_loops=_num(env.get("MEMORY_OPEN_LOOPS"), 3),
+        memory_half_life_days=_num(env.get("MEMORY_HALF_LIFE_DAYS"), 30.0),
+        memory_min_score=_num(env.get("MEMORY_MIN_SCORE"), 0.15),
         safety_mode=(env.get("SAFETY_MODE") or "fixed").strip().lower(),
         safety_age_group=(env.get("SAFETY_AGE_GROUP") or "unknown").strip().lower(),
         safety_content_level=(env.get("SAFETY_CONTENT_LEVEL") or "standard").strip().lower(),

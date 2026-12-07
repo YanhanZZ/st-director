@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
+from datetime import date
 
 from ..config import Config
 from ..upstream import open_upstream, resolve_model
@@ -16,7 +18,7 @@ from .store import ALLOWED_KINDS, normalize
 INSTRUCTION = """你是记忆抽取器。从下面这一轮对话中，抽取**明确说出来**的新增事实。不要推测。
 
 只输出 JSON，不要任何解释。格式：
-{"facts":[{"kind":"user_fact","subject":"用户","predicate":"职业","object":"插画师","statement":"用户是插画师","confidence":0.9}],"episodes":[{"summary":"用户说今天面试很顺利","actors":["用户"],"valence":0.6}]}
+{"facts":[{"kind":"user_fact","subject":"用户","predicate":"职业","object":"插画师","statement":"用户是插画师","confidence":0.9}],"episodes":[{"summary":"用户说今天面试很顺利","actors":["用户"],"valence":0.6}],"open_loops":[{"subject":"用户","intent":"周五面试","due":"2026-12-12"}]}
 
 kind 只能是这五个之一：
 - user_fact：用户真实世界的事实（职业、年龄、所在城市、家人、计划、正在做的事）
@@ -39,7 +41,9 @@ valence 是 -1 到 1 的情绪倾向，判断不了就填 0。
 2. 只要用户说了关于自己的事（正在做什么、喜欢什么、去过哪里、有什么计划、和谁在一起），
    就必须至少抽一条 user_fact 或 user_preference。
 3. 用户对助手的**要求或偏好**（例如「用中文回答」「说慢一点」「别用 emoji」）算 user_preference。
-4. 真的什么都没说才输出 {"facts":[],"episodes":[]}。"""
+4. open_loops 只记**将来要发生或需要跟进**的事（面试、考试、截止日期、答应别人的事）；
+   已经过去的不算。due 用 YYYY-MM-DD，说不清就填 null。
+5. 真的什么都没说才输出 {"facts":[],"episodes":[],"open_loops":[]}。"""
 
 MAX_FIELD_CHARS = 200
 MAX_SUMMARY_CHARS = 300
@@ -61,6 +65,8 @@ class TurnResult:
     status: str  # extracted | dry_run | llm_error | parse_error
     facts: list[dict] = field(default_factory=list)
     episodes: list[dict] = field(default_factory=list)
+    open_loops: list[dict] = field(default_factory=list)
+    open_loops_added: int = 0
     added: int = 0
     duplicates: int = 0
     conflicts: int = 0
@@ -102,13 +108,14 @@ def turn_texts(record: dict) -> tuple[str, str]:
     return user_text.strip(), assistant_text.strip()
 
 
-def build_messages(user_text: str, assistant_text: str) -> list[dict]:
+def build_messages(user_text: str, assistant_text: str, today: str | None = None) -> list[dict]:
     excerpt = (
         f"用户：{clip(user_text, MAX_EXCERPT_CHARS)}\n"
         f"助手：{clip(assistant_text, MAX_EXCERPT_CHARS)}"
     )
+    today = today or date.today().isoformat()
     return [
-        {"role": "system", "content": INSTRUCTION},
+        {"role": "system", "content": f"{INSTRUCTION}\n\n今天是 {today}。"},
         {"role": "user", "content": excerpt},
     ]
 
@@ -203,8 +210,8 @@ def _clamp(value, low: float, high: float, default: float, warnings: list, label
     return min(high, max(low, number))
 
 
-def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[str]]:
-    """把模型输出解析成 (facts, episodes, warnings)。解析不出 JSON 抛 ParseError。"""
+def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], list[str]]:
+    """把模型输出解析成 (facts, episodes, open_loops, warnings)。解析不出 JSON 抛 ParseError。"""
     payload = _extract_json_object(text)
     if not isinstance(payload, dict):
         raise ParseError(f"输出里没有合法 JSON：{clip(text, 200)}")
@@ -257,7 +264,30 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[str]]:
             }
         )
 
-    return facts, episodes, warnings
+    loops: list[dict] = []
+    for index, raw in enumerate(payload.get("open_loops") or []):
+        if not isinstance(raw, dict):
+            warnings.append(f"open_loops[{index}] 不是对象")
+            continue
+        subject = normalize(raw.get("subject"))
+        intent = normalize(raw.get("intent"))
+        if not (subject and intent):
+            warnings.append(f"open_loops[{index}] 缺 subject / intent")
+            continue
+        due = raw.get("due")
+        due = str(due).strip() if isinstance(due, str) and str(due).strip() else None
+        if due and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due):
+            warnings.append(f"open_loops[{index}] due 格式不对（{due!r}），按 null 处理")
+            due = None
+        loops.append(
+            {
+                "subject": clip(subject, MAX_FIELD_CHARS),
+                "intent": clip(intent, MAX_SUMMARY_CHARS),
+                "due": due,
+            }
+        )
+
+    return facts, episodes, loops, warnings
 
 
 # ---------- 单轮抽取 ----------
@@ -278,7 +308,7 @@ def extract_turn(store, record: dict, *, llm, dry_run: bool = False) -> TurnResu
         return TurnResult(turn_id, "llm_error", error=message, record=record)
 
     try:
-        facts, episodes, warnings = parse_extraction(raw)
+        facts, episodes, loops, warnings = parse_extraction(raw)
     except ParseError as err:
         clipped = clip(raw, 2000)
         if not dry_run:
@@ -286,10 +316,13 @@ def extract_turn(store, record: dict, *, llm, dry_run: bool = False) -> TurnResu
         return TurnResult(turn_id, "parse_error", error=str(err), raw_output=clipped, record=record)
 
     if dry_run:
-        return TurnResult(turn_id, "dry_run", facts, episodes, warnings=warnings, record=record)
+        return TurnResult(
+            turn_id, "dry_run", facts, episodes, loops, warnings=warnings, record=record
+        )
 
     added = store.add_facts(turn_id, turn_ts, facts)
     episodes_added = store.add_episodes(turn_id, turn_ts, episodes)
+    loops_added = store.add_open_loops(turn_id, turn_ts, loops) if loops else 0
     store.mark_processed(
         turn_id,
         "extracted",
@@ -303,6 +336,8 @@ def extract_turn(store, record: dict, *, llm, dry_run: bool = False) -> TurnResu
         "extracted",
         facts,
         episodes,
+        loops,
+        open_loops_added=loops_added,
         added=added.added,
         duplicates=added.duplicates,
         conflicts=added.conflicts,
