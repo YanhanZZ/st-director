@@ -1,0 +1,310 @@
+"""抽取：提示词 + 调 LLM + 容错解析。
+
+抽取的输入是「这一轮的用户消息 + 助手回复」，不是整段历史——历史里的内容之前已经抽过了，
+重复送进去只会浪费 token，而且小模型的上下文放不下。
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+from ..config import Config
+from ..upstream import open_upstream, resolve_model
+from .store import ALLOWED_KINDS, normalize
+
+INSTRUCTION = """你是记忆抽取器。从下面这一轮对话中，抽取**明确说出来**的新增事实。不要推测。
+
+只输出 JSON，不要任何解释。格式：
+{"facts":[{"kind":"user_fact","subject":"用户","predicate":"职业","object":"插画师","statement":"用户是插画师","confidence":0.9}],"episodes":[{"summary":"用户说今天面试很顺利","actors":["用户"],"valence":0.6}]}
+
+kind 只能是这五个之一：
+- user_fact：用户真实世界的事实（职业、年龄、所在城市、家人、计划、正在做的事）
+- user_preference：用户的偏好、习惯、讨厌的东西
+- promise：答应要做的事（subject 写谁答应，predicate 写「答应」，object 写做什么）
+- in_fiction：角色扮演剧情里的设定或事件（不是用户真实世界）
+- world_fact：故事世界里的客观设定
+
+valence 是 -1 到 1 的情绪倾向，判断不了就填 0。
+
+例子：
+对话：
+用户：我今天加班到十点，终于把报告交了。
+助手：辛苦了，早点休息。
+输出：
+{"facts":[{"kind":"user_fact","subject":"用户","predicate":"今天","object":"加班到十点并交了报告","statement":"用户今天加班到十点，交了报告","confidence":0.9}],"episodes":[{"summary":"用户加班到十点后交了报告","actors":["用户"],"valence":-0.3}]}
+
+规则：
+1. 事实只能来自**用户说的话**。助手回复只用来理解上下文，不能当作事实来源；助手自己编的内容不算。
+2. 只要用户说了关于自己的事（正在做什么、喜欢什么、去过哪里、有什么计划、和谁在一起），
+   就必须至少抽一条 user_fact 或 user_preference。
+3. 用户对助手的**要求或偏好**（例如「用中文回答」「说慢一点」「别用 emoji」）算 user_preference。
+4. 真的什么都没说才输出 {"facts":[],"episodes":[]}。"""
+
+MAX_FIELD_CHARS = 200
+MAX_SUMMARY_CHARS = 300
+# 上下文只有 2048 token 的话，摘录必须截短，否则连指令都放不下
+MAX_EXCERPT_CHARS = 600
+
+
+class LLMError(Exception):
+    """调上游失败，或上游返回了空正文。"""
+
+
+class ParseError(Exception):
+    """上游输出里找不到合法的 JSON。"""
+
+
+@dataclass
+class TurnResult:
+    turn_id: str
+    status: str  # extracted | dry_run | llm_error | parse_error
+    facts: list[dict] = field(default_factory=list)
+    episodes: list[dict] = field(default_factory=list)
+    added: int = 0
+    duplicates: int = 0
+    conflicts: int = 0
+    episodes_added: int = 0
+    warnings: list[str] = field(default_factory=list)
+    error: str | None = None
+    raw_output: str | None = None
+
+
+def clip(text: str, limit: int) -> str:
+    text = text or ""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def content_to_text(content) -> str:
+    """ST 有时把 content 发成数组（多模态），这里只取文字部分。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        ]
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def turn_texts(record: dict) -> tuple[str, str]:
+    """从一条轨迹记录里取出（最后一条用户消息, 助手回复）。"""
+    messages = (record.get("request") or {}).get("messages") or []
+    user_text = ""
+    for message in reversed(messages):
+        if isinstance(message, dict) and message.get("role") == "user":
+            user_text = content_to_text(message.get("content"))
+            break
+    assistant_text = content_to_text((record.get("response") or {}).get("content"))
+    return user_text.strip(), assistant_text.strip()
+
+
+def build_messages(user_text: str, assistant_text: str) -> list[dict]:
+    excerpt = (
+        f"用户：{clip(user_text, MAX_EXCERPT_CHARS)}\n"
+        f"助手：{clip(assistant_text, MAX_EXCERPT_CHARS)}"
+    )
+    return [
+        {"role": "system", "content": INSTRUCTION},
+        {"role": "user", "content": excerpt},
+    ]
+
+
+# ---------- 调 LLM ----------
+
+
+def call_llm(config: Config, messages: list[dict], *, model: str, max_tokens: int = 400) -> str:
+    body = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    effort = config.memory_reasoning_effort
+    if effort:
+        body["reasoning_effort"] = effort
+
+    resp, status = open_upstream(config, body)
+    if status >= 400 and effort:
+        # 有些上游不认 reasoning_effort（OpenAI 官方的取值里没有 none），去掉再试一次
+        try:
+            resp.close()
+        except Exception:
+            pass
+        body.pop("reasoning_effort")
+        resp, status = open_upstream(config, body)
+
+    try:
+        raw = resp.read()
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    if status >= 400:
+        raise LLMError(f"上游 {status}: {raw.decode('utf-8', 'replace')[:300]}")
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise LLMError(f"上游返回的不是 JSON: {err}") from err
+
+    choices = obj.get("choices") or []
+    message = (choices[0].get("message") or {}) if choices else {}
+    content = message.get("content") or ""
+    if not content.strip():
+        reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
+        raise LLMError(
+            f"上游返回空正文（思考 {len(reasoning)} 字符，max_tokens 可能被思考吃光）"
+        )
+    return content
+
+
+def make_llm(config: Config):
+    """默认的抽取器：复用 .env 里的上游，模型可用 MEMORY_MODEL 单独指定。"""
+    requested = config.memory_model or (config.model_ids[0] if config.model_ids else None)
+    model = resolve_model(config, requested)
+
+    def call(messages: list[dict]) -> str:
+        return call_llm(config, messages, model=model)
+
+    return call
+
+
+# ---------- 解析 ----------
+
+
+def _extract_json_object(text: str):
+    """容错：模型常把 JSON 包在 ```json 里，或者前后带一句废话。"""
+    candidate = (text or "").strip()
+    if candidate.startswith("```"):
+        candidate = candidate.split("\n", 1)[1] if "\n" in candidate else candidate[3:]
+        if candidate.rstrip().endswith("```"):
+            candidate = candidate.rstrip()[:-3]
+    start, end = candidate.find("{"), candidate.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        return json.loads(candidate[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+
+
+def _clamp(value, low: float, high: float, default: float, warnings: list, label: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        warnings.append(f"{label} 不是数字，用 {default}")
+        return default
+    return min(high, max(low, number))
+
+
+def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[str]]:
+    """把模型输出解析成 (facts, episodes, warnings)。解析不出 JSON 抛 ParseError。"""
+    payload = _extract_json_object(text)
+    if not isinstance(payload, dict):
+        raise ParseError(f"输出里没有合法 JSON：{clip(text, 200)}")
+
+    warnings: list[str] = []
+    facts: list[dict] = []
+    for index, raw in enumerate(payload.get("facts") or []):
+        if not isinstance(raw, dict):
+            warnings.append(f"facts[{index}] 不是对象")
+            continue
+        kind = str(raw.get("kind") or "").strip()
+        if kind not in ALLOWED_KINDS:
+            warnings.append(f"facts[{index}] kind 非法：{kind!r}")
+            continue
+        subject = normalize(raw.get("subject"))
+        predicate = normalize(raw.get("predicate"))
+        obj = normalize(raw.get("object"))
+        if not (subject and predicate and obj):
+            warnings.append(f"facts[{index}] 缺 subject / predicate / object")
+            continue
+        facts.append(
+            {
+                "kind": kind,
+                "subject": clip(subject, MAX_FIELD_CHARS),
+                "predicate": clip(predicate, MAX_FIELD_CHARS),
+                "object": clip(obj, MAX_FIELD_CHARS),
+                "statement": clip(
+                    normalize(raw.get("statement")) or f"{subject}{predicate}{obj}",
+                    MAX_SUMMARY_CHARS,
+                ),
+                "confidence": _clamp(raw.get("confidence"), 0.0, 1.0, 0.5, warnings, f"facts[{index}].confidence"),
+            }
+        )
+
+    episodes: list[dict] = []
+    for index, raw in enumerate(payload.get("episodes") or []):
+        if not isinstance(raw, dict):
+            warnings.append(f"episodes[{index}] 不是对象")
+            continue
+        summary = normalize(raw.get("summary"))
+        if not summary:
+            warnings.append(f"episodes[{index}] 没有 summary")
+            continue
+        actors = [normalize(a) for a in (raw.get("actors") or []) if normalize(a)]
+        episodes.append(
+            {
+                "summary": clip(summary, MAX_SUMMARY_CHARS),
+                "actors": [clip(a, MAX_FIELD_CHARS) for a in actors[:8]],
+                "valence": _clamp(raw.get("valence"), -1.0, 1.0, 0.0, warnings, f"episodes[{index}].valence"),
+            }
+        )
+
+    return facts, episodes, warnings
+
+
+# ---------- 单轮抽取 ----------
+
+
+def extract_turn(store, record: dict, *, llm, dry_run: bool = False) -> TurnResult:
+    """对一条轨迹记录做抽取。llm 是 messages -> raw text 的可调用对象，方便测试替换。"""
+    turn_id = record.get("turn_id", "")
+    turn_ts = record.get("ts_start", "")
+    user_text, assistant_text = turn_texts(record)
+
+    try:
+        raw = llm(build_messages(user_text, assistant_text))
+    except Exception as err:  # 网络、HTTP、空正文都归为 llm_error，不中断整批
+        message = f"{type(err).__name__}: {err}"
+        if not dry_run:
+            store.mark_processed(turn_id, "llm_error", error=message)
+        return TurnResult(turn_id, "llm_error", error=message)
+
+    try:
+        facts, episodes, warnings = parse_extraction(raw)
+    except ParseError as err:
+        clipped = clip(raw, 2000)
+        if not dry_run:
+            store.mark_processed(turn_id, "parse_error", error=str(err), raw_output=clipped)
+        return TurnResult(turn_id, "parse_error", error=str(err), raw_output=clipped)
+
+    if dry_run:
+        return TurnResult(turn_id, "dry_run", facts, episodes, warnings=warnings)
+
+    added = store.add_facts(turn_id, turn_ts, facts)
+    episodes_added = store.add_episodes(turn_id, turn_ts, episodes)
+    store.mark_processed(
+        turn_id,
+        "extracted",
+        facts_added=added.added,
+        duplicates=added.duplicates,
+        conflicts=added.conflicts,
+        raw_output=clip(raw, 2000),
+    )
+    return TurnResult(
+        turn_id,
+        "extracted",
+        facts,
+        episodes,
+        added=added.added,
+        duplicates=added.duplicates,
+        conflicts=added.conflicts,
+        episodes_added=episodes_added,
+        warnings=warnings,
+    )

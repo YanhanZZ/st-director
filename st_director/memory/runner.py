@@ -1,0 +1,254 @@
+"""扫日志 → 过滤 → 抽取 → 写库，以及 `st-director memory` 的几个子命令。"""
+
+from __future__ import annotations
+
+import json
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from ..config import Config
+from .extract import extract_turn, make_llm, turn_texts
+from .store import MemoryStore
+
+
+def iter_records(log_dir: Path):
+    """按文件顺序（也就是时间顺序）读轨迹日志，坏行跳过。"""
+    for path in sorted(Path(log_dir).glob("*.jsonl")):
+        try:
+            handle = path.open(encoding="utf-8")
+        except OSError:
+            continue
+        with handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+
+def parse_ts(value: str):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+
+
+def skip_reason(
+    record: dict,
+    *,
+    include_preflight: bool,
+    since: datetime | None,
+    store: MemoryStore | None,
+    retry_failed: bool,
+) -> str | None:
+    """返回跳过原因；None 表示这条值得抽取。"""
+    if record.get("error"):
+        return "上游出错"
+    status = (record.get("upstream") or {}).get("status")
+    if status != 200:
+        return f"上游状态 {status}"
+    if not include_preflight and (record.get("client") or {}).get("source") == "preflight":
+        return "预检流量"
+    if since is not None:
+        ts = parse_ts(record.get("ts_start", ""))
+        if ts is None or ts < since:
+            return "早于 --since"
+    if store is not None:
+        previous = store.processed_status(record.get("turn_id", ""))
+        if previous == "extracted":
+            return "已处理过"
+        if previous and not retry_failed:
+            return "之前失败过（加 --retry-failed 重试）"
+    user_text, assistant_text = turn_texts(record)
+    if not user_text:
+        return "没有用户消息"
+    if not assistant_text:
+        return "助手正文为空"
+    return None
+
+
+@dataclass
+class Report:
+    scanned: int = 0
+    skipped: dict[str, int] = field(default_factory=dict)
+    results: list = field(default_factory=list)
+    log_dir: str = ""
+    dry_run: bool = False
+
+    def counts(self) -> dict:
+        by_status: dict[str, int] = {}
+        for result in self.results:
+            by_status[result.status] = by_status.get(result.status, 0) + 1
+        return {
+            "scanned": self.scanned,
+            "attempted": len(self.results),
+            "by_status": by_status,
+            "facts_added": sum(r.added for r in self.results),
+            "duplicates": sum(r.duplicates for r in self.results),
+            "conflicts": sum(r.conflicts for r in self.results),
+            "episodes_added": sum(r.episodes_added for r in self.results),
+            "warnings": sum(len(r.warnings) for r in self.results),
+        }
+
+    def render(self) -> str:
+        c = self.counts()
+        lines = [
+            "",
+            f"扫描 {c['scanned']} 条记录（{self.log_dir}）",
+        ]
+        if self.skipped:
+            detail = "，".join(f"{reason} {n}" for reason, n in sorted(self.skipped.items()))
+            lines.append(f"跳过 {sum(self.skipped.values())} 条：{detail}")
+        by_status = c["by_status"]
+        lines.append(
+            "抽取 "
+            + "，".join(f"{status} {n}" for status, n in sorted(by_status.items()))
+            if by_status
+            else "没有可抽取的记录"
+        )
+        lines.append(
+            f"事实：新增 {c['facts_added']}，重复 {c['duplicates']}，冲突 {c['conflicts']}"
+            f"    事件：新增 {c['episodes_added']}"
+        )
+        if c["warnings"]:
+            lines.append(f"字段告警 {c['warnings']} 条（用 -v 看细节）")
+        if self.dry_run:
+            lines.append("（--dry-run：没有写库，也没有标记已处理）")
+        failures = [r for r in self.results if r.status in ("llm_error", "parse_error")]
+        if failures:
+            lines.append("")
+            lines.append(f"失败 {len(failures)} 轮：")
+            for r in failures[:5]:
+                lines.append(f"  - {r.turn_id[:8]} {r.status}: {clip_error(r.error)}")
+        return "\n".join(lines)
+
+
+def clip_error(text: str | None, limit: int = 160) -> str:
+    text = text or ""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def run_extract(
+    config,
+    *,
+    dry_run: bool = False,
+    limit: int = 0,
+    since: str = "",
+    include_preflight: bool = False,
+    retry_failed: bool = False,
+    verbose: bool = False,
+    log_dir: Path | str | None = None,
+    llm=None,
+) -> Report:
+    """config 只需要有 log_dir 和 memory_db 两个属性，测试里可以用 SimpleNamespace 顶替。"""
+    directory = Path(log_dir) if log_dir else Path(config.log_dir)
+    since_dt = parse_ts(since) if since else None
+    if since and since_dt is None:
+        raise ValueError(f"--since 不是合法时间：{since}（用 2026-12-07T08:00:00Z 这种格式）")
+
+    report = Report(log_dir=str(directory), dry_run=dry_run)
+    store = MemoryStore(config.memory_db)
+    call = llm or make_llm(config)
+    try:
+        for record in iter_records(directory):
+            report.scanned += 1
+            reason = skip_reason(
+                record,
+                include_preflight=include_preflight,
+                since=since_dt,
+                store=store,
+                retry_failed=retry_failed,
+            )
+            if reason:
+                report.skipped[reason] = report.skipped.get(reason, 0) + 1
+                continue
+            if limit and len(report.results) >= limit:
+                report.skipped["超过 --limit"] = report.skipped.get("超过 --limit", 0) + 1
+                continue
+
+            result = extract_turn(store, record, llm=call, dry_run=dry_run)
+            report.results.append(result)
+            if verbose:
+                print(f"[{result.turn_id[:8]}] {result.status}")
+                for fact in result.facts:
+                    print(f"    fact    {fact['kind']:<16} {fact['subject']} {fact['predicate']} {fact['object']}  (conf {fact['confidence']:.2f})")
+                for episode in result.episodes:
+                    print(f"    episode {episode['summary']}  (valence {episode['valence']:+.2f})")
+                for warning in result.warnings:
+                    print(f"    warn    {warning}")
+                if result.error:
+                    print(f"    error   {clip_error(result.error)}")
+    finally:
+        store.close()
+    return report
+
+
+# ---------- CLI 子命令 ----------
+
+
+def cmd_extract(config: Config, args) -> int:
+    try:
+        report = run_extract(
+            config,
+            dry_run=args.dry_run,
+            limit=args.limit,
+            since=args.since,
+            include_preflight=args.include_preflight,
+            retry_failed=args.retry_failed,
+            verbose=args.verbose,
+        )
+    except ValueError as err:
+        print(str(err), file=sys.stderr)
+        return 2
+    print(report.render())
+    return 0
+
+
+def cmd_list(config: Config, args) -> int:
+    with MemoryStore(config.memory_db) as store:
+        facts = store.list_facts(kind=args.kind, limit=args.limit)
+    if not facts:
+        print("记忆库里还没有事实。先跑 `st-director memory extract`。")
+        return 0
+    for fact in facts:
+        print(
+            f"[{fact['id']:>4}] {fact['kind']:<16} {fact['subject']} {fact['predicate']} {fact['object']}"
+            f"   conf={fact['confidence']:.2f}  turn={fact['turn_ts'][11:19]}  src={fact['turn_id'][:8]}"
+        )
+        plain = f"{fact['subject']}{fact['predicate']}{fact['object']}"
+        if fact["statement"] != plain:
+            print(f"        「{fact['statement']}」")
+    return 0
+
+
+def cmd_conflicts(config: Config, args) -> int:
+    with MemoryStore(config.memory_db) as store:
+        conflicts = store.list_conflicts(limit=args.limit)
+    if not conflicts:
+        print("没有待裁决的冲突。")
+        return 0
+    for conflict in conflicts:
+        print(f"[{conflict['id']}] {conflict['reason']}")
+        print(f"    A #{conflict['a_id']} ({conflict['a_ts'][11:19]}) {conflict['a_statement']}")
+        print(f"    B #{conflict['b_id']} ({conflict['b_ts'][11:19]}) {conflict['b_statement']}")
+    return 0
+
+
+def cmd_stats(config: Config, args) -> int:
+    with MemoryStore(config.memory_db) as store:
+        stats = store.stats()
+    print(f"记忆库      : {config.memory_db}")
+    print(f"事实        : {stats['facts']}")
+    for kind, count in stats["facts_by_kind"].items():
+        print(f"    {kind:<16} {count}")
+    print(f"事件        : {stats['episodes']}")
+    print(f"待裁决冲突  : {stats['conflicts_unresolved']}")
+    print(f"已处理轮次  : {stats['turns_processed']}")
+    for status, count in stats["turns_by_status"].items():
+        print(f"    {status:<16} {count}")
+    return 0
