@@ -243,11 +243,20 @@ function buildPanel() {
                 text: '保存',
                 onclick: () => {
                     cfg.proxyUrl = document.getElementById('std_proxy_url').value.trim() || DEFAULT_SETTINGS.proxyUrl;
+                    cfg.apiKey = document.getElementById('std_api_key').value.trim();
                     saveSettingsDebounced();
                     refresh();
                 },
             }),
             el('button', { class: 'menu_button', text: '刷新', onclick: refresh }),
+        ]),
+        el('div', { class: 'std-row' }, [
+            el('input', {
+                type: 'password',
+                id: 'std_api_key',
+                value: cfg.apiKey,
+                placeholder: 'API Key（PROXY_API_KEY 留空则不用填）',
+            }),
         ]),
         el('div', { id: 'std_status', class: 'std-status', text: '点「刷新」加载记忆' }),
     );
