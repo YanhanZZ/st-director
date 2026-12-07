@@ -46,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
         "what",
         nargs="?",
         default="all",
-        choices=["all", "extract", "retrieval", "conflicts", "longhorizon"],
+        choices=["all", "extract", "retrieval", "conflicts", "relationship", "longhorizon", "simulate"],
     )
     evaluate.add_argument("--turns", type=int, default=0, help="长程评估只跑前 N 轮")
     evaluate.add_argument("-v", "--verbose", action="store_true", help="长程评估逐轮打印")

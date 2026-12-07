@@ -1,0 +1,281 @@
+{
+  "note": "关系 / 情绪状态的确定性评估。每条用例是一串用户发言（可带抽取器输出），expect 里写方向性断言：xxx_min / xxx_max / xxx_rise / xxx_fall / stage / stage_path。",
+  "cases": [
+    {
+      "id": "warmup_disclosure",
+      "note": "只说自己的事、没冲突：亲近度上升、紧张保持 0；相邻两轮隔 1 天，信任会按 180 天半衰期微掉（0.30 -> 0.298），所以下界写 0.29",
+      "turns": [
+        {
+          "user": "我是插画师，在杭州工作",
+          "facts": [
+            {
+              "kind": "user_fact"
+            }
+          ]
+        },
+        {
+          "user": "我养了一只猫，叫团子",
+          "facts": [
+            {
+              "kind": "user_fact"
+            }
+          ]
+        },
+        {
+          "user": "我最近在画一本绘本",
+          "facts": [
+            {
+              "kind": "user_fact"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "closeness_rise": 0,
+        "tension_max": 0.01,
+        "trust_min": 0.29,
+        "stage": "初识"
+      }
+    },
+    {
+      "id": "affection_raises_closeness",
+      "note": "示好应该同时涨亲近和信任",
+      "turns": [
+        {
+          "user": "谢谢你，你真好",
+          "facts": []
+        },
+        {
+          "user": "有你真好，辛苦了",
+          "facts": []
+        }
+      ],
+      "expect": {
+        "closeness_min": 0.16,
+        "trust_min": 0.33,
+        "tension_max": 0.01
+      }
+    },
+    {
+      "id": "hostility_raises_tension",
+      "note": "被冒犯：紧张必须涨，亲近度不该涨",
+      "turns": [
+        {
+          "user": "你懂什么，烦死了",
+          "facts": []
+        }
+      ],
+      "expect": {
+        "tension_min": 0.1,
+        "closeness_max": 0.11
+      }
+    },
+    {
+      "id": "apology_repairs",
+      "note": "先冲突再道歉：紧张应该被打下来，信任回升",
+      "turns": [
+        {
+          "user": "你懂什么，别说了",
+          "facts": []
+        },
+        {
+          "user": "对不起，我刚才态度不好",
+          "facts": []
+        }
+      ],
+      "expect": {
+        "tension_max": 0.15,
+        "trust_min": 0.28
+      }
+    },
+    {
+      "id": "distress_lowers_mood",
+      "note": "情绪低：mood 变负，且不该被算成关系紧张",
+      "turns": [
+        {
+          "user": "我今天被上司骂了，好难受",
+          "facts": [],
+          "episodes": [
+            {
+              "valence": -0.7
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "mood_max": -0.1,
+        "tension_max": 0.05
+      }
+    },
+    {
+      "id": "cheer_raises_mood",
+      "note": "开心的事：mood 变正",
+      "turns": [
+        {
+          "user": "太好了，面试顺利过了",
+          "facts": [],
+          "episodes": [
+            {
+              "valence": 0.7
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "mood_min": 0.1,
+        "trust_min": 0.3
+      }
+    },
+    {
+      "id": "silence_decays_tension",
+      "note": "吵完架冷了 6 天：紧张按 3 天半衰期掉一半以上，亲近度几乎不动",
+      "base": {
+        "closeness": 0.4,
+        "trust": 0.5,
+        "tension": 0.6,
+        "mood": 0.0,
+        "stage": "熟络",
+        "turns": 5,
+        "last_ts": "2026-12-01T10:00:00Z"
+      },
+      "turns": [
+        {
+          "user": "好久没聊了",
+          "ts": "2026-12-07T10:00:00Z",
+          "facts": []
+        }
+      ],
+      "expect": {
+        "tension_max": 0.2,
+        "closeness_min": 0.35,
+        "closeness_max": 0.42,
+        "stage": "熟络"
+      }
+    },
+    {
+      "id": "closeness_is_capped",
+      "note": "亲近度封顶 0.9：再多的示好也不会把关系推成「依赖」",
+      "base": {
+        "closeness": 0.88,
+        "trust": 0.9,
+        "tension": 0.0,
+        "mood": 0.2,
+        "stage": "很亲近",
+        "turns": 50,
+        "last_ts": "2026-12-08T09:00:00Z"
+      },
+      "turns": [
+        {
+          "user": "谢谢你，你真好",
+          "facts": [],
+          "ts": "2026-12-08T11:00:00Z"
+        },
+        {
+          "user": "爱你，抱抱",
+          "facts": [],
+          "ts": "2026-12-08T12:00:00Z"
+        },
+        {
+          "user": "有你真好",
+          "facts": [],
+          "ts": "2026-12-08T13:00:00Z"
+        }
+      ],
+      "expect": {
+        "closeness_max": 0.9,
+        "closeness_min": 0.895,
+        "stage": "很亲近"
+      }
+    },
+    {
+      "id": "stage_progression",
+      "note": "从初识聊到熟络：阶段路径应该是单调的",
+      "turns": [
+        {
+          "user": "我是插画师",
+          "facts": [
+            {
+              "kind": "user_fact"
+            }
+          ]
+        },
+        {
+          "user": "我在杭州",
+          "facts": [
+            {
+              "kind": "user_fact"
+            }
+          ]
+        },
+        {
+          "user": "我养了一只猫",
+          "facts": [
+            {
+              "kind": "user_fact"
+            }
+          ]
+        },
+        {
+          "user": "我喜欢手冲咖啡",
+          "facts": [
+            {
+              "kind": "user_preference"
+            }
+          ]
+        },
+        {
+          "user": "我讨厌香菜",
+          "facts": [
+            {
+              "kind": "user_preference"
+            }
+          ]
+        },
+        {
+          "user": "我周末喜欢爬山",
+          "facts": [
+            {
+              "kind": "user_preference"
+            }
+          ]
+        },
+        {
+          "user": "我最近在学钢琴",
+          "facts": [
+            {
+              "kind": "user_fact"
+            }
+          ]
+        },
+        {
+          "user": "我妈退休了",
+          "facts": [
+            {
+              "kind": "user_fact"
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "stage_path": [
+          "初识",
+          "熟络"
+        ],
+        "closeness_min": 0.2
+      }
+    },
+    {
+      "id": "follow_through_raises_trust",
+      "note": "说到做到：信任应该比只闲聊涨得多",
+      "turns": [
+        {
+          "user": "面试办完了，终于搞定了",
+          "facts": []
+        }
+      ],
+      "expect": {
+        "trust_min": 0.33
+      }
+    }
+  ]
+}

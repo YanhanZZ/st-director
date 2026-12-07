@@ -101,6 +101,17 @@ class Config:
     memory_half_life_days: float
     memory_min_score: float
     memory_weights: tuple[float, float, float]
+    relationship_enabled: bool
+    relationship_inject: bool
+    relationship_max_chars: int
+    proactive_enabled: bool
+    proactive_poll_seconds: float
+    proactive_cooldown_hours: float
+    proactive_idle_minutes: float
+    proactive_max_nudges: int
+    proactive_quiet_hours: str
+    proactive_draft: bool
+    proactive_model: str
     safety_mode: str
     safety_age_group: str
     safety_content_level: str
@@ -138,6 +149,13 @@ class Config:
             "memory_top_k": self.memory_top_k,
             "memory_open_loops": self.memory_open_loops,
             "memory_poll_seconds": self.memory_poll_seconds,
+            "relationship_enabled": self.relationship_enabled,
+            "relationship_inject": self.relationship_inject,
+            "proactive_enabled": self.proactive_enabled,
+            "proactive_cooldown_hours": self.proactive_cooldown_hours,
+            "proactive_idle_minutes": self.proactive_idle_minutes,
+            "proactive_max_nudges": self.proactive_max_nudges,
+            "proactive_quiet_hours": self.proactive_quiet_hours,
             "safety_mode": self.safety_mode,
             "safety_age_group": self.safety_age_group,
             "safety_content_level": self.safety_content_level,
@@ -184,6 +202,17 @@ def load_config() -> Config:
         memory_half_life_days=_num(env.get("MEMORY_HALF_LIFE_DAYS"), 30.0),
         memory_min_score=_num(env.get("MEMORY_MIN_SCORE"), 0.35),
         memory_weights=_parse_weights(env.get("MEMORY_WEIGHTS"), (0.7, 0.2, 0.1)),
+        relationship_enabled=_bool(env.get("RELATIONSHIP_ENABLED"), True),
+        relationship_inject=_bool(env.get("RELATIONSHIP_INJECT"), True),
+        relationship_max_chars=_num(env.get("RELATIONSHIP_MAX_CHARS"), 220),
+        proactive_enabled=_bool(env.get("PROACTIVE_ENABLED"), False),
+        proactive_poll_seconds=_num(env.get("PROACTIVE_POLL_SECONDS"), 60.0),
+        proactive_cooldown_hours=_num(env.get("PROACTIVE_COOLDOWN_HOURS"), 12.0),
+        proactive_idle_minutes=_num(env.get("PROACTIVE_IDLE_MINUTES"), 30.0),
+        proactive_max_nudges=_num(env.get("PROACTIVE_MAX_NUDGES"), 2),
+        proactive_quiet_hours=env.get("PROACTIVE_QUIET_HOURS") or "23-8",
+        proactive_draft=_bool(env.get("PROACTIVE_DRAFT"), False),
+        proactive_model=env.get("PROACTIVE_MODEL") or "",
         safety_mode=(env.get("SAFETY_MODE") or "fixed").strip().lower(),
         safety_age_group=(env.get("SAFETY_AGE_GROUP") or "unknown").strip().lower(),
         safety_content_level=(env.get("SAFETY_CONTENT_LEVEL") or "standard").strip().lower(),

@@ -73,6 +73,11 @@ def flatten(report: dict) -> dict:
     if conflicts:
         for key in ("cases", "detection_correct", "convergence_correct", "active_correct"):
             flat[f"conflicts.{key}"] = conflicts[key]
+    relationship = report.get("relationship")
+    if relationship:
+        from .relationship import flatten as flatten_relationship
+
+        flat.update(flatten_relationship(relationship))
     return flat
 
 
@@ -125,6 +130,10 @@ def build_report(
         report["retrieval"] = run_retrieval()
     if what in ("all", "conflicts"):
         report["conflicts"] = run_conflicts()
+    if what in ("all", "relationship"):
+        from .relationship import run as run_relationship
+
+        report["relationship"] = run_relationship()
     return report
 
 
@@ -236,6 +245,11 @@ def cmd_eval(config: Config, args) -> int:
     if "conflicts" in report:
         print("== 冲突 ==")
         print(render_conflicts(report["conflicts"]))
+        print()
+    if "relationship" in report:
+        from .relationship import render as render_relationship
+
+        print(render_relationship(report["relationship"]))
         print()
 
     if args.record and collector is not None:

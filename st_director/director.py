@@ -91,6 +91,7 @@ def before_request(*, body: dict, turn_id: str, config=None) -> dict:
         if not query.strip():
             return {"body": body, "notes": notes}
 
+        relationship_text = ""
         with MemoryStore(config.memory_db) as store:
             selection = select(
                 store,
@@ -109,13 +110,33 @@ def before_request(*, body: dict, turn_id: str, config=None) -> dict:
                 profile_facts=config.memory_profile_facts,
             )
             text = render(selection, max_chars=config.memory_inject_max_chars)
-        if not text:
+            if getattr(config, "relationship_inject", False):
+                # 关系状态和长期记忆是两条独立的 system 消息：前者管语气，后者管内容，
+                # 分开放是为了改其中一条时不用重跑另一条的评估
+                from .memory.relationship import render as render_relationship
+
+                relationship_text = (
+                    render_relationship(
+                        store.get_relationship(),
+                        max_chars=getattr(config, "relationship_max_chars", 220),
+                    )
+                    or ""
+                )
+
+        extra: list[dict] = []
+        if text:
+            extra.append({"role": "system", "content": text})
+        if relationship_text:
+            extra.append({"role": "system", "content": relationship_text})
+        if not extra:
             return {"body": body, "notes": notes}
 
-        body = {**body, "messages": [*messages, {"role": "system", "content": text}]}
+        body = {**body, "messages": [*messages, *extra]}
         note = selection.as_note()
-        note["chars"] = len(text)
+        note["chars"] = len(text or "")  # 记忆可能是 None（库里还没有东西），别让 len() 炸掉注入
         notes.append({"memory": note})
+        if relationship_text:
+            notes.append({"relationship": {"chars": len(relationship_text)}})
     except Exception as err:  # 注入失败不能影响对话
         notes.append({"memory_error": f"{type(err).__name__}: {err}"})
     return {"body": body, "notes": notes}

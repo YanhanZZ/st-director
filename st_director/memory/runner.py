@@ -241,6 +241,7 @@ def run_extract(
                 llm=call,
                 dry_run=dry_run,
                 include_assistant=getattr(config, "memory_extract_assistant", True),
+                relationship_enabled=getattr(config, "relationship_enabled", True),
             )
             report.results.append(result)
             if verbose:

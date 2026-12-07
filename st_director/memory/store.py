@@ -74,6 +74,46 @@ CREATE TABLE IF NOT EXISTS conflicts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conflict_pair ON conflicts (fact_a, fact_b);
 
+CREATE TABLE IF NOT EXISTS relationship_state (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    closeness   REAL NOT NULL DEFAULT 0.1,
+    trust       REAL NOT NULL DEFAULT 0.3,
+    tension     REAL NOT NULL DEFAULT 0.0,
+    mood        REAL NOT NULL DEFAULT 0.0,
+    stage       TEXT NOT NULL DEFAULT '初识',
+    turns       INTEGER NOT NULL DEFAULT 0,
+    last_ts     TEXT,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS relationship_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id     TEXT NOT NULL,
+    turn_ts     TEXT NOT NULL,
+    reasons     TEXT NOT NULL,
+    deltas      TEXT NOT NULL,
+    after       TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_relationship_events_turn ON relationship_events (turn_id);
+
+CREATE TABLE IF NOT EXISTS proactive_messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    loop_id     INTEGER,
+    kind        TEXT NOT NULL,
+    intent      TEXT NOT NULL,
+    due         TEXT,
+    directive   TEXT NOT NULL,
+    draft       TEXT,
+    status      TEXT NOT NULL DEFAULT 'pending',
+    note        TEXT,
+    created_at  TEXT NOT NULL,
+    acted_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_proactive_status ON proactive_messages (status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_proactive_loop_pending
+    ON proactive_messages (loop_id) WHERE status = 'pending';
+
 CREATE TABLE IF NOT EXISTS processed_turns (
     turn_id      TEXT PRIMARY KEY,
     processed_at TEXT NOT NULL,
@@ -285,6 +325,141 @@ class MemoryStore:
         self.conn.commit()
         return added
 
+    # ---------- 关系 / 情绪状态 ----------
+
+    def get_relationship(self) -> dict:
+        """关系状态只有一行（单用户）。没有就返回一份初始值，不写库。"""
+        row = self.conn.execute("SELECT * FROM relationship_state WHERE id = 1").fetchone()
+        if row:
+            return dict(row)
+        return {
+            "id": 1,
+            "closeness": 0.1,
+            "trust": 0.3,
+            "tension": 0.0,
+            "mood": 0.0,
+            "stage": "初识",
+            "turns": 0,
+            "last_ts": None,
+            "updated_at": None,
+        }
+
+    def save_relationship(self, state: dict) -> None:
+        self.conn.execute(
+            """INSERT INTO relationship_state
+               (id, closeness, trust, tension, mood, stage, turns, last_ts, updated_at)
+               VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 closeness  = excluded.closeness,
+                 trust      = excluded.trust,
+                 tension    = excluded.tension,
+                 mood       = excluded.mood,
+                 stage      = excluded.stage,
+                 turns      = excluded.turns,
+                 last_ts    = excluded.last_ts,
+                 updated_at = excluded.updated_at""",
+            (
+                float(state["closeness"]),
+                float(state["trust"]),
+                float(state["tension"]),
+                float(state["mood"]),
+                str(state["stage"]),
+                int(state["turns"]),
+                state.get("last_ts"),
+                now_iso(),
+            ),
+        )
+        self.conn.commit()
+
+    def add_relationship_event(
+        self, turn_id: str, turn_ts: str, reasons: list[str], deltas: dict, after: dict
+    ) -> None:
+        """每次状态更新留一条 provenance：为什么变、变了多少、变成什么。"""
+        self.conn.execute(
+            """INSERT INTO relationship_events (turn_id, turn_ts, reasons, deltas, after, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                turn_id,
+                turn_ts,
+                json.dumps(reasons, ensure_ascii=False),
+                json.dumps(deltas, ensure_ascii=False),
+                json.dumps(after, ensure_ascii=False),
+                now_iso(),
+            ),
+        )
+        self.conn.commit()
+
+    def list_relationship_events(self, limit: int = 50) -> list[dict]:
+        return [
+            dict(row)
+            for row in self.conn.execute(
+                "SELECT * FROM relationship_events ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        ]
+
+    # ---------- 主动行为 / 定时触达 ----------
+
+    def add_proactive(self, *, loop_id: int | None, kind: str, intent: str, due: str | None, directive: str) -> int:
+        """排一条待发的主动消息。同一条未闭合事件只允许一条 pending。"""
+        if loop_id is not None:
+            existing = self.conn.execute(
+                "SELECT id FROM proactive_messages WHERE loop_id=? AND status='pending'", (loop_id,)
+            ).fetchone()
+            if existing:
+                return int(existing["id"])
+        cursor = self.conn.execute(
+            """INSERT INTO proactive_messages (loop_id, kind, intent, due, directive, status, created_at)
+               VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
+            (loop_id, kind, intent, due, directive, now_iso()),
+        )
+        self.conn.commit()
+        return int(cursor.lastrowid)
+
+    def list_proactive(self, status: str = "pending", limit: int = 20) -> list[dict]:
+        sql = "SELECT * FROM proactive_messages"
+        params: list = []
+        if status:
+            sql += " WHERE status = ?"
+            params.append(status)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
+    def get_proactive(self, message_id: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM proactive_messages WHERE id=?", (message_id,)).fetchone()
+        return dict(row) if row else None
+
+    def set_proactive_status(self, message_id: int, status: str, note: str = "") -> bool:
+        if status not in ("sent", "dismissed", "snoozed", "pending"):
+            return False
+        cursor = self.conn.execute(
+            "UPDATE proactive_messages SET status=?, note=?, acted_at=? WHERE id=?",
+            (status, note or None, now_iso() if status != "pending" else None, message_id),
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def set_proactive_draft(self, message_id: int, draft: str) -> bool:
+        cursor = self.conn.execute(
+            "UPDATE proactive_messages SET draft=? WHERE id=?", (draft, message_id)
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def nudge_count(self, loop_id: int) -> int:
+        """这条未闭合事件已经主动提过几次（含已发送 / 已忽略）。"""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM proactive_messages WHERE loop_id=? AND status IN ('sent','dismissed')",
+            (loop_id,),
+        ).fetchone()
+        return int(row["n"])
+
+    def last_proactive_ts(self) -> str | None:
+        row = self.conn.execute(
+            "SELECT created_at FROM proactive_messages ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        return row["created_at"] if row else None
+
     # ---------- 用户纠错 ----------
 
     def _resolve_conflicts_for(self, fact_id: int) -> None:
@@ -443,5 +618,8 @@ class MemoryStore:
             "open_loops_total": count("SELECT COUNT(*) FROM open_loops"),
             "conflicts_unresolved": count("SELECT COUNT(*) FROM conflicts WHERE resolved = 0"),
             "turns_processed": count("SELECT COUNT(*) FROM processed_turns"),
+            "relationship": self.get_relationship(),
+            "proactive_pending": count("SELECT COUNT(*) FROM proactive_messages WHERE status='pending'"),
+            "proactive_sent": count("SELECT COUNT(*) FROM proactive_messages WHERE status='sent'"),
             "turns_by_status": by_status,
         }

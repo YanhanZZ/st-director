@@ -120,6 +120,7 @@ class TurnResult:
     error: str | None = None
     raw_output: str | None = None
     record: dict | None = None  # 原始轨迹记录，worker 重试时要用
+    relationship: dict | None = None  # 这一轮之后的关系状态（更新过才有）
 
 
 def clip(text: str, limit: int) -> str:
@@ -365,7 +366,15 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], lis
 # ---------- 单轮抽取 ----------
 
 
-def extract_turn(store, record: dict, *, llm, dry_run: bool = False, include_assistant: bool = True) -> TurnResult:
+def extract_turn(
+    store,
+    record: dict,
+    *,
+    llm,
+    dry_run: bool = False,
+    include_assistant: bool = True,
+    relationship_enabled: bool = True,
+) -> TurnResult:
     """对一条轨迹记录做抽取。llm 是 messages -> raw text 的可调用对象，方便测试替换。"""
     turn_id = record.get("turn_id", "")
     turn_ts = record.get("ts_start", "")
@@ -395,6 +404,16 @@ def extract_turn(store, record: dict, *, llm, dry_run: bool = False, include_ass
     added = store.add_facts(turn_id, turn_ts, facts)
     episodes_added = store.add_episodes(turn_id, turn_ts, episodes)
     loops_added = store.add_open_loops(turn_id, turn_ts, loops) if loops else 0
+
+    relationship = None
+    if relationship_enabled:
+        # 关系状态跟着抽取走：同一处更新，代理和评估走的是同一条代码路径
+        try:
+            from .relationship import update_from_turn
+
+            relationship = update_from_turn(store, record, facts=facts, episodes=episodes)
+        except Exception as err:  # 状态更新失败不能影响记忆写入
+            warnings.append(f"关系状态更新失败：{type(err).__name__}: {err}")
     store.mark_processed(
         turn_id,
         "extracted",
@@ -416,4 +435,5 @@ def extract_turn(store, record: dict, *, llm, dry_run: bool = False, include_ass
         episodes_added=episodes_added,
         warnings=warnings,
         record=record,
+        relationship=relationship,
     )
