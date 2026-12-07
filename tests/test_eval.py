@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -235,6 +236,130 @@ class ConflictsTest(unittest.TestCase):
         self.assertEqual(report["detection_correct"], report["cases"])
         self.assertEqual(report["convergence_correct"], report["cases"])
         self.assertEqual(report["active_correct"], report["cases"])
+
+
+class LongHorizonTest(unittest.TestCase):
+    """长程评估：回放重算必须确定，未落地记忆要能抓出来。"""
+
+    def setUp(self):
+        from st_director.eval.longhorizon import TurnResult, load_replay, load_scenario
+
+        self.TurnResult = TurnResult
+        self.turns = load_replay(FIXTURES / "longhorizon_replay.json")
+        self.scenario = load_scenario()
+
+    def test_scenario_shape(self):
+        self.assertGreaterEqual(len(self.scenario["turns"]), 30)
+        probes = [t for t in self.scenario["turns"] if t.get("probe")]
+        self.assertGreaterEqual(len(probes), 10)
+        self.assertIn("林夏", self.scenario["persona"])
+
+    def test_replay_matches_baseline(self):
+        from st_director.eval.longhorizon import score
+        from st_director.eval.report import compare, flatten_longhorizon
+
+        report = score(self.turns, scenario=self.scenario)
+        baseline = json.loads((FIXTURES / "longhorizon_baseline.json").read_text(encoding="utf-8"))
+        self.assertEqual(compare(flatten_longhorizon(report), baseline), [])
+
+    def test_score_uses_scenario_expectations(self):
+        from st_director.eval.longhorizon import score
+
+        turn = self.TurnResult(index=1, user="你还记得我是做什么的吗", reply="你是插画师", injected="", injected_chars=0, memory_after=[])
+        report = score([turn], scenario={"turns": [{"user": "x", "expect_reply": ["插画师"], "probe": "职业"}]})
+        self.assertEqual(report["probe_hits"], 1)
+        self.assertEqual(report["probe_recall"], 1.0)
+
+    def test_ungrounded_memory_flags_assistant_only_facts(self):
+        from st_director.eval.longhorizon import ungrounded_memory
+
+        turns = [
+            self.TurnResult(
+                index=1,
+                user="我是插画师，住在杭州",
+                reply="我记得你住在小巷子，你喜欢画画",
+                injected="",
+                injected_chars=0,
+                memory_after=[],
+            ),
+            self.TurnResult(
+                index=2,
+                user="今天天气不错",
+                reply="好的",
+                injected="",
+                injected_chars=0,
+                memory_after=["用户是插画师", "用户住在小巷子", "用户喜欢画画"],
+            ),
+        ]
+        result = ungrounded_memory(turns)
+        self.assertIn("用户住在小巷子", result["suspect"])
+        self.assertIn("用户喜欢画画", result["suspect"])
+        self.assertNotIn("用户是插画师", result["suspect"])
+
+    def test_grounded_memory_is_not_flagged(self):
+        from st_director.eval.longhorizon import ungrounded_memory
+
+        turns = [
+            self.TurnResult(index=1, user="我养了一只橘猫叫年糕", reply="好名字", injected="", injected_chars=0, memory_after=["用户养了年糕"]),
+        ]
+        self.assertEqual(ungrounded_memory(turns)["suspect"], [])
+
+    def test_ooc_markers_are_detected(self):
+        from st_director.eval.longhorizon import score
+
+        turn = self.TurnResult(
+            index=1, user="你好", reply="根据记忆，你上次说过", injected="", injected_chars=0, memory_after=[]
+        )
+        self.assertEqual(score([turn])["ooc_count"], 1)
+
+    def test_probe_miss_is_reported_with_reply(self):
+        from st_director.eval.longhorizon import score
+
+        turn = self.TurnResult(
+            index=1,
+            user="你记得我住哪吗",
+            reply="你住在小巷子",
+            injected="",
+            injected_chars=0,
+            memory_after=[],
+            probe="城市",
+            expect_reply=["杭州"],
+        )
+        report = score([turn])
+        self.assertEqual(report["probe_hits"], 0)
+        self.assertEqual(report["probe_details"][0]["reply"], "你住在小巷子")
+
+
+class IncludeAssistantTest(unittest.TestCase):
+    def test_assistant_line_is_omitted(self):
+        from st_director.memory.extract import build_messages
+
+        with_assistant = build_messages("我是插画师", "你上次说喜欢咖啡")
+        without = build_messages("我是插画师", "你上次说喜欢咖啡", include_assistant=False)
+        self.assertIn("助手：", with_assistant[1]["content"])
+        self.assertNotIn("助手：", without[1]["content"])
+        self.assertIn("插画师", without[1]["content"])
+
+    def test_extract_turn_passes_flag_through(self):
+        from st_director.memory.extract import extract_turn
+        from st_director.memory.store import MemoryStore
+
+        seen = {}
+
+        def spy(messages):
+            seen["content"] = messages[1]["content"]
+            return json.dumps({"facts": [], "episodes": [], "open_loops": []})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with MemoryStore(Path(tmp) / "m.sqlite3") as store:
+                record = {
+                    "turn_id": "t1",
+                    "ts_start": "2026-12-07T00:00:00.000Z",
+                    "request": {"messages": [{"role": "user", "content": "我是插画师"}]},
+                    "response": {"content": "你上次说喜欢咖啡"},
+                }
+                extract_turn(store, record, llm=spy, include_assistant=False)
+        self.assertNotIn("助手：", seen["content"])
 
 
 class BaselineTest(unittest.TestCase):

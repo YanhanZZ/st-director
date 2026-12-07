@@ -1,0 +1,19 @@
+{
+  "longhorizon.avg_injected_chars": 277.1,
+  "longhorizon.avg_reply_chars": 47.0,
+  "longhorizon.errors": 0,
+  "longhorizon.final_memory_items": 38,
+  "longhorizon.forbid_cases": 1,
+  "longhorizon.forbid_violations": 0,
+  "longhorizon.max_injected_chars": 378,
+  "longhorizon.memory_capture": 0.9444444444444444,
+  "longhorizon.memory_checks": 18,
+  "longhorizon.memory_hits": 17,
+  "longhorizon.ooc_count": 0,
+  "longhorizon.probe_hits": 13,
+  "longhorizon.probe_recall": 0.9285714285714286,
+  "longhorizon.probes": 14,
+  "longhorizon.reply_trend": -1.2999999999999972,
+  "longhorizon.turns": 40,
+  "longhorizon.ungrounded_memory": 0
+}

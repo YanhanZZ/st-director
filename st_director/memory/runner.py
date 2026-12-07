@@ -235,7 +235,13 @@ def run_extract(
                 report.skipped["超过 --limit"] = report.skipped.get("超过 --limit", 0) + 1
                 continue
 
-            result = extract_turn(store, record, llm=call, dry_run=dry_run)
+            result = extract_turn(
+                store,
+                record,
+                llm=call,
+                dry_run=dry_run,
+                include_assistant=getattr(config, "memory_extract_assistant", True),
+            )
             report.results.append(result)
             if verbose:
                 print(f"[{result.turn_id[:8]}] {result.status}")

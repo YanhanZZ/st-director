@@ -84,6 +84,7 @@ def build_report(
     replay: Path | str | None = None,
     today=None,
     collector: dict | None = None,
+    include_assistant: bool = True,
 ) -> dict:
     report: dict = {}
     if what in ("all", "extract"):
@@ -95,7 +96,14 @@ def build_report(
             outputs = json.loads(Path(replay).read_text(encoding="utf-8"))
             scores = run_replay(cases, outputs, config=config)
         else:
-            scores = run_extraction(cases, make_llm(config), config=config, today=today, collector=collector)
+            scores = run_extraction(
+                cases,
+                make_llm(config),
+                config=config,
+                today=today,
+                collector=collector,
+                include_assistant=include_assistant,
+            )
         report["extraction"] = aggregate(scores)
     if what in ("all", "retrieval"):
         report["retrieval"] = run_retrieval()
@@ -104,7 +112,72 @@ def build_report(
     return report
 
 
+LONGHORIZON_SCALARS = (
+    "turns",
+    "errors",
+    "probes",
+    "probe_hits",
+    "probe_recall",
+    "forbid_cases",
+    "forbid_violations",
+    "ooc_count",
+    "memory_checks",
+    "memory_hits",
+    "memory_capture",
+    "avg_reply_chars",
+    "reply_trend",
+    "avg_injected_chars",
+    "max_injected_chars",
+    "final_memory_items",
+    "ungrounded_memory",
+)
+
+
+def flatten_longhorizon(report: dict) -> dict:
+    return {f"longhorizon.{key}": report[key] for key in LONGHORIZON_SCALARS}
+
+
 def cmd_eval(config: Config, args) -> int:
+    if args.what == "longhorizon":
+        from .longhorizon import load_replay, load_scenario, run_scenario, save_replay, score
+        from .longhorizon import render as render_longhorizon
+
+        if args.replay:
+            turns = load_replay(args.replay)
+            print(f"回放 {len(turns)} 轮：{args.replay}")
+        else:
+            def progress(result, notes):
+                injected = "有" if result.injected else "无"
+                print(
+                    f"  第 {result.index:>2} 轮  注入{injected}（{result.injected_chars} 字符）  "
+                    f"回复 {len(result.reply)} 字符  记忆 {len(result.memory_after)} 条",
+                    flush=True,
+                )
+
+            turns = run_scenario(config, max_turns=args.turns or None, on_turn=progress)
+        report = score(turns, scenario=load_scenario())
+        print()
+        print(render_longhorizon(report, verbose=args.verbose))
+
+        if args.record:
+            save_replay(turns, args.record)
+            print(f"\n整段对话已录制：{args.record}")
+        flat = flatten_longhorizon(report)
+        if args.update_baseline:
+            path = Path(args.update_baseline)
+            path.write_text(json.dumps(flat, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(f"基线已更新：{path}")
+        if args.check_baseline:
+            baseline = json.loads(Path(args.check_baseline).read_text(encoding="utf-8"))
+            diffs = compare(flat, baseline)
+            if diffs:
+                print(f"基线比对失败（{len(diffs)} 项不一致）：")
+                for diff in diffs:
+                    print(f"  {diff}")
+                return 1
+            print(f"基线比对通过（{len(baseline)} 项指标一致）")
+        return 0
+
     if args.sweep:
         from .sweep import best, render_sweep, sweep
 
@@ -125,7 +198,12 @@ def cmd_eval(config: Config, args) -> int:
     try:
         collector: dict = {} if args.record else None
         report = build_report(
-            config, args.what, dataset=args.dataset, replay=args.replay, collector=collector
+            config,
+            args.what,
+            dataset=args.dataset,
+            replay=args.replay,
+            collector=collector,
+            include_assistant=args.assistant_text,
         )
     except ValueError as err:
         print(str(err))

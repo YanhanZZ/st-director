@@ -117,11 +117,18 @@ def turn_texts(record: dict) -> tuple[str, str]:
     return user_text.strip(), assistant_text.strip()
 
 
-def build_messages(user_text: str, assistant_text: str, today: str | None = None) -> list[dict]:
-    excerpt = (
-        f"用户：{clip(user_text, MAX_EXCERPT_CHARS)}\n"
-        f"助手：{clip(assistant_text, MAX_EXCERPT_CHARS)}"
-    )
+def build_messages(
+    user_text: str,
+    assistant_text: str,
+    today: str | None = None,
+    *,
+    include_assistant: bool = True,
+) -> list[dict]:
+    excerpt = f"用户：{clip(user_text, MAX_EXCERPT_CHARS)}"
+    if include_assistant:
+        # 不给助手回复的话，抽取器物理上不可能把助手编造的内容当成用户事实——
+        # 长程评估里「幻觉被写进记忆再被注入」的自强化循环就是从这里来的。
+        excerpt += f"\n助手：{clip(assistant_text, MAX_EXCERPT_CHARS)}"
     today = today or date.today().isoformat()
     return [
         {"role": "system", "content": f"{INSTRUCTION}\n\n今天是 {today}。"},
@@ -307,14 +314,14 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], lis
 # ---------- 单轮抽取 ----------
 
 
-def extract_turn(store, record: dict, *, llm, dry_run: bool = False) -> TurnResult:
+def extract_turn(store, record: dict, *, llm, dry_run: bool = False, include_assistant: bool = True) -> TurnResult:
     """对一条轨迹记录做抽取。llm 是 messages -> raw text 的可调用对象，方便测试替换。"""
     turn_id = record.get("turn_id", "")
     turn_ts = record.get("ts_start", "")
     user_text, assistant_text = turn_texts(record)
 
     try:
-        raw = llm(build_messages(user_text, assistant_text))
+        raw = llm(build_messages(user_text, assistant_text, include_assistant=include_assistant))
     except Exception as err:  # 网络、HTTP、空正文都归为 llm_error，不中断整批
         message = f"{type(err).__name__}: {err}"
         if not dry_run:

@@ -43,13 +43,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     evaluate = commands.add_parser("eval", help="评估闭环：抽取 / 检索 / 冲突")
     evaluate.add_argument(
-        "what", nargs="?", default="all", choices=["all", "extract", "retrieval", "conflicts"]
+        "what",
+        nargs="?",
+        default="all",
+        choices=["all", "extract", "retrieval", "conflicts", "longhorizon"],
     )
-    evaluate.add_argument("--replay", default="", help="用录下来的模型输出重算，不调用模型（CI 用）")
+    evaluate.add_argument("--turns", type=int, default=0, help="长程评估只跑前 N 轮")
+    evaluate.add_argument("-v", "--verbose", action="store_true", help="长程评估逐轮打印")
+    evaluate.add_argument(
+        "--replay",
+        default="",
+        help="回放：extract 用录下来的模型输出；longhorizon 用录下来的整段对话（CI 用）",
+    )
     evaluate.add_argument("--dataset", default="", help="评估集路径（默认 tests/fixtures/eval_turns.json）")
     evaluate.add_argument("--json", dest="json_path", default="", help="把完整结果写成 JSON")
     evaluate.add_argument("--record", default="", help="把这次模型原始输出录成回放文件")
     evaluate.add_argument("--sweep", action="store_true", help="检索参数扫描（只对 retrieval 有效）")
+    evaluate.add_argument(
+        "--assistant-text",
+        action="store_true",
+        help="抽取时把助手回复也喂给抽取器（默认不给，见 docs/eval.md 的对照实验）",
+    )
     evaluate.add_argument("--check-baseline", default="", help="和基线比对，不一致则退出码 1")
     evaluate.add_argument("--update-baseline", default="", help="把这次结果写成新基线")
 

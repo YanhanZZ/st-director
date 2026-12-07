@@ -32,6 +32,12 @@ jobs:
             --replay tests/fixtures/eval_replay.json \
             --check-baseline tests/fixtures/eval_baseline.json
 
+      - name: 长程一致性（回放 + 基线比对）
+        run: |
+          python -m st_director eval longhorizon \
+            --replay tests/fixtures/longhorizon_replay.json \
+            --check-baseline tests/fixtures/longhorizon_baseline.json
+
       - name: 语法检查
         run: python -m compileall -q st_director tools tests
 

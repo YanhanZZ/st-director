@@ -86,6 +86,7 @@ class Config:
     memory_model: str
     memory_reasoning_effort: str
     memory_json_mode: bool
+    memory_extract_assistant: bool
     memory_auto: bool
     memory_poll_seconds: float
     memory_max_attempts: int
@@ -126,6 +127,7 @@ class Config:
             "memory_model": self.memory_model or None,
             "memory_reasoning_effort": self.memory_reasoning_effort or None,
             "memory_json_mode": self.memory_json_mode,
+            "memory_extract_assistant": self.memory_extract_assistant,
             "memory_auto": self.memory_auto,
             "memory_inject": self.memory_inject,
             "memory_inject_max_chars": self.memory_inject_max_chars,
@@ -167,6 +169,7 @@ def load_config() -> Config:
         memory_model=env.get("MEMORY_MODEL") or "",
         memory_reasoning_effort=env.get("MEMORY_REASONING_EFFORT", "none"),
         memory_json_mode=_bool(env.get("MEMORY_JSON_MODE"), True),
+        memory_extract_assistant=_bool(env.get("MEMORY_EXTRACT_ASSISTANT"), False),
         memory_auto=_bool(env.get("MEMORY_AUTO"), True),
         memory_poll_seconds=_num(env.get("MEMORY_POLL_SECONDS"), 20.0),
         memory_max_attempts=_num(env.get("MEMORY_MAX_ATTEMPTS"), 3),

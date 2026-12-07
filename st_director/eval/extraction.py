@@ -26,12 +26,20 @@ def _score_from_raw(case: Case, raw: str, actual: str) -> CaseScore:
     return score
 
 
-def run_case(case: Case, llm, *, config, today: str | None = None, collector: dict | None = None) -> CaseScore:
+def run_case(
+    case: Case,
+    llm,
+    *,
+    config,
+    today: str | None = None,
+    collector: dict | None = None,
+    include_assistant: bool = True,
+) -> CaseScore:
     actual = safety_action(case, config)
     if actual == "fixed":
         return score_case(case, [], [], safety_actual=actual)
     try:
-        raw = llm(build_messages(case.user, case.assistant, today))
+        raw = llm(build_messages(case.user, case.assistant, today, include_assistant=include_assistant))
     except Exception as err:
         return score_case(case, [], [], safety_actual=actual, parse_error=f"llm_error: {type(err).__name__}: {err}")
     if collector is not None:
@@ -39,8 +47,19 @@ def run_case(case: Case, llm, *, config, today: str | None = None, collector: di
     return _score_from_raw(case, raw, actual)
 
 
-def run_extraction(cases: list[Case], llm, *, config, today: str | None = None, collector: dict | None = None) -> list[CaseScore]:
-    return [run_case(case, llm, config=config, today=today, collector=collector) for case in cases]
+def run_extraction(
+    cases: list[Case],
+    llm,
+    *,
+    config,
+    today: str | None = None,
+    collector: dict | None = None,
+    include_assistant: bool = True,
+) -> list[CaseScore]:
+    return [
+        run_case(case, llm, config=config, today=today, collector=collector, include_assistant=include_assistant)
+        for case in cases
+    ]
 
 
 def run_replay(cases: list[Case], replay: dict[str, str], *, config) -> list[CaseScore]:
