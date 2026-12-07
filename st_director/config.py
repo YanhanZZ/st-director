@@ -101,6 +101,12 @@ class Config:
     memory_half_life_days: float
     memory_min_score: float
     memory_weights: tuple[float, float, float]
+    memory_guard_grounding: bool
+    memory_guard_grounding_facts: bool
+    memory_guard_grounding_loops: bool
+    memory_guard_example_leak: bool
+    memory_guard_speech_act: bool
+    memory_guard_subject: bool
     relationship_enabled: bool
     relationship_inject: bool
     relationship_max_chars: int
@@ -150,6 +156,12 @@ class Config:
             "memory_top_k": self.memory_top_k,
             "memory_open_loops": self.memory_open_loops,
             "memory_poll_seconds": self.memory_poll_seconds,
+            "memory_guard_grounding": self.memory_guard_grounding,
+            "memory_guard_grounding_facts": self.memory_guard_grounding_facts,
+            "memory_guard_grounding_loops": self.memory_guard_grounding_loops,
+            "memory_guard_example_leak": self.memory_guard_example_leak,
+            "memory_guard_speech_act": self.memory_guard_speech_act,
+            "memory_guard_subject": self.memory_guard_subject,
             "relationship_enabled": self.relationship_enabled,
             "relationship_inject": self.relationship_inject,
             "proactive_enabled": self.proactive_enabled,
@@ -204,6 +216,14 @@ def load_config() -> Config:
         memory_half_life_days=_num(env.get("MEMORY_HALF_LIFE_DAYS"), 30.0),
         memory_min_score=_num(env.get("MEMORY_MIN_SCORE"), 0.35),
         memory_weights=_parse_weights(env.get("MEMORY_WEIGHTS"), (0.7, 0.2, 0.1)),
+        memory_guard_grounding=_bool(env.get("MEMORY_GUARD_GROUNDING"), True),
+        # 事实的痕迹检查默认关：会误杀同义词（「母亲」对「我妈」），
+        # 实测 P 0.85 -> 0.92 但 R 0.79 -> 0.73，不划算（见 docs/eval.md 的消融）
+        memory_guard_grounding_facts=_bool(env.get("MEMORY_GUARD_GROUNDING_FACTS"), False),
+        memory_guard_grounding_loops=_bool(env.get("MEMORY_GUARD_GROUNDING_LOOPS"), True),
+        memory_guard_example_leak=_bool(env.get("MEMORY_GUARD_EXAMPLE_LEAK"), True),
+        memory_guard_speech_act=_bool(env.get("MEMORY_GUARD_SPEECH_ACT"), True),
+        memory_guard_subject=_bool(env.get("MEMORY_GUARD_SUBJECT"), True),
         relationship_enabled=_bool(env.get("RELATIONSHIP_ENABLED"), True),
         relationship_inject=_bool(env.get("RELATIONSHIP_INJECT"), True),
         relationship_max_chars=_num(env.get("RELATIONSHIP_MAX_CHARS"), 220),

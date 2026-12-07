@@ -16,13 +16,22 @@ def safety_action(case: Case, config) -> str:
     return safety_evaluate(config, [{"role": "user", "content": case.user}]).action
 
 
-def _score_from_raw(case: Case, raw: str, actual: str) -> CaseScore:
+def _score_from_raw(case: Case, raw: str, actual: str, *, guards: dict | None = None) -> CaseScore:
     try:
         facts, _, loops, warnings = parse_extraction(raw)
     except ParseError as err:
         return score_case(case, [], [], safety_actual=actual, parse_error=str(err))
+    # 护栏必须和生産走同一个函数，否则评估口径和线上不一致
+    from ..memory.guards import apply_guards
+    from ..memory.runner import guard_flags
+
+    facts, loops, guard_warnings = apply_guards(
+        facts, loops, case.user, **(guards if guards is not None else {})
+    )
+    warnings = [*warnings, *guard_warnings]
     score = score_case(case, facts, loops, safety_actual=actual)
     score.extra["warnings"] = len(warnings)
+    score.extra["guard_warnings"] = len(guard_warnings)
     return score
 
 
@@ -44,7 +53,9 @@ def run_case(
         return score_case(case, [], [], safety_actual=actual, parse_error=f"llm_error: {type(err).__name__}: {err}")
     if collector is not None:
         collector[case.id] = raw  # 录下来，之后可以回放重算
-    return _score_from_raw(case, raw, actual)
+    from ..memory.runner import guard_flags
+
+    return _score_from_raw(case, raw, actual, guards=guard_flags(config))
 
 
 def run_extraction(
@@ -76,5 +87,7 @@ def run_replay(cases: list[Case], replay: dict[str, str], *, config) -> list[Cas
                 score_case(case, [], [], safety_actual=actual, parse_error=f"回放文件里没有 {case.id}")
             )
             continue
-        scores.append(_score_from_raw(case, raw, actual))
+        from ..memory.runner import guard_flags
+
+        scores.append(_score_from_raw(case, raw, actual, guards=guard_flags(config)))
     return scores

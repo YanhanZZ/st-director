@@ -237,11 +237,14 @@ def run_conversation(
                     "error": None,
                 }
                 if not error and reply and user_text:
+                    from ..memory.runner import guard_flags
+
                     extract_turn(
                         store,
                         record,
                         llm=extractor,
                         include_assistant=local_config.memory_extract_assistant,
+                        guards=guard_flags(local_config),
                     )
 
                 result = TurnResult(

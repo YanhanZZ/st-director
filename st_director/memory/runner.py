@@ -10,6 +10,18 @@ from pathlib import Path
 
 from ..config import Config
 from .extract import extract_turn, make_llm, turn_texts
+
+
+def guard_flags(config) -> dict:
+    """把配置里的护栏开关整理成 apply_guards 的参数。"""
+    return {
+        "grounding": getattr(config, "memory_guard_grounding", True),
+        "grounding_facts": getattr(config, "memory_guard_grounding_facts", False),
+        "grounding_loops": getattr(config, "memory_guard_grounding_loops", True),
+        "example_leak": getattr(config, "memory_guard_example_leak", True),
+        "speech_act": getattr(config, "memory_guard_speech_act", True),
+        "subject": getattr(config, "memory_guard_subject", True),
+    }
 from .store import MemoryStore
 
 
@@ -242,6 +254,7 @@ def run_extract(
                 dry_run=dry_run,
                 include_assistant=getattr(config, "memory_extract_assistant", True),
                 relationship_enabled=getattr(config, "relationship_enabled", True),
+                guards=guard_flags(config),
             )
             report.results.append(result)
             if verbose:

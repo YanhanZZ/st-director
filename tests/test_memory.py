@@ -469,17 +469,41 @@ class ExtractTurnTest(unittest.TestCase):
             "episodes": [],
             "open_loops": [{"subject": "用户", "intent": "周五面试", "due": "2026-12-12"}],
         }
-        result = extract_turn(self.store, self.record, llm=stub_llm(payload))
+        # 用户这句话里得真的提到面试，否则会被可追溯护栏拦掉（见 test_guards.py）
+        record = make_record(user="我周五要面试")
+        result = extract_turn(self.store, record, llm=stub_llm(payload))
         self.assertEqual(result.status, "extracted")
         self.assertEqual(result.open_loops_added, 1)
         self.assertEqual(self.store.list_open_loops("open")[0]["intent"], "周五面试")
 
     def test_warnings_are_returned(self):
         payload = {"facts": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师"}, {"kind": "bogus"}]}
-        result = extract_turn(self.store, self.record, llm=stub_llm(payload))
+        result = extract_turn(self.store, make_record(user="我是插画师"), llm=stub_llm(payload))
         self.assertEqual(result.status, "extracted")
         self.assertEqual(result.added, 1)
         self.assertTrue(result.warnings)
+
+    def test_guards_can_be_disabled(self):
+        """护栏是可选的第二道防线：关掉之后，无依据的待办也能写进去（用于对照实验）。"""
+        payload = {
+            "facts": [],
+            "episodes": [],
+            "open_loops": [{"subject": "用户", "intent": "周五面试", "due": "2026-12-12"}],
+        }
+        result = extract_turn(
+            self.store,
+            make_record(user="今天天气不错"),
+            llm=stub_llm(payload),
+            guards={
+                "grounding": False,
+                "grounding_facts": False,
+                "grounding_loops": False,
+                "example_leak": False,
+                "speech_act": False,
+                "subject": False,
+            },
+        )
+        self.assertEqual(result.open_loops_added, 1)
 
 
 class CursorTest(unittest.TestCase):

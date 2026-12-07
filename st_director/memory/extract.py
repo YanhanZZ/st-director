@@ -13,6 +13,7 @@ from datetime import date
 
 from ..config import Config
 from ..upstream import open_upstream, resolve_model
+from .guards import apply_guards
 from .store import ALLOWED_KINDS, normalize
 
 PROMPT_VERSION = "v2+guard"
@@ -374,6 +375,7 @@ def extract_turn(
     dry_run: bool = False,
     include_assistant: bool = True,
     relationship_enabled: bool = True,
+    guards: dict | None = None,
 ) -> TurnResult:
     """对一条轨迹记录做抽取。llm 是 messages -> raw text 的可调用对象，方便测试替换。"""
     turn_id = record.get("turn_id", "")
@@ -395,6 +397,10 @@ def extract_turn(
         if not dry_run:
             store.mark_processed(turn_id, "parse_error", error=str(err), raw_output=clipped)
         return TurnResult(turn_id, "parse_error", error=str(err), raw_output=clipped, record=record)
+
+    # 第二道防线：可追溯 / 言语行为 / 主体必须是用户。评估侧走同一个函数，口径一致。
+    facts, loops, guard_warnings = apply_guards(facts, loops, user_text, **(guards or {}))
+    warnings = [*warnings, *guard_warnings]
 
     if dry_run:
         return TurnResult(
