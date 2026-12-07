@@ -1,0 +1,163 @@
+# st-director
+
+SillyTavern 的接入层：一个**零依赖的 OpenAI 兼容代理**，把 ST 的对话请求转发给真正的模型服务，
+同时把每一轮完整落盘成 JSONL 轨迹日志。
+
+它现在的定位是整个项目的**第 0 阶段地基**——先让 ST 能跑通、让每一轮都被完整记录下来，
+后面再在这个位置长出 Director Agent（定时器 / 记忆 / 知识库编排）和 agentic RL 的训练数据管线。
+
+```
+SillyTavern ──(OpenAI 兼容)──> st-director ──> 真实模型服务
+                                   │
+                                   └──> logs/trajectory-YYYY-MM-DD.jsonl
+```
+
+**Python 3.11+，只用标准库**，不需要 `pip install` 任何东西。
+
+## 快速开始
+
+```bash
+cd /Users/yanhan/Programs/st-director
+cp .env.example .env                          # 填 UPSTREAM_BASE_URL / UPSTREAM_API_KEY
+/Users/yanhan/anaconda3/bin/python -m st_director
+```
+
+> 用绝对路径是因为本机的 `python3` 是 3.7 且基本不可用；`python` 指向 anaconda 的 3.11。
+> 版本不够时程序会直接报错并提示可用的解释器。
+
+看到 `st-director listening on http://127.0.0.1:8787` 就起来了。
+然后在 SillyTavern 里把接口指过来，详见 [docs/st-setup.md](docs/st-setup.md)。
+
+想装成命令也可以（可选，需要 setuptools，不用联网）：
+
+```bash
+/Users/yanhan/anaconda3/bin/python -m pip install -e . --no-build-isolation
+st-director            # 等价于 python -m st_director
+st-director check      # 打印解析后的配置，不启动服务
+```
+
+先不动 ST 也能验证：
+
+```bash
+curl -s http://127.0.0.1:8787/health
+curl -s http://127.0.0.1:8787/v1/models
+curl -s http://127.0.0.1:8787/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"st-director","messages":[{"role":"user","content":"你好"}]}'
+```
+
+跑自带测试（不需要外网、不需要 key）：
+
+```bash
+/Users/yanhan/anaconda3/bin/python -m unittest tests.test_smoke tests.test_memory -v
+```
+
+- `tests.test_smoke`（23 项）：起一个本地假上游，跑非流式 / SSE 流式 / `tool_calls` 分片拼接 /
+  鉴权 / CORS / 上游错误透传 / 客户端中断 / 日志完整性
+- `tests.test_memory`（34 项）：提示词解析、容错、记忆库去重与冲突、幂等、过滤规则，全部用 stub LLM
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/health` | 运行状态与当前配置摘要 |
+| `GET` | `/v1/models` | 返回 `MODEL_IDS`，让 ST 的模型下拉框有东西可选 |
+| `POST` | `/v1/chat/completions` | 转发到上游；支持 `stream` 与非 `stream`，`tool_calls` 原样透传 |
+
+`/v1/xxx` 和 `/xxx` 两种前缀都接受（ST 不同版本、不同填法都会出现）。
+
+## 配置
+
+全部通过环境变量或 `.env`（真实环境变量优先）。完整清单见 [.env.example](.env.example)。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `HOST` / `PORT` | `127.0.0.1` / `8787` | 只监听本机；要给别的设备用再改 `HOST` |
+| `UPSTREAM_BASE_URL` | `https://api.openai.com/v1` | 真实模型服务的 base url，到 `/v1` 为止 |
+| `UPSTREAM_API_KEY` | 空 | 上游 key。**不会**使用 ST 里填的那个 key |
+| `UPSTREAM_TIMEOUT_MS` | `600000` | 单次 socket 操作的超时（连接、等响应头、流式两次读之间） |
+| `MODEL_IDS` | `st-director` | ST 里能选到的模型名，逗号分隔 |
+| `MODEL_MAP` | 空 | `ST模型名=上游模型名`，逗号分隔 |
+| `UPSTREAM_MODEL` | 空 | 设了就忽略 ST 传来的模型名，一律用它 |
+| `PROXY_API_KEY` | 空 | 留空不校验；设了则 ST 里必须填同一个值 |
+| `LOG_ENABLED` / `LOG_DIR` | `true` / `logs` | 轨迹日志开关与目录（相对项目根目录） |
+| `LOG_PROMPTS` | `true` | `false` 时只记统计，不记完整 prompt（隐私开关） |
+| `DIRECTOR_ENABLED` | `false` | 打开后启用 `st_director/director.py` 的钩子（目前是空实现） |
+
+模型名解析优先级：`MODEL_MAP` 命中 → `UPSTREAM_MODEL` → 原样透传。
+
+## 轨迹日志
+
+每轮一行 JSONL，按天分文件：`logs/trajectory-2026-12-07.jsonl`。
+
+```json
+{"schema":"st-director.trajectory.v1","turn_id":"9689aed7-b416-4716-95ee-745e26dd1e1f","ts_start":"2026-12-07T06:28:59.108Z","ts_end":"2026-12-07T06:28:59.113Z","duration_ms":4,"conv_fingerprint":"1bd8f51dfc8a3487","client":{"ip":"127.0.0.1","ua":"Python-urllib/3.11"},"request":{"model":"st-director","upstream_model":"mock-model-1","stream":false,"params":{"temperature":0.7},"messages":[{"role":"system","content":"you are a cat"},{"role":"user","content":"hello"}]},"director":{"enabled":false,"notes":[]},"upstream":{"base_url":"http://127.0.0.1:64071/v1","status":200},"response":{"id":"chatcmpl-mock-1","model":"mock-model-1","finish_reason":"stop","content":"echo:hello","reasoning_content":null,"tool_calls":null,"usage":{"prompt_tokens":7,"completion_tokens":5,"total_tokens":12}},"signals":null,"error":null}
+```
+
+流式请求也会被拼成完整响应（`content` / `reasoning_content` / `tool_calls` / `usage`），
+失败的请求、中途断开的请求同样留痕。字段逐个说明见 [docs/trajectory-schema.md](docs/trajectory-schema.md)。
+
+## 目录
+
+```
+st_director/server.py     HTTP 服务、路由、CORS、SSE 透传与拼装
+st_director/upstream.py   转发到真实模型服务、模型名映射
+st_director/director.py   Director 钩子（before_request / after_response），当前为空
+st_director/memory/       Phase 1 旁路记忆抽取（store / extract / runner）
+st_director/logger.py     JSONL 轨迹日志
+st_director/config.py     环境变量 + .env
+st_director/cli.py        命令行入口
+tests/                    假上游 + 冒烟测试（unittest）
+tools/preflight_st_shape.py  用 ST 形状的请求预检上游兼容性
+docs/                     接入说明、日志 schema、整体架构
+```
+
+## 记忆抽取（Phase 1）
+
+读轨迹日志 → 调 LLM 抽事实和事件 → 写 SQLite 记忆库。**不注入上下文**，对话质量不受影响。
+
+```bash
+python -m st_director memory extract --dry-run -v   # 先看会抽到什么
+python -m st_director memory extract -v             # 写库（按 turn_id 幂等）
+python -m st_director memory list                   # 看抽到了什么
+python -m st_director memory conflicts              # 待裁决的冲突
+python -m st_director memory stats
+```
+
+事实带 provenance（`turn_id` + 时间）；同一属性出现不同取值时**不自动覆盖**，而是开一条冲突记录。
+数据模型、提示词的实验过程和已知局限见 [docs/memory.md](docs/memory.md)。
+
+## 上游兼容性预检
+
+ST 发给接口的请求体比我们自己的测试复杂得多：`stream_options`、`tools`、多模态 `content` 数组，
+还有 `top_k` / `repetition_penalty` / `min_p` 这类 OpenAI 官方接口并不认的采样参数。
+上游不认其中任何一个就会 400，在 ST 里表现为「消息发不出去」。
+
+```bash
+python tools/preflight_st_shape.py --mock     # 打本地假上游，看报告形状，不花钱不联网
+python tools/preflight_st_shape.py            # 读 .env，逐个参数打真实上游
+python tools/preflight_st_shape.py --only baseline_stream,tools_auto
+python tools/preflight_st_shape.py --skip long_prompt_40k --json report.json
+```
+
+12 个探针，报告给出每个探针的状态 / 耗时 / 首字延迟 / 内容长度，以及**哪个参数被上游拒绝、
+该怎么处理**（比如在 `before_request` 里删掉），最后确认每一轮都进了轨迹日志。
+必需探针（基础链路、ST 典型完整请求、`stream_options`）失败时退出码为 1。
+
+> 形状是按 ST 常见版本**推测**的，不能替代真实 ST——真正的确认要看 ST 装好后日志里的
+> `request.params`。它的价值是提前暴露「上游不认某个参数」。
+
+## 已知限制
+
+- 只做 `/v1/models` 和 `/v1/chat/completions`。`/v1/embeddings`、`/v1/completions`（旧式补全）还没接，
+  所以 ST 的 Data Bank 向量化暂时仍要指向别的接口。
+- 不接受 chunked 的请求体（浏览器 `fetch` 不会这样发；真遇到会返回 411）。
+- 没有会话级状态：ST 每次都发全量历史，代理不区分"新会话"和"老会话"，
+  `conv_fingerprint` 只是用开头两条消息做的启发式归组。
+- ST 的 swipe（重答）选择、用户编辑/删除消息这些**用户反馈信号还没采集**，
+  而它们是后面做偏好学习最值钱的数据。采集方式见 `docs/architecture.md` 的待办。
+- 日志含完整对话内容。`logs/` 已进 `.gitignore`；不想落盘 prompt 就设 `LOG_PROMPTS=false`。
+
+## 下一步
+
+整体规划和分阶段路线见 [docs/architecture.md](docs/architecture.md)。

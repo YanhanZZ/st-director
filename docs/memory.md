@@ -1,0 +1,99 @@
+# Phase 1：旁路记忆抽取
+
+**做什么**：读轨迹日志 → 调 LLM 抽事实和事件 → 写进 SQLite 记忆库。
+**不做什么**：不注入上下文。这一阶段只把记忆存下来，对话质量不受影响。
+
+## 怎么用
+
+```bash
+python -m st_director memory extract --dry-run -v      # 先看会抽到什么，不写库
+python -m st_director memory extract -v                # 写库
+python -m st_director memory extract --since 2026-12-07T08:00:00Z
+python -m st_director memory extract --limit 20 --retry-failed
+python -m st_director memory list [--kind user_fact]
+python -m st_director memory conflicts
+python -m st_director memory stats
+```
+
+| 参数 | 作用 |
+|---|---|
+| `--dry-run` | 只打印，不写库、不标记已处理 |
+| `--since` | 只处理这个时间（ISO）之后的记录 |
+| `--limit N` | 最多处理 N 轮 |
+| `--include-preflight` | 也处理预检脚本留下的记录（默认跳过） |
+| `--retry-failed` | 重试之前 `llm_error` / `parse_error` 的轮次 |
+| `-v` | 打印每轮抽到的内容、告警和错误 |
+
+幂等：每轮按 `turn_id` 记在 `processed_turns` 里，重复跑不会重复抽。
+
+配置（`.env`）：
+
+```
+MEMORY_DB=data/memory.sqlite3
+MEMORY_MODEL=            # 留空则复用 MODEL_IDS 第一个；抽取建议用更强的模型
+MEMORY_REASONING_EFFORT=none
+```
+
+## 数据模型
+
+| 表 | 内容 |
+|---|---|
+| `facts` | 事实三元组：`kind` / `subject` / `predicate` / `object`，外加 `statement`、`confidence`、`turn_id`、`turn_ts`（provenance） |
+| `episodes` | 事件卡片：`summary`、`actors`（JSON）、`valence`（-1..1）、`turn_id` |
+| `conflicts` | 同一 `kind+subject+predicate` 但取值不同的事实对，**不自动覆盖**，留给后续裁决 |
+| `processed_turns` | 每轮的处理状态、计数、以及截断后的模型原始输出（`raw_output`，排错和以后算奖励用） |
+
+`kind` 只有五个取值：`user_fact`（用户真实世界的事实）、`user_preference`（偏好/习惯）、
+`promise`（答应要做的事）、`in_fiction`（角色扮演剧情设定）、`world_fact`（故事世界客观设定）。
+把 `in_fiction` 和 `user_fact` 分开，是为了避免把用户随口演的设定当成真实画像。
+
+### 为什么发现冲突时不自动覆盖
+
+同一 `kind+subject+predicate` 出现不同取值，有两种可能：用户改口了，或者这个属性本来就允许多个值
+（喜欢咖啡、也喜欢茶）。Phase 1 分不清，所以两条都留、另开一条冲突记录。
+好处是 provenance 完整、不会静默丢数据；代价是库里会有待裁决的条目。
+裁决逻辑（结合时间、置信度、用户是否否认）留给后面——这正好是一个可以训练的决策点。
+
+## 抽取输入与过滤
+
+送进抽取器的是**这一轮的最后一条用户消息 + 助手回复**（各截到 600 字符），
+不是整段历史——历史里的内容之前已经抽过，而且小模型上下文放不下。
+
+跳过的记录：上游出错、上游非 200、预检流量（`X-St-Director-Source: preflight`）、
+早于 `--since`、已处理过、之前失败过（除非 `--retry-failed`）、没有用户消息、助手正文为空。
+
+## 提示词是实验选出来的
+
+`st_director/memory/extract.py` 里的 `INSTRUCTION` 不是拍脑袋写的。用 4 轮真实对话
+（qwen3:1.7b）比较过 6 个变体：
+
+| 变体 | 抽到事实 | 假阳性 |
+|---|---|---|
+| A 原始指令 | 0 | — |
+| B 加一个例子 | 0 | — |
+| C 例子 + "必须抽" | 2 | 1（从助手回复里抄的） |
+| **D 只认用户说的话（采用）** | **1** | **0** |
+| E 摘录里标注助手不算事实 | 1 | 0 |
+| F 再加一个"元请求"例子 | 2 | 1 |
+
+关键的一条规则是 D 里的第 1 条：**事实只能来自用户说的话**，助手回复只用来理解上下文。
+没有这条，模型会把助手自己编的剧情当成事实写进记忆库。
+
+样本只有 4 轮，结论不能当统计结论用——它的意义是：提示词是这一阶段的主要杠杆，
+而抽取质量是可测量的。改提示词或换模型后应该重跑同一批 turn 对比。
+
+## 已知局限
+
+- **召回偏低**：qwen3:1.7b 抓不住隐含的偏好。实测"你不能用中文回复吗"这条没被抽成
+  `user_preference`（D 变体下 4 轮只抽到 1 条事实）。抽取器建议换成更强的模型，
+  用 `MEMORY_MODEL` 单独指定。
+- **只看最后一轮**：跨轮的指代（"它""那件事"）可能抽错。
+- **不做去重合并**：完全相同的事实会跳过（`duplicates` 计数），但语义相近的不会合并。
+- **不注入**：记忆还没有被用起来，Phase 1 的价值是"数据先攒起来"。
+
+## 下一步
+
+1. 检索 + 注入：在 `director.before_request` 里按当前用户消息检索相关事实，注入上下文
+2. 评估闭环：固定一批 turn 当测试集，量化抽取的准确率/召回率，作为换模型和调提示词的依据
+3. 冲突裁决：给 `conflicts` 定规则（时间优先 / 置信度 / 用户否认），并把裁决结果写回
+4. 再往后才是 RL：抽取器的"抽不抽、抽什么"就是动作空间，一致性和用户纠正就是奖励
