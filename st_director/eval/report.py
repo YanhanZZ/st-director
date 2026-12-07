@@ -78,6 +78,11 @@ def flatten(report: dict) -> dict:
         from .relationship import flatten as flatten_relationship
 
         flat.update(flatten_relationship(relationship))
+    proactive = report.get("proactive")
+    if proactive:
+        from .proactive import flatten as flatten_proactive
+
+        flat.update(flatten_proactive(proactive))
     return flat
 
 
@@ -134,6 +139,10 @@ def build_report(
         from .relationship import run as run_relationship
 
         report["relationship"] = run_relationship()
+    if what in ("all", "proactive"):
+        from .proactive import run as run_proactive
+
+        report["proactive"] = run_proactive()
     return report
 
 
@@ -250,6 +259,11 @@ def cmd_eval(config: Config, args) -> int:
         from .relationship import render as render_relationship
 
         print(render_relationship(report["relationship"]))
+        print()
+    if "proactive" in report:
+        from .proactive import render as render_proactive
+
+        print(render_proactive(report["proactive"]))
         print()
 
     if args.record and collector is not None:

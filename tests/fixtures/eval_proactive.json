@@ -1,0 +1,261 @@
+{
+  "note": "主动行为的策略层评估。now / today 都写死，断言与机器时区无关；只验「该不该发、指令对不对」，不验台词质量。",
+  "cases": [
+    {
+      "id": "due_today_is_planned",
+      "note": "今天到期的事应该排一条，指令里要带上原定日期",
+      "now": "2026-12-12T10:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "周五面试",
+          "due": "2026-12-12"
+        }
+      ],
+      "expect": {
+        "can_send": true,
+        "candidates": [
+          "周五面试"
+        ],
+        "created": 1,
+        "pending": 1,
+        "directive_contains": [
+          "周五面试",
+          "2026-12-12",
+          "主动开口"
+        ],
+        "directive_not_contains": [
+          "【长期记忆】"
+        ]
+      }
+    },
+    {
+      "id": "future_is_not_planned",
+      "note": "还没到期的事不该主动提",
+      "now": "2026-12-12T10:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "下周体检",
+          "due": "2026-12-20"
+        }
+      ],
+      "expect": {
+        "candidates": [],
+        "created": 0,
+        "pending": 0
+      }
+    },
+    {
+      "id": "no_due_never_fires",
+      "note": "没有日期的事没法定时，只能等用户自己提",
+      "now": "2026-12-12T10:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "想学吉他",
+          "due": null
+        }
+      ],
+      "expect": {
+        "candidates": [],
+        "created": 0
+      }
+    },
+    {
+      "id": "overdue_mentions_days",
+      "note": "逾期的事要写清已经过去几天，但语气仍然是问进展，不是催债",
+      "now": "2026-12-12T10:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "交报告",
+          "due": "2026-12-05"
+        }
+      ],
+      "expect": {
+        "candidates": [
+          "交报告"
+        ],
+        "created": 1,
+        "directive_contains": [
+          "已经过去 7 天",
+          "别像查户口"
+        ]
+      }
+    },
+    {
+      "id": "quiet_hours_block",
+      "note": "本地凌晨 3 点不该发",
+      "now": "2026-12-12T03:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "周五面试",
+          "due": "2026-12-12"
+        }
+      ],
+      "expect": {
+        "can_send": false,
+        "reason_contains": "静默",
+        "created": 0,
+        "pending": 0
+      }
+    },
+    {
+      "id": "quiet_hours_can_be_forced",
+      "note": "force 用来做测试和手动触发，不受打扰规则限制",
+      "now": "2026-12-12T03:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "周五面试",
+          "due": "2026-12-12"
+        }
+      ],
+      "force": true,
+      "expect": {
+        "created": 1,
+        "pending": 1
+      }
+    },
+    {
+      "id": "tension_blocks",
+      "note": "刚吵完架（tension 高）不主动",
+      "now": "2026-12-12T10:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "周五面试",
+          "due": "2026-12-12"
+        }
+      ],
+      "state": [
+        {
+          "tension": 0.7
+        }
+      ],
+      "expect": {
+        "can_send": false,
+        "reason_contains": "紧张",
+        "created": 0
+      }
+    },
+    {
+      "id": "cooldown_blocks",
+      "note": "2 小时前已经排过一条，12 小时冷却内不该再排",
+      "now": "2026-12-12T10:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "周五面试",
+          "due": "2026-12-12"
+        }
+      ],
+      "existing": [
+        {
+          "intent": "别的事",
+          "status": "pending",
+          "created_at": "2026-12-12T08:00:00+08:00"
+        }
+      ],
+      "expect": {
+        "can_send": false,
+        "reason_contains": "冷却",
+        "created": 0
+      }
+    },
+    {
+      "id": "active_conversation_blocks",
+      "note": "用户 5 分钟前还在聊天，别打断",
+      "now": "2026-12-12T10:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "周五面试",
+          "due": "2026-12-12"
+        }
+      ],
+      "activity": "2026-12-12T09:55:00+08:00",
+      "expect": {
+        "can_send": false,
+        "reason_contains": "还在聊天",
+        "created": 0
+      }
+    },
+    {
+      "id": "max_nudges_reached",
+      "note": "同一条事提过两次还没结果就别追了",
+      "now": "2026-12-12T10:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "周五面试",
+          "due": "2026-12-12",
+          "turn_id": "t1"
+        }
+      ],
+      "existing": [
+        {
+          "intent": "周五面试",
+          "loop_id": 1,
+          "status": "sent"
+        },
+        {
+          "intent": "周五面试",
+          "loop_id": 1,
+          "status": "dismissed"
+        }
+      ],
+      "expect": {
+        "candidates": [],
+        "created": 0
+      }
+    },
+    {
+      "id": "only_one_per_round",
+      "note": "一次只发一条，别刷屏；剩下的留到下一轮",
+      "now": "2026-12-12T10:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "周五面试",
+          "due": "2026-12-12"
+        },
+        {
+          "intent": "交报告",
+          "due": "2026-12-11",
+          "turn_id": "t2"
+        }
+      ],
+      "expect": {
+        "created": 1,
+        "pending": 1
+      }
+    },
+    {
+      "id": "same_loop_not_duplicated",
+      "note": "同一条事已经有 pending 时不重复排队（已排的那条在 26 小时前，不触发冷却）",
+      "now": "2026-12-12T10:00:00+08:00",
+      "today": "2026-12-12",
+      "loops": [
+        {
+          "intent": "周五面试",
+          "due": "2026-12-12"
+        }
+      ],
+      "existing": [
+        {
+          "intent": "周五面试",
+          "loop_id": 1,
+          "status": "pending",
+          "created_at": "2026-12-11T08:00:00+08:00"
+        }
+      ],
+      "expect": {
+        "created": 1,
+        "pending": 1
+      }
+    }
+  ]
+}

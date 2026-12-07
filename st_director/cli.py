@@ -46,7 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
         "what",
         nargs="?",
         default="all",
-        choices=["all", "extract", "retrieval", "conflicts", "relationship", "longhorizon", "simulate"],
+        choices=[
+            "all", "extract", "retrieval", "conflicts", "relationship", "proactive",
+            "longhorizon", "simulate",
+        ],
     )
     evaluate.add_argument("--turns", type=int, default=0, help="长程评估只跑前 N 轮")
     evaluate.add_argument("-v", "--verbose", action="store_true", help="长程评估逐轮打印")
@@ -74,6 +77,20 @@ def build_parser() -> argparse.ArgumentParser:
     import_real.add_argument("--since", default="", help="只导这个时间之后的记录")
     import_real.add_argument("--limit", type=int, default=0)
     import_real.add_argument("--clients", default="node-fetch", help="只导这些 UA 的记录，逗号分隔；留空则全部")
+
+    proactive = commands.add_parser("proactive", help="主动行为 / 定时触达：到点的未闭合事件")
+    proactive_commands = proactive.add_subparsers(dest="proactive_command", required=True)
+    proactive_list = proactive_commands.add_parser("list", help="列出主动消息")
+    proactive_list.add_argument("--status", default="pending", help="pending / sent / dismissed / snoozed / 空=全部")
+    proactive_plan = proactive_commands.add_parser("plan", help="把到点的事件排成待发消息")
+    proactive_plan.add_argument("--force", action="store_true", help="忽略静默时段 / 冷却等打扰规则")
+    proactive_ack = proactive_commands.add_parser("ack", help="标记一条主动消息")
+    proactive_ack.add_argument("id", type=int)
+    proactive_ack.add_argument("action", choices=["sent", "dismissed", "snoozed", "pending"])
+    proactive_ack.add_argument("--note", default="")
+    proactive_remind = proactive_commands.add_parser("remind", help="手动加一个定时提醒")
+    proactive_remind.add_argument("intent", help="要提醒的事，如「周五面试」")
+    proactive_remind.add_argument("--due", required=True, help="YYYY-MM-DD")
 
     memory = commands.add_parser("memory", help="旁路记忆抽取（Phase 1：只写库，不注入上下文）")
     memory_commands = memory.add_subparsers(dest="memory_command", required=True)
@@ -165,6 +182,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "eval":
         return cmd_eval(config, args)
+    if args.command == "proactive":
+        from . import proactive as proactive_mod
+
+        handlers = {
+            "list": proactive_mod.cmd_list,
+            "plan": proactive_mod.cmd_plan,
+            "ack": proactive_mod.cmd_ack,
+            "remind": proactive_mod.cmd_remind,
+        }
+        return handlers[args.proactive_command](config, args)
     if args.command == "memory":
         handlers = {
             "extract": memory_runner.cmd_extract,

@@ -1,0 +1,359 @@
+"""主动行为 + 定时触达：到点的未闭合事件变成一条「导演指令」，由角色自己开口。
+
+和这个项目一贯的分工一致：**Director 只决定「该发生什么」，不生成角色台词**。
+所以这里产出的是一条指令（「该主动问起：周五面试的进展」），
+最终那句话由 ST 里的角色卡 + 上游模型说——要么由扩展把指令塞进一次正常生成，
+要么用 `draft` 让代理按最近一次轨迹里的角色设定先拟一稿。
+
+为什么需要「打扰规则」：主动消息是把双刃剑——不主动就没有陪伴感，主动过头就是骚扰。
+所以默认策略偏保守：
+
+| 规则 | 默认 | 理由 |
+|---|---|---|
+| 静默时段 | 23:00–08:00 | 半夜发消息是最典型的翻车方式 |
+| 冷却 | 12 小时 | 一天最多一条 |
+| 用户正在聊天 | 30 分钟内有对话就不发 | 别打断正在进行的对话 |
+| 单条事件最多提 | 2 次 | 提两次还没结果就别追了 |
+| 关系紧张时 | tension ≥ 0.5 不发 | 刚吵完架主动来问只会更烦 |
+
+这些阈值都能配（`PROACTIVE_*`），但默认值就是按「宁可少发」定的。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from .config import Config
+from .memory.store import MemoryStore
+
+KINDS = ("open_loop_due", "open_loop_overdue", "manual")
+
+
+@dataclass
+class Candidate:
+    loop_id: int | None
+    kind: str
+    intent: str
+    due: str | None
+    directive: str
+    reason: str
+
+
+def parse_quiet_hours(spec: str) -> tuple[int, int] | None:
+    """把 "23-8" 解析成 (23, 8)。跨零点的区间也支持。格式不对就返回 None（不静默）。"""
+    try:
+        start, _, end = str(spec or "").partition("-")
+        a, b = int(start.strip()), int(end.strip())
+    except ValueError:
+        return None
+    if not (0 <= a <= 23 and 0 <= b <= 23):
+        return None
+    return a, b
+
+
+def in_quiet_hours(now: datetime, spec: str) -> bool:
+    window = parse_quiet_hours(spec)
+    if window is None:
+        return False
+    start, end = window
+    hour = now.hour
+    if start == end:
+        return False
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end  # 跨零点
+
+
+def local(now: datetime) -> datetime:
+    """把时间换算成本地时区。
+
+    「23 点到 8 点别打扰」和「今天到期」说的都是用户本地时间，
+    而时间戳是 UTC 存的——不换算的话，国内用户会在早上 7 点收到「半夜」消息。
+    """
+    return now.astimezone()
+
+
+def _parse_ts(value: str | None):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+
+
+def last_user_activity(config: Config, now: datetime) -> datetime | None:
+    """最近一次对话的时间。用来判断「用户是不是正在聊天」。"""
+    latest = None
+    for path in sorted(Path(config.log_dir).glob("*.jsonl")):
+        try:
+            handle = path.open(encoding="utf-8")
+        except OSError:
+            continue
+        with handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ts = _parse_ts(record.get("ts_start"))
+                if ts and (latest is None or ts > latest):
+                    latest = ts
+    return latest
+
+
+def gate(config: Config, store: MemoryStore, now: datetime) -> tuple[bool, str]:
+    """这一轮该不该发主动消息。返回 (能不能发, 原因)。"""
+    if in_quiet_hours(local(now), config.proactive_quiet_hours):
+        return False, f"静默时段（{config.proactive_quiet_hours}）"
+
+    state = store.get_relationship()
+    if float(state.get("tension") or 0.0) >= 0.5:
+        return False, f"关系紧张（tension {float(state['tension']):.2f}），主动只会更烦"
+
+    last = _parse_ts(store.last_proactive_ts())
+    if last is not None:
+        hours = (now - last).total_seconds() / 3600.0
+        if hours < config.proactive_cooldown_hours:
+            return False, f"冷却中（距上次 {hours:.1f}h < {config.proactive_cooldown_hours}h）"
+
+    activity = last_user_activity(config, now)
+    if activity is not None:
+        minutes = (now - activity).total_seconds() / 60.0
+        if 0 <= minutes < config.proactive_idle_minutes:
+            return False, f"用户 {minutes:.0f} 分钟前还在聊天，别打断"
+
+    return True, "可以发"
+
+
+def build_directive(intent: str, due: str | None, *, kind: str, today: date) -> str:
+    """把一条未闭合事件写成给角色的指令（不是台词）。"""
+    if kind == "open_loop_overdue" and due:
+        try:
+            overdue = (today - date.fromisoformat(due)).days
+        except ValueError:
+            overdue = 0
+        when = f"原定 {due}，已经过去 {overdue} 天" if overdue > 0 else f"原定 {due}"
+    elif due:
+        when = f"原定 {due}"
+    else:
+        when = "没有定日期"
+
+    return (
+        f"【导演指令】现在由你主动开口，不要等对方说话。{when}，对方提过「{intent}」这件事，"
+        "到现在还没有结果。用你自己的语气自然地问一下进展，一句话就够，别像查户口，"
+        "也别复述这条指令本身；如果对方不想说，就此打住。"
+    )
+
+
+def find_candidates(
+    config: Config,
+    store: MemoryStore,
+    *,
+    now: datetime | None = None,
+    today: date | None = None,
+) -> list[Candidate]:
+    """找出到点 / 逾期的未闭合事件。还没到期的、已经提够次数的都不算。"""
+    now = now or datetime.now(timezone.utc)
+    today = today or local(now).date()  # 到期日按本地日期算
+    candidates: list[Candidate] = []
+    for loop in store.list_open_loops("open", limit=200):
+        due = loop.get("due")
+        if not due:
+            continue  # 没有日期的事没法定时，只能等用户自己提
+        try:
+            due_date = date.fromisoformat(str(due))
+        except ValueError:
+            continue
+        if due_date > today:
+            continue
+        if store.nudge_count(int(loop["id"])) >= config.proactive_max_nudges:
+            continue
+        overdue = (today - due_date).days
+        kind = "open_loop_overdue" if overdue > 0 else "open_loop_due"
+        candidates.append(
+            Candidate(
+                loop_id=int(loop["id"]),
+                kind=kind,
+                intent=loop["intent"],
+                due=str(due),
+                directive=build_directive(loop["intent"], str(due), kind=kind, today=today),
+                reason=f"{'逾期' if overdue > 0 else '今天到期'} {overdue} 天" if overdue else "今天到期",
+            )
+        )
+    return candidates
+
+
+def plan(
+    config: Config,
+    store: MemoryStore,
+    *,
+    now: datetime | None = None,
+    today: date | None = None,
+    force: bool = False,
+) -> dict:
+    """把到点的事件排成待发的主动消息。返回 {created, skipped, reason}。"""
+    now = now or datetime.now(timezone.utc)
+    candidates = find_candidates(config, store, now=now, today=today)
+    if not candidates:
+        return {"created": [], "skipped": [], "reason": "没有到点的未闭合事件"}
+
+    if not force:
+        allowed, why = gate(config, store, now)
+        if not allowed:
+            return {"created": [], "skipped": [c.intent for c in candidates], "reason": why}
+
+    created = []
+    for candidate in candidates[:1]:  # 一次只发一条，别刷屏
+        message_id = store.add_proactive(
+            loop_id=candidate.loop_id,
+            kind=candidate.kind,
+            intent=candidate.intent,
+            due=candidate.due,
+            directive=candidate.directive,
+        )
+        created.append({"id": message_id, **candidate.__dict__})
+    return {
+        "created": created,
+        "skipped": [c.intent for c in candidates[1:]],
+        "reason": "已排队" if created else "没有可发的",
+    }
+
+
+def draft_message(config: Config, message: dict, *, llm=None) -> str:
+    """按最近一次轨迹里的角色设定拟一稿台词。没有轨迹就用中性口吻。"""
+    from .memory.extract import call_llm
+    from .upstream import resolve_model
+
+    persona = ""
+    activity = last_user_activity(config, datetime.now(timezone.utc))
+    for path in sorted(Path(config.log_dir).glob("*.jsonl"), reverse=True):
+        try:
+            lines = path.read_text(encoding="utf-8").strip().splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            systems = [
+                str(m.get("content"))
+                for m in (record.get("request") or {}).get("messages") or []
+                if isinstance(m, dict) and m.get("role") == "system"
+            ]
+            # 注入的记忆 / 关系块不是人设，别带进来
+            persona = "\n\n".join(s for s in systems if "【长期记忆】" not in s and "【关系状态】" not in s)
+            if persona:
+                break
+        if persona:
+            break
+
+    messages = [
+        {
+            "role": "system",
+            "content": (persona or "你是一个温和、有分寸的陪伴型角色。")
+            + "\n\n现在轮到你主动说一句话。只输出这一句话本身，不要解释，不要引号，不要动作描写。",
+        },
+        {"role": "user", "content": message["directive"]},
+    ]
+    if llm is not None:
+        return llm(messages).strip()
+
+    model = resolve_model(config, config.proactive_model or (config.model_ids[-1] if config.model_ids else None))
+    return call_llm(config, messages, model=model, max_tokens=200).strip()
+
+
+def run_worker(
+    config: Config,
+    *,
+    should_run=lambda: True,
+    max_cycles: int | None = None,
+    stop: threading.Event | None = None,
+    on_report=None,
+) -> None:
+    """后台轮询：到点就排队一条。形状和记忆 worker 一样，方便测试。"""
+    cycles = 0
+    while max_cycles is None or cycles < max_cycles:
+        cycles += 1
+        try:
+            if should_run():
+                with MemoryStore(config.memory_db) as store:
+                    result = plan(config, store)
+                    if result["created"] and on_report:
+                        item = result["created"][0]
+                        on_report(f"[proactive] 排队一条主动消息：{item['intent']}（{item['reason']}）")
+        except Exception as err:  # 崩了不能带走代理
+            print(f"[proactive] 出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
+        if max_cycles is not None:
+            continue
+        if stop is not None:
+            if stop.wait(config.proactive_poll_seconds):
+                return
+        else:
+            threading.Event().wait(config.proactive_poll_seconds)
+
+
+# ---------- CLI ----------
+
+
+def cmd_list(config: Config, args) -> int:
+    with MemoryStore(config.memory_db) as store:
+        rows = store.list_proactive(args.status, limit=50)
+    if not rows:
+        print(f"没有{args.status or ''}的主动消息。")
+        return 0
+    for row in rows:
+        print(f"[{row['id']:>3}] {row['status']:<10} {row['kind']:<18} {row['intent']}  due={row['due']}")
+        print(f"      {row['directive'][:110]}")
+        if row.get("draft"):
+            print(f"      草稿：{row['draft']}")
+    return 0
+
+
+def cmd_plan(config: Config, args) -> int:
+    with MemoryStore(config.memory_db) as store:
+        result = plan(config, store, force=args.force)
+        if result["created"] and config.proactive_draft:
+            for item in result["created"]:
+                message = store.get_proactive(item["id"])
+                if message:
+                    draft = draft_message(config, message)
+                    store.set_proactive_draft(item["id"], draft)
+                    item["draft"] = draft
+    print(f"原因：{result['reason']}")
+    for item in result["created"]:
+        print(f"  + [{item['id']}] {item['intent']}（{item['reason']}）")
+        print(f"    {item['directive']}")
+        if item.get("draft"):
+            print(f"    草稿：{item['draft']}")
+    for intent in result["skipped"]:
+        print(f"  - 跳过：{intent}")
+    return 0
+
+
+def cmd_ack(config: Config, args) -> int:
+    with MemoryStore(config.memory_db) as store:
+        ok = store.set_proactive_status(args.id, args.action, args.note)
+    print("ok" if ok else f"找不到 #{args.id} 或状态不合法")
+    return 0 if ok else 1
+
+
+def cmd_remind(config: Config, args) -> int:
+    """手动加一个定时提醒（不走抽取器）：到点会变成一条主动消息。"""
+    with MemoryStore(config.memory_db) as store:
+        added = store.add_open_loops(
+            "manual",
+            datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            [{"subject": "用户", "intent": args.intent, "due": args.due}],
+        )
+    print(f"已加 {added} 条提醒：{args.intent}（{args.due}）")
+    return 0

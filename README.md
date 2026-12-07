@@ -107,6 +107,18 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 - `test_eval`（47）：数据集完整性、关键词匹配、指标计算、回放、检索、冲突、基线比对
 - `test_st_persona`（7）：角色卡 PNG 的 chara 块读写、中文预设的规则与采样参数
 
+## 主动行为与定时触达
+
+到点的未闭合事件会变成一条「导演指令」，由角色自己开口；默认带五个打扰规则
+（静默时段 / 冷却 / 用户正在聊天 / 单条最多提两次 / 关系紧张时不发）。详见
+[docs/proactive.md](docs/proactive.md)。
+
+## 关系 / 情绪状态层
+
+四个维度（亲近度封顶 0.9、信任、紧张、对方情绪基调）由确定性规则更新，不调 LLM，
+所以可单测、可回放、可进 CI；每次更新留一条 provenance。详见 `st_director/memory/relationship.py`
+和 `docs/eval.md`。
+
 ## 简历版项目描述
 
 投递用的一页纸条目、面试追问准备和**不能夸大的边界**见 [docs/resume.md](docs/resume.md)。

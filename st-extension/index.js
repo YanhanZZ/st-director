@@ -4,7 +4,7 @@
 // 装法：把这个目录复制到 <SillyTavern>/public/scripts/extensions/third-party/st-director/
 
 import { getContext, extension_settings } from '../../../extensions.js';
-import { eventSource, event_types, saveSettingsDebounced } from '../../../../script.js';
+import { addOneMessage, eventSource, event_types, saveChat, saveSettingsDebounced } from '../../../../script.js';
 
 const DEFAULT_SETTINGS = {
     enabled: true,
@@ -13,6 +13,8 @@ const DEFAULT_SETTINGS = {
     reportSwipes: true,
     reportEdits: true,
     reportDeletes: true,
+    proactivePoll: true,
+    proactivePollSeconds: 60,
 };
 
 function settings() {
@@ -231,6 +233,101 @@ function renderConflicts(conflicts) {
     }
 }
 
+// ---------- 主动消息 ----------
+
+async function ackProactive(id, action, note = '') {
+    await api('/proactive/ack', { method: 'POST', body: JSON.stringify({ id, action, note }) });
+    refreshProactive();
+}
+
+async function speakProactive(message) {
+    // 台词由代理按最近一次轨迹里的角色设定拟稿（Director 只决定「该说什么」，
+    // 角色自己开口）；拟好之后插进当前聊天并落盘。
+    const context = getContext();
+    let draft = message.draft || '';
+    try {
+        const result = await api('/proactive/draft', { method: 'POST', body: JSON.stringify({ id: message.id }) });
+        draft = result.draft || draft;
+    } catch (error) {
+        console.warn('[st-director] 拟稿失败，用已有草稿：', error);
+    }
+    if (!draft) {
+        setStatus('代理没给出草稿，试试「稍后」或手动问一句', true);
+        return;
+    }
+    try {
+        addOneMessage({
+            name: context.name2 || 'Assistant',
+            is_user: false,
+            mes: draft,
+            extra: { st_director_proactive: message.id },
+        });
+        await saveChat();
+        await ackProactive(message.id, 'sent', '扩展插入到聊天');
+    } catch (error) {
+        // 插不进聊天（ST 版本差异）就退化成「复制到剪贴板」，别让用户卡在这里
+        console.warn('[st-director] 插入聊天失败：', error);
+        try {
+            await navigator.clipboard.writeText(draft);
+            setStatus('插不进聊天，已把草稿复制到剪贴板：' + draft);
+        } catch {
+            setStatus('草稿：' + draft);
+        }
+    }
+}
+
+function renderProactive(messages) {
+    const box = document.getElementById('std_proactive');
+    if (!box) return;
+    box.replaceChildren();
+    if (!messages.length) {
+        box.append(el('div', { class: 'std-empty', text: '没有待发的主动消息。' }));
+        return;
+    }
+    for (const message of messages) {
+        box.append(
+            el('div', { class: 'std-item' }, [
+                el('div', { text: message.intent }),
+                el('div', {
+                    class: 'std-item-meta',
+                    text: `${message.due ? '日期 ' + message.due + ' · ' : ''}${message.kind}`,
+                }),
+                el('div', { class: 'std-item-meta', text: message.directive }),
+                message.draft ? el('div', { class: 'std-draft', text: '草稿：' + message.draft }) : null,
+                el('div', { class: 'std-item-actions' }, [
+                    el('button', {
+                        class: 'menu_button',
+                        text: '让角色现在说',
+                        onclick: () => speakProactive(message),
+                    }),
+                    el('button', {
+                        class: 'menu_button',
+                        text: '稍后',
+                        onclick: () => ackProactive(message.id, 'snoozed', '用户点了稍后'),
+                    }),
+                    el('button', {
+                        class: 'menu_button',
+                        text: '忽略',
+                        onclick: () => ackProactive(message.id, 'dismissed', '用户忽略'),
+                    }),
+                ]),
+            ]),
+        );
+    }
+}
+
+async function refreshProactive() {
+    const box = document.getElementById('std_proactive');
+    if (!box) return;
+    try {
+        const result = await api('/proactive/pending');
+        renderProactive(result.messages || []);
+    } catch (error) {
+        // 轮询失败不弹窗：代理可能没开，安静降级
+        console.debug('[st-director] 主动消息轮询失败：', error.message);
+    }
+}
+
 function buildPanel() {
     const cfg = settings();
     const root = el('div', { class: 'std-panel' });
@@ -262,6 +359,7 @@ function buildPanel() {
     );
 
     for (const [id, title] of [
+        ['std_proactive', '主动消息（到点的事）'],
         ['std_loops', '还没完成的事'],
         ['std_facts', '长期记忆'],
         ['std_conflicts', '待裁决的冲突'],
@@ -273,6 +371,7 @@ function buildPanel() {
         ['reportSwipes', '上报重答（swipe）'],
         ['reportEdits', '上报编辑'],
         ['reportDeletes', '上报删除'],
+        ['proactivePoll', '轮询主动消息（每分钟）'],
     ]) {
         const box = el('label', { class: 'std-row' });
         const input = el('input', { type: 'checkbox' });
@@ -299,6 +398,11 @@ export async function init() {
     eventSource.on(event_types.MESSAGE_SWIPED, onSwiped);
     eventSource.on(event_types.MESSAGE_EDITED, onEdited);
     eventSource.on(event_types.MESSAGE_DELETED, onDeleted);
+
+    refreshProactive();
+    setInterval(() => {
+        if (settings().enabled && settings().proactivePoll) refreshProactive();
+    }, Math.max(15, Number(settings().proactivePollSeconds) || 60) * 1000);
 
     console.log('[st-director] 记忆面板已加载');
 }

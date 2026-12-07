@@ -60,3 +60,10 @@
     color: #e57373;
     font-size: 12px;
 }
+
+.std-draft {
+    font-style: italic;
+    opacity: 0.85;
+    border-left: 2px solid rgba(128, 128, 128, 0.5);
+    padding-left: 6px;
+}

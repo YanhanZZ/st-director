@@ -1,0 +1,79 @@
+# 主动行为与定时触达
+
+陪伴场景里，「记得你说过的事」和「到点主动问你一句」是两种完全不同的能力。
+前者已经有了（记忆注入），这里做后者。
+
+## 分工：Director 决定，角色开口
+
+这个项目一贯的约定是**导演 / 演员分离**：代理不生成角色台词。
+所以主动行为产出的是一条**导演指令**，不是台词：
+
+```
+【导演指令】现在由你主动开口，不要等对方说话。原定 2026-12-12，对方提过「周五面试」
+这件事，到现在还没有结果。用你自己的语气自然地问一下进展，一句话就够，别像查户口，
+也别复述这条指令本身；如果对方不想说，就此打住。
+```
+
+最终那句话有两条路：
+
+1. **扩展面板**里点「让角色现在说」——代理按最近一次轨迹里的角色设定拟一稿，插进当前聊天；
+2. `PROACTIVE_DRAFT=true` 时，`proactive plan` 顺手把草稿拟好，面板里直接能看到。
+
+## 触发源
+
+只认**有日期的未闭合事件**（`open_loops.due`）：
+
+| 情况 | 处理 |
+|---|---|
+| 今天到期 | 排一条 `open_loop_due` |
+| 已经逾期 | 排一条 `open_loop_overdue`，指令里写清「已经过去 N 天」 |
+| 没有日期 | 不触发——没法定时的事只能等用户自己提 |
+| 还没到期 | 不触发 |
+
+手动加提醒（不走抽取器）：
+
+```bash
+python -m st_director proactive remind "周五面试" --due 2026-12-12
+```
+
+## 打扰规则（默认偏保守）
+
+主动消息是把双刃剑：不主动没有陪伴感，主动过头就是骚扰。
+
+| 规则 | 默认 | 配置 |
+|---|---|---|
+| 静默时段 | 23:00–08:00（**本地时间**） | `PROACTIVE_QUIET_HOURS=23-8` |
+| 冷却 | 12 小时 | `PROACTIVE_COOLDOWN_HOURS` |
+| 用户正在聊天 | 30 分钟内有对话就不发 | `PROACTIVE_IDLE_MINUTES` |
+| 单条事件最多提 | 2 次 | `PROACTIVE_MAX_NUDGES` |
+| 关系紧张 | `tension ≥ 0.5` 不发 | 关系层的状态 |
+| 一次一轮 | 只发一条，剩下留到下一轮 | 写死 |
+
+时区这件事踩过一次坑：时间戳是 UTC 存的，但「23 点别打扰」「今天到期」说的都是用户本地时间。
+`proactive.local()` 负责换算，`tests/test_proactive.py` 里有专门的用例守着。
+
+## 用法
+
+```bash
+python -m st_director proactive list              # 看排队中的主动消息
+python -m st_director proactive plan              # 把到点的事排成待发（受打扰规则约束）
+python -m st_director proactive plan --force      # 忽略打扰规则（测试 / 手动触发）
+python -m st_director proactive ack 3 sent        # 标记已发 / dismissed / snoozed
+```
+
+HTTP：`GET /proactive/pending`、`GET /proactive/state`、`POST /proactive/plan`、
+`POST /proactive/ack`、`POST /proactive/draft`、`POST /proactive/reminders`。
+
+后台轮询：`PROACTIVE_ENABLED=true` 时代理里起一个线程，默认每 60 秒查一次。
+
+## 评估
+
+`python -m st_director eval proactive`：12 个策略层用例，不需要模型——
+到点 / 逾期 / 未到期 / 无日期、五个打扰规则、一次只发一条、同一条不重复排队。
+它只验「该不该发、指令对不对」，**不验台词好不好**（那需要 LLM judge，目前没有可靠的小模型 judge）。
+
+## 没做的
+
+- 没有真实送达通道（推送 / 邮件 / 微信）。现在只能在 ST 面板里点，或者由外部脚本轮询 `/proactive/pending`。
+- 没有「用户没回应就换话题」的策略：提够 2 次就停。
+- 扩展面板的「让角色现在说」没有在浏览器里实机验证过（和记忆面板一样）。

@@ -299,6 +299,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/memory/"):
             self._handle_memory_get(path, parse_qs(urlsplit(self.path).query))
             return
+        if path.startswith("/proactive/"):
+            self._handle_proactive_get(path, parse_qs(urlsplit(self.path).query))
+            return
         if path == "/models":
             self._send_json(
                 200,
@@ -331,6 +334,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/memory/") or path == "/feedback":
             self._handle_memory_post(path, body)
+            return
+        if path.startswith("/proactive/"):
+            self._handle_proactive_post(path, body)
             return
         self._oai_error(404, f"Unknown route: POST {self.path}", "invalid_request_error", "not_found")
 
@@ -391,6 +397,87 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self._send_json(200, {"ok": ok, "id": loop_id})
                 return
+        self._oai_error(404, f"Unknown route: POST {self.path}", "invalid_request_error", "not_found")
+
+    # ---------- 主动行为 / 定时触达 ----------
+
+    def _handle_proactive_get(self, path: str, query: dict) -> None:
+        def first(key: str, default: str = "") -> str:
+            values = query.get(key)
+            return values[0] if values else default
+
+        from . import proactive
+
+        with MemoryStore(self.config.memory_db) as store:
+            if path == "/proactive/pending":
+                self._send_json(200, {"messages": store.list_proactive(first("status", "pending"), 20)})
+            elif path == "/proactive/state":
+                now = datetime.now(timezone.utc)
+                allowed, why = proactive.gate(self.config, store, now)
+                candidates = proactive.find_candidates(self.config, store, now=now)
+                self._send_json(
+                    200,
+                    {
+                        "enabled": self.config.proactive_enabled,
+                        "can_send": allowed,
+                        "reason": why,
+                        "candidates": [c.__dict__ for c in candidates],
+                        "pending": len(store.list_proactive("pending", 50)),
+                        "sent": len(store.list_proactive("sent", 50)),
+                    },
+                )
+            else:
+                self._oai_error(404, f"Unknown route: GET {self.path}", "invalid_request_error", "not_found")
+
+    def _handle_proactive_post(self, path: str, body: dict) -> None:
+        from . import proactive
+
+        try:
+            with MemoryStore(self.config.memory_db) as store:
+                if path == "/proactive/plan":
+                    result = proactive.plan(self.config, store, force=bool(body.get("force")))
+                    self._send_json(200, result)
+                    return
+                if path == "/proactive/ack":
+                    try:
+                        message_id = int(body.get("id"))
+                    except (TypeError, ValueError):
+                        self._oai_error(400, "id 必须是数字", "invalid_request_error")
+                        return
+                    action = str(body.get("action") or "sent")
+                    ok = store.set_proactive_status(message_id, action, str(body.get("note") or ""))
+                    self._send_json(200, {"ok": ok, "id": message_id, "action": action})
+                    return
+                if path == "/proactive/reminders":
+                    intent = str(body.get("intent") or "").strip()
+                    due = str(body.get("due") or "").strip()
+                    if not intent or not due:
+                        self._oai_error(400, "需要 intent 和 due（YYYY-MM-DD）", "invalid_request_error")
+                        return
+                    added = store.add_open_loops(
+                        "manual",
+                        datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                        [{"subject": "用户", "intent": intent, "due": due}],
+                    )
+                    self._send_json(200, {"added": added, "intent": intent, "due": due})
+                    return
+                if path == "/proactive/draft":
+                    try:
+                        message_id = int(body.get("id"))
+                    except (TypeError, ValueError):
+                        self._oai_error(400, "id 必须是数字", "invalid_request_error")
+                        return
+                    message = store.get_proactive(message_id)
+                    if not message:
+                        self._oai_error(404, f"没有 #{message_id} 这条主动消息", "invalid_request_error")
+                        return
+                    draft = proactive.draft_message(self.config, message)
+                    store.set_proactive_draft(message_id, draft)
+                    self._send_json(200, {"id": message_id, "draft": draft})
+                    return
+        except Exception as err:  # 主动行为出错不能影响对话
+            self._oai_error(500, f"proactive 出错：{type(err).__name__}: {err}")
+            return
         self._oai_error(404, f"Unknown route: POST {self.path}", "invalid_request_error", "not_found")
 
     def _handle_feedback(self, body: dict) -> None:
@@ -720,6 +807,22 @@ def run(config: Config) -> int:
 
     stop = threading.Event()
     worker: threading.Thread | None = None
+    proactive_worker: threading.Thread | None = None
+    if config.proactive_enabled:
+        from .proactive import run_worker as run_proactive_worker
+
+        proactive_worker = threading.Thread(
+            target=run_proactive_worker,
+            kwargs={
+                "config": config,
+                "should_run": lambda: _inflight() == 0,
+                "stop": stop,
+                "on_report": lambda text: print(text, file=sys.stderr, flush=True),
+            },
+            name="proactive-worker",
+            daemon=True,
+        )
+        proactive_worker.start()
     if config.memory_auto and config.log_enabled:
         worker = threading.Thread(
             target=run_worker,
@@ -746,6 +849,11 @@ def run(config: Config) -> int:
     print(f"  model ids     : {', '.join(config.model_ids)}")
     print(f"  model map     : {json.dumps(config.model_map, ensure_ascii=False)}")
     print(f"  director      : {'enabled' if config.director_enabled else 'disabled'}")
+    if proactive_worker is not None:
+        print(
+            f"  proactive     : on（每 {config.proactive_poll_seconds:.0f}s 查一次到点的事，"
+            f"冷却 {config.proactive_cooldown_hours:.0f}h，静默 {config.proactive_quiet_hours}）"
+        )
     if worker is not None:
         print(
             f"  memory worker : on（空闲时每 {config.memory_poll_seconds:.0f}s 抽 {config.memory_batch} 轮，"

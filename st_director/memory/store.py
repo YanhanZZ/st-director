@@ -399,8 +399,20 @@ class MemoryStore:
 
     # ---------- 主动行为 / 定时触达 ----------
 
-    def add_proactive(self, *, loop_id: int | None, kind: str, intent: str, due: str | None, directive: str) -> int:
-        """排一条待发的主动消息。同一条未闭合事件只允许一条 pending。"""
+    def add_proactive(
+        self,
+        *,
+        loop_id: int | None,
+        kind: str,
+        intent: str,
+        due: str | None,
+        directive: str,
+        created_at: str | None = None,
+    ) -> int:
+        """排一条待发的主动消息。同一条未闭合事件只允许一条 pending。
+
+        created_at 默认取现在；评估和测试要回放「过去某个时刻排的队」，所以可以显式传。
+        """
         if loop_id is not None:
             existing = self.conn.execute(
                 "SELECT id FROM proactive_messages WHERE loop_id=? AND status='pending'", (loop_id,)
@@ -410,7 +422,7 @@ class MemoryStore:
         cursor = self.conn.execute(
             """INSERT INTO proactive_messages (loop_id, kind, intent, due, directive, status, created_at)
                VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
-            (loop_id, kind, intent, due, directive, now_iso()),
+            (loop_id, kind, intent, due, directive, created_at or now_iso()),
         )
         self.conn.commit()
         return int(cursor.lastrowid)
