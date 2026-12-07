@@ -7,3 +7,10 @@ logs/
 .DS_Store
 data/
 .idea/
+
+# 外部数据集：原始数据、draft 和正式 fixture 都不进仓库
+# （DuRecDial 是 CC BY-NC-SA 4.0，非商用且不可再分发；其它数据集还可能带 PII）
+data/external/
+tests/fixtures/external_raw/
+tests/fixtures/eval_external_draft.json
+tests/fixtures/eval_external_turns.json

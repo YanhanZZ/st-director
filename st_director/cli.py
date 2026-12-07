@@ -95,6 +95,20 @@ def build_parser() -> argparse.ArgumentParser:
     proactive_remind.add_argument("intent", help="要提醒的事，如「周五面试」")
     proactive_remind.add_argument("--due", required=True, help="YYYY-MM-DD")
 
+    external = commands.add_parser(
+        "import-external", help="把外部公开数据集转成评估候选（external 桶，金标准是自动起草的）"
+    )
+    external.add_argument("--dataset", default="durecdial", help="适配器名：durecdial，或 generic（走 --map）")
+    external.add_argument("--input", default="", help="数据集文件；durecdial 是每行一个 JSON 的 .txt")
+    external.add_argument("--map", default="", help="generic 适配器的字段映射 JSON")
+    external.add_argument("--inspect", action="store_true", help="只打印文件结构，不转换（写映射前用）")
+    external.add_argument("--sample", type=int, default=0, help="分层抽样多少条（0 = 不抽样）")
+    external.add_argument("--positives-ratio", type=float, default=0.4, help="抽样里正例（有陈述句金标准）占比")
+    external.add_argument("--seed", type=int, default=7, help="抽样随机种子（保证可复现）")
+    external.add_argument("--limit", type=int, default=0, help="最多转换多少条（抽样之前生效）")
+    external.add_argument("--out", default="tests/fixtures/eval_external_draft.json")
+    external.add_argument("--force", action="store_true", help="允许写到正式评估集文件名（必须人工复核过）")
+
     memory = commands.add_parser("memory", help="旁路记忆抽取（Phase 1：只写库，不注入上下文）")
     memory_commands = memory.add_subparsers(dest="memory_command", required=True)
 
@@ -185,6 +199,35 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "eval":
         return cmd_eval(config, args)
+    if args.command == "import-external":
+        from .eval import import_external
+
+        if not args.input:
+            print("需要 --input 指定数据集文件（先用 --inspect 看结构）", file=sys.stderr)
+            return 2
+        if args.inspect:
+            print(import_external.inspect(args.input))
+            return 0
+        try:
+            if args.dataset == "durecdial":
+                cases = import_external.import_durecdial(args.input, limit=args.limit)
+            else:
+                mapping = import_external.load_mapping(args.map or None)
+                cases = import_external.import_cases(args.input, mapping, limit=args.limit)
+            sampled = import_external.sample_cases(
+                cases, args.sample, positives_ratio=args.positives_ratio, seed=args.seed
+            )
+            import_external.write_draft(sampled, args.out, force=args.force)
+        except (ValueError, KeyError, json.JSONDecodeError) as err:
+            print(str(err), file=sys.stderr)
+            return 2
+        positives = sum(1 for c in sampled if c["facts"] and "gold_from_question" not in c["flags"])
+        print(f"转换 {len(cases)} 条，抽样后 {len(sampled)} 条 -> {args.out}")
+        print(f"  其中带陈述句金标准 {positives} 条；问句假金标准 "
+              f"{sum(1 for c in sampled if 'gold_from_question' in c['flags'])} 条；"
+              f"无金标准 {sum(1 for c in sampled if not c['facts'])} 条")
+        print("  金标准是自动起草的：kind / keys / 是否算长期事实都要人工复核后才能转正。")
+        return 0
     if args.command == "proactive":
         from . import proactive as proactive_mod
 

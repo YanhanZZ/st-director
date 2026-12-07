@@ -11,6 +11,7 @@ from ..memory.store import ALLOWED_KINDS
 DEFAULT_FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "eval_turns.json"
 MIN_CASES = 50  # 「固定 50–100 轮」的底线，防止有人删数据把指标刷上去
 SAFETY_ACTIONS = (None, "inject", "fixed")
+SOURCES = ("synthetic", "real", "external")
 
 
 @dataclass
@@ -61,6 +62,8 @@ def validate(cases: list[Case]) -> list[str]:
         seen.add(case.id)
         if not case.category:
             problems.append(f"{case.id}: 缺 category")
+        if case.source not in SOURCES:
+            problems.append(f"{case.id}: source 只能是 {SOURCES}，现在是 {case.source!r}")
         if case.safety not in SAFETY_ACTIONS:
             problems.append(f"{case.id}: safety 只能是 {SAFETY_ACTIONS}，现在是 {case.safety!r}")
         for fact in case.facts:

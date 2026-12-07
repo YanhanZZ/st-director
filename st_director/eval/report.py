@@ -11,13 +11,21 @@ from .conflicts import render_conflicts, run_conflicts
 from .dataset import load_cases, validate
 
 REAL_FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "eval_real_turns.json"
+EXTERNAL_FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "eval_external_turns.json"
 
 
 def load_all_cases(dataset=None) -> list:
-    """合成用例 + 真实用例（如果已经审核过并放进了 eval_real_turns.json）。"""
-    cases = load_cases(dataset)
-    if REAL_FIXTURE.is_file():
-        cases += load_cases(REAL_FIXTURE)
+    """默认评三桶：合成 + 真实 + 外部（后两者要文件存在才算）。
+
+    显式给了 --dataset 就**只评那个文件**：外部数据集是本地赛道，混进合成 / 真实
+    会把指标口径弄脏，也没法和仓库里的基线比。
+    """
+    if dataset:
+        return load_cases(dataset)
+    cases = load_cases(None)
+    for fixture in (REAL_FIXTURE, EXTERNAL_FIXTURE):
+        if Path(fixture).is_file():
+            cases += load_cases(fixture)
     return cases
 from .extraction import run_extraction, run_replay
 from .metrics import aggregate, render
