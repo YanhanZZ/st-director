@@ -143,15 +143,20 @@ def call_llm(config: Config, messages: list[dict], *, model: str, max_tokens: in
     effort = config.memory_reasoning_effort
     if effort:
         body["reasoning_effort"] = effort
+    if config.memory_json_mode:
+        # JSON 模式：让上游约束输出必须是 JSON。靠提示词求模型「只输出 JSON」不可靠——
+        # qwen3:4b 会先把推理过程当正文写几百字，400 token 用完都轮不到 JSON。
+        body["response_format"] = {"type": "json_object"}
 
     resp, status = open_upstream(config, body)
-    if status >= 400 and effort:
-        # 有些上游不认 reasoning_effort（OpenAI 官方的取值里没有 none），去掉再试一次
+    if status >= 400 and (effort or config.memory_json_mode):
+        # 有些上游不认这两个字段（比如 OpenAI 官方的 reasoning_effort 没有 none），去掉再试一次
         try:
             resp.close()
         except Exception:
             pass
-        body.pop("reasoning_effort")
+        body.pop("reasoning_effort", None)
+        body.pop("response_format", None)
         resp, status = open_upstream(config, body)
 
     try:
