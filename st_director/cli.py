@@ -49,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     extract.add_argument("--since", default="", help="只处理这个时间之后的记录，如 2026-12-07T08:00:00Z")
     extract.add_argument("--include-preflight", action="store_true", help="也处理预检脚本留下的记录")
     extract.add_argument("--retry-failed", action="store_true", help="重试之前失败的轮次")
+    extract.add_argument("--force", action="store_true", help="重新抽取已处理过的轮次（改了提示词或模型之后用）")
     extract.add_argument("-v", "--verbose", action="store_true", help="打印每轮抽到的内容")
 
     listing = memory_commands.add_parser("list", help="列出记忆库里的事实")

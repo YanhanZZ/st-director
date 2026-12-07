@@ -89,6 +89,7 @@ def skip_reason(
     store: MemoryStore | None,
     retry_failed: bool,
     max_attempts: int = 0,
+    force: bool = False,
 ) -> str | None:
     """返回跳过原因；None 表示这条值得抽取。"""
     safety = (record.get("signals") or {}).get("safety") or {}
@@ -105,7 +106,7 @@ def skip_reason(
         ts = parse_ts(record.get("ts_start", ""))
         if ts is None or ts < since:
             return "早于 --since"
-    if store is not None:
+    if store is not None and not force:
         info = store.processed_info(record.get("turn_id", ""))
         if info:
             previous, attempts = info
@@ -198,6 +199,7 @@ def run_extract(
     cursor: LogCursor | None = None,
     max_attempts: int = 0,
     records=None,
+    force: bool = False,
 ) -> Report:
     """config 只需要有 log_dir 和 memory_db 两个属性，测试里可以用 SimpleNamespace 顶替。"""
     directory = Path(log_dir) if log_dir else Path(config.log_dir)
@@ -224,6 +226,7 @@ def run_extract(
                 store=store,
                 retry_failed=retry_failed,
                 max_attempts=max_attempts,
+                force=force,
             )
             if reason:
                 report.skipped[reason] = report.skipped.get(reason, 0) + 1
@@ -262,6 +265,7 @@ def cmd_extract(config: Config, args) -> int:
             include_preflight=args.include_preflight,
             retry_failed=args.retry_failed,
             verbose=args.verbose,
+            force=args.force,
         )
     except ValueError as err:
         print(str(err), file=sys.stderr)
