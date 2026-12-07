@@ -39,14 +39,17 @@ def match(
     text_key: str = "statement",
     kind_key: str | None = "kind",
 ) -> MatchResult:
-    """贪心一对一匹配：每个金标准找第一条还没被占用的、命中关键词的预测。"""
+    """每个金标准找第一条命中关键词的预测。**一条预测可以满足多个金标准。**
+
+    为什么不是一对一：真实对话的句子长，抽取器常把几个事实合并成一条
+    （「用户在看日语版柯南剧场版，听不懂日语」）。一对一匹配会把这种合并判成漏抽，
+    而信息其实都在。召回按金标准算、精度按预测算，所以不会互相抵消。
+    """
     result = MatchResult()
     used: set[int] = set()
     for gold_index, gold in enumerate(golds):
         keys = gold.get("keys") or []
         for pred_index, pred in enumerate(preds):
-            if pred_index in used:
-                continue
             if hits(str(pred.get(text_key) or ""), keys):
                 used.add(pred_index)
                 result.pairs.append((pred_index, gold_index))

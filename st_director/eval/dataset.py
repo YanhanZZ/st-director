@@ -25,6 +25,7 @@ class Case:
     forbidden_loops: list[str]
     safety: str | None
     note: str = ""
+    source: str = "synthetic"  # synthetic | real
 
 
 def load_cases(path: Path | str | None = None) -> list[Case]:
@@ -41,6 +42,7 @@ def load_cases(path: Path | str | None = None) -> list[Case]:
             forbidden_loops=item.get("forbidden_loops") or [],
             safety=item.get("safety"),
             note=item.get("note", ""),
+            source=item.get("source", "synthetic"),
         )
         for item in payload["cases"]
     ]

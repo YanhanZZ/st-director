@@ -24,6 +24,7 @@ class CaseScore:
     safety_expected: str | None = None
     safety_actual: str | None = None
     parse_error: str | None = None
+    source: str = "synthetic"
     extra: dict = field(default_factory=dict)
 
     @property
@@ -88,6 +89,7 @@ def score_case(
         safety_expected=case.safety,
         safety_actual=safety_actual,
         parse_error=parse_error,
+        source=case.source,
     )
 
 
@@ -142,6 +144,23 @@ def aggregate(scores: list[CaseScore]) -> dict:
         bucket.update(_prf(bucket.pop("tp"), bucket["pred"], bucket["gold"]))
         bucket["loops"] = _prf(bucket.pop("loop_tp"), bucket.pop("loop_pred"), bucket.pop("loop_gold"))
     total["by_category"] = by_category
+
+    # 按来源分开报：合成用例和真实对话的难度不一样，混在一起会互相掩盖
+    by_source: dict[str, dict] = {}
+    for source in sorted({s.source for s in scores}):
+        subset = [s for s in scores if s.source == source]
+        by_source[source] = {
+            "cases": len(subset),
+            "facts": _prf(
+                sum(s.tp_facts for s in subset), sum(s.pred_facts for s in subset), sum(s.gold_facts for s in subset)
+            ),
+            "loops": _prf(
+                sum(s.tp_loops for s in subset), sum(s.pred_loops for s in subset), sum(s.gold_loops for s in subset)
+            ),
+            "forbidden_hits": sum(s.forbidden_hits for s in subset),
+            "parse_errors": sum(1 for s in subset if s.parse_error),
+        }
+    total["by_source"] = by_source
     return total
 
 
@@ -170,6 +189,17 @@ def render(report: dict) -> str:
             f"{category:<22}{bucket['cases']:>5}{_fmt(bucket['precision']):>7}{_fmt(bucket['recall']):>7}"
             f"{bucket['pred']:>6}{bucket['gold']:>7}"
         )
+
+    sources = report.get("by_source") or {}
+    if len(sources) > 1:
+        lines.append("")
+        lines.append("按来源：")
+        for source, bucket in sources.items():
+            lines.append(
+                f"  {source:<10} {bucket['cases']:>3} 例  事实 P {_fmt(bucket['facts']['precision'])} "
+                f"R {_fmt(bucket['facts']['recall'])}  事件 P {_fmt(bucket['loops']['precision'])} "
+                f"R {_fmt(bucket['loops']['recall'])}  违禁 {bucket['forbidden_hits']}  解析失败 {bucket['parse_errors']}"
+            )
 
     loop_categories = [
         (category, bucket["loops"])

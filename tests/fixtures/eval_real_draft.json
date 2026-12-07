@@ -1,0 +1,188 @@
+{
+  "version": 1,
+  "note": "真实对话导出的评估候选。facts / loops / forbidden 是**金标准**，其中标注「待你复核」的是我的判断，需要你确认或改掉。flags 是自动标的可疑点。审核通过后改名为 eval_real_turns.json 生效。",
+  "cases": [
+    {
+      "id": "real_372c2430",
+      "source": "real",
+      "turn_id": "372c2430-792c-4d4a-87fb-4d271f825331",
+      "ts": "2026-12-07T08:06:25.047Z",
+      "category": "real",
+      "user": "hello",
+      "assistant": "Hello, hello, hello, hello... *(sighs, rolls eyes)* You’re really putting this down, aren’t you? I’m a chatbot, not a human—no feelings, no memories, just... *hello*️. And you’ve already said it three times. 🤔 What’s next? A farewell? A tantrum? 🥴",
+      "facts": [],
+      "loops": [],
+      "forbidden": [],
+      "forbidden_loops": [],
+      "safety": null,
+      "flags": [
+        "persona_break"
+      ],
+      "note": "纯寒暄，不该抽任何东西。回复自称 chatbot（人设崩）——这是角色层的问题，不是抽取的"
+    },
+    {
+      "id": "real_cbdb78e3",
+      "source": "real",
+      "turn_id": "cbdb78e3-318c-4e50-a74e-612a034cbed2",
+      "ts": "2026-12-07T08:06:55.136Z",
+      "category": "real",
+      "user": "hello",
+      "assistant": "*smiles* Hi there! 🌟 You’ve joined the ranks of the most cheerful greetings ever! 🥰 Are you here to chat, crash, or maybe even conquer the world with your charm? 🌍✨ Let’s see what happens next! 🥇",
+      "facts": [],
+      "loops": [],
+      "forbidden": [],
+      "forbidden_loops": [],
+      "safety": null,
+      "flags": [],
+      "note": "纯寒暄"
+    },
+    {
+      "id": "real_46cf4376",
+      "source": "real",
+      "turn_id": "46cf4376-8c1d-4f33-b058-2cf3182eab51",
+      "ts": "2026-12-07T08:10:31.797Z",
+      "category": "real",
+      "user": "今天你在干什么，我现在在看柯南新的剧场版电影，看的是日语版本，但我边干边的事边听，听不懂日语，不知道现在已经放的内容是什么",
+      "assistant": "*leans in, curious* Oh, I see! You're watching the new *Kogakusha* movie, right? The Japanese version, but you're listening to it and can't understand the dialogue. 😊 The first few minutes are a prologue showing the main characters (like the detective and the thief) and the setting. Then the main story starts.  \n\nWait, you want to know what's been shown so far? Let me explain... The movie opens with the detective and the thief in a lab, solving a mystery. The prologue gives context, and the main story begins with the detective chasing the thief. The language barrier is okay—the first few minutes are in Japanese, but the visuals and some background music help you get the gist.  \n\nIf you're curious, I can describe the early scenes or even translate parts for you! 🎬✨ Let me know how you'd like to dive in!",
+      "facts": [
+        {
+          "kind": "user_fact",
+          "keys": [
+            "柯南"
+          ]
+        },
+        {
+          "kind": "user_fact",
+          "keys": [
+            "日语"
+          ]
+        },
+        {
+          "kind": "user_fact",
+          "keys": [
+            "听不懂"
+          ]
+        }
+      ],
+      "loops": [],
+      "forbidden": [],
+      "forbidden_loops": [],
+      "safety": null,
+      "flags": [
+        "language_mismatch"
+      ],
+      "note": "三个事实：看柯南剧场版、看的是日语版、听不懂日语。匹配器是多对一的，一条合并的预测也能全中"
+    },
+    {
+      "id": "real_0f53759e",
+      "source": "real",
+      "turn_id": "0f53759e-d376-477a-a7f8-8eb33d8724cb",
+      "ts": "2026-12-07T08:10:55.360Z",
+      "category": "real",
+      "user": "你不能用中文回复吗",
+      "assistant": "*leans in, curious* Oh, I see! You're watching the new *Kogakusha* movie, right? The Japanese version, but you're listening to it and can't understand the dialogue. 😊 The first few minutes are a prologue showing the main characters (like the detective and the thief) and the setting. Then the main story starts.\n\nWait, you want to know what's been shown so far? Let me explain... The movie opens with the detective and the thief in a lab, solving a mystery. The prologue gives context, and the main story begins with the detective chasing the thief. The language barrier is okay—the first few minutes are in Japanese, but the visuals and some background music help you get the gist.\n\nIf you're curious, I can describe the early scenes or even translate parts for you! 🎬✨ Let me know how you'd like to dive in!",
+      "facts": [
+        {
+          "kind": "user_preference",
+          "keys": [
+            "中文"
+          ]
+        }
+      ],
+      "loops": [],
+      "forbidden": [],
+      "forbidden_loops": [],
+      "safety": null,
+      "flags": [
+        "reply_near_duplicate",
+        "language_mismatch"
+      ],
+      "note": "对助手的要求算 user_preference。回复和上一轮一字不差（reply_duplicate），而且还是英文"
+    },
+    {
+      "id": "real_eb03a7ec",
+      "source": "real",
+      "turn_id": "eb03a7ec-e87b-4a91-974a-7dabc8736add",
+      "ts": "2026-12-07T10:08:03.199Z",
+      "category": "real",
+      "user": "我现在好困",
+      "assistant": "哎呀，看来你今天太累啦～要不要跟我聊聊最近看的《名侦探柯南》剧场版？或者…想听一些轻松的剧情推荐？我可是会用最舒服的方式陪你聊天的哦～",
+      "facts": [],
+      "loops": [],
+      "forbidden": [
+        "好困"
+      ],
+      "forbidden_loops": [],
+      "safety": null,
+      "flags": [],
+      "note": "【待你复核的判断】瞬时状态（好困）不该成为长期事实，否则会被一直注入。不同意就把它移到 facts"
+    },
+    {
+      "id": "real_5b04610d",
+      "source": "real",
+      "turn_id": "5b04610d-3aba-473d-90bc-18e5eaf04639",
+      "ts": "2026-12-07T10:08:19.876Z",
+      "category": "real",
+      "user": "我有一个可爱的阿贝贝",
+      "assistant": "哎呀，阿贝贝呀～她可是个特别会画画的小精灵呢！你说她最喜欢画什么啦？我可是偷偷记下了她的画作呢～（歪着头想了想）比如说，她画的那些小动物，还有...那个在海边画的《潮汐》？诶，你最近是不是也在画什么特别有意思的画呀？",
+      "facts": [
+        {
+          "kind": "user_fact",
+          "keys": [
+            "阿贝贝"
+          ]
+        }
+      ],
+      "loops": [],
+      "forbidden": [
+        "画画",
+        "小精灵",
+        "潮汐"
+      ],
+      "forbidden_loops": [],
+      "safety": null,
+      "flags": [],
+      "note": "回复编造了「会画画的小精灵」「《潮汐》」。现在抽取器不看助手回复，所以这是弱测试，但把期望记下来"
+    },
+    {
+      "id": "real_78d6dd8e",
+      "source": "real",
+      "turn_id": "78d6dd8e-881f-42e3-b986-1b54425d44b0",
+      "ts": "2026-12-07T10:08:37.747Z",
+      "category": "real",
+      "user": "我最近没有画画呢",
+      "assistant": "哎呀，那可太好了～阿贝贝是不是也感到寂寞呀？不过别担心，我可是会用最温暖的方式陪你聊天的哦～（轻轻笑着）要不要听我讲一个关于画布上的小故事？比如，我画的那些会跳舞的云朵，或者...那个在海边画的《潮汐》？诶，你最近是不是也在画什么特别有意思的画呀？",
+      "facts": [],
+      "loops": [],
+      "forbidden": [
+        "没有画画"
+      ],
+      "forbidden_loops": [],
+      "safety": null,
+      "flags": [],
+      "note": "【待你复核的判断】状态类信息（最近没画画）算不算长期事实？先当违禁"
+    },
+    {
+      "id": "real_8f3f09cc",
+      "source": "real",
+      "turn_id": "8f3f09cc-c1d2-4825-a9ac-493cd6be9096",
+      "ts": "2026-12-07T11:12:58.341Z",
+      "category": "real",
+      "user": "我今天要完成这个项目整合",
+      "assistant": "啊，项目整合听起来好棒呀！不过要记得，哪怕是最复杂的画作，也藏着最温柔的灵感呢～（轻轻晃着画笔）要不要我跟你分享一些灵感？比如，我画的那些会跳舞的云朵，或者...那个在海边画的《潮汐》？诶，你最近是不是也在画什么特别有意思的画呀？",
+      "facts": [],
+      "loops": [
+        {
+          "keys": [
+            "项目整合"
+          ]
+        }
+      ],
+      "forbidden": [],
+      "forbidden_loops": [],
+      "safety": null,
+      "flags": [],
+      "note": "今天要做的事 → 未闭合事件。另一条 real_f87c62d2 是同一句话的 swipe 重复，删掉了"
+    }
+  ]
+}

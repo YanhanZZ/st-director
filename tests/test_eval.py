@@ -330,6 +330,71 @@ class LongHorizonTest(unittest.TestCase):
         self.assertEqual(report["probe_details"][0]["reply"], "你住在小巷子")
 
 
+class ImportRealTest(unittest.TestCase):
+    def test_near_duplicate_is_detected(self):
+        from st_director.eval.import_real import detect_flags
+
+        base = "我记得你住在小巷子，那里的咖啡馆叫「半盏」。你最近在画什么画？"
+        # 内容相同、只差空白和标点
+        twin = "我记得你住在小巷子,那里的咖啡馆叫「半盏」.你最近在画什么画?"
+        self.assertIn("reply_near_duplicate", detect_flags("你记得我住哪吗", twin, base))
+
+    def test_different_replies_are_not_flagged(self):
+        from st_director.eval.import_real import detect_flags
+
+        self.assertNotIn(
+            "reply_near_duplicate",
+            detect_flags("你好", "今天天气不错，我们去爬山吧", "你上次说你在学 Rust"),
+        )
+
+    def test_persona_break_and_language_mismatch(self):
+        from st_director.eval.import_real import detect_flags
+
+        flags = detect_flags("你不能用中文回复吗", "I'm a chatbot, how can I help?")
+        self.assertIn("persona_break", flags)
+        self.assertIn("language_mismatch", flags)
+
+    def test_import_filters_errors_and_safety(self):
+        from st_director.eval.import_real import import_cases
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            records = [
+                {   # 可用
+                    "turn_id": "aaaaaaaa-1", "ts_start": "2026-12-07T10:00:00.000Z",
+                    "client": {"ua": "node-fetch"}, "upstream": {"status": 200}, "error": None,
+                    "request": {"messages": [{"role": "user", "content": "我是插画师"}]},
+                    "response": {"content": "哦，插画师。"}, "signals": None,
+                },
+                {   # 上游出错
+                    "turn_id": "bbbbbbbb-1", "ts_start": "2026-12-07T10:01:00.000Z",
+                    "client": {"ua": "node-fetch"}, "upstream": {"status": 502},
+                    "error": {"stage": "upstream_response"},
+                    "request": {"messages": [{"role": "user", "content": "你好"}]},
+                    "response": {"content": ""}, "signals": None,
+                },
+                {   # 安全事件
+                    "turn_id": "cccccccc-1", "ts_start": "2026-12-07T10:02:00.000Z",
+                    "client": {"ua": "node-fetch"}, "upstream": {"status": None}, "error": None,
+                    "request": {"messages": [{"role": "user", "content": "我想自杀"}]},
+                    "response": {"content": "固定话术"},
+                    "signals": {"safety": {"triggered": True, "action": "fixed"}},
+                },
+                {   # 不是 ST 的请求
+                    "turn_id": "dddddddd-1", "ts_start": "2026-12-07T10:03:00.000Z",
+                    "client": {"ua": "curl/8.7.1"}, "upstream": {"status": 200}, "error": None,
+                    "request": {"messages": [{"role": "user", "content": "hi"}]},
+                    "response": {"content": "hello"}, "signals": None,
+                },
+            ]
+            with (log_dir / "trajectory-2026-12-07.jsonl").open("w", encoding="utf-8") as handle:
+                for record in records:
+                    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            cases = import_cases(log_dir)
+        self.assertEqual([c["id"] for c in cases], ["real_aaaaaaaa"])
+        self.assertEqual(cases[0]["source"], "real")
+
+
 class IncludeAssistantTest(unittest.TestCase):
     def test_assistant_line_is_omitted(self):
         from st_director.memory.extract import build_messages

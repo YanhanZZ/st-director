@@ -67,6 +67,14 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--check-baseline", default="", help="和基线比对，不一致则退出码 1")
     evaluate.add_argument("--update-baseline", default="", help="把这次结果写成新基线")
 
+    import_real = commands.add_parser(
+        "import-real", help="从真实轨迹日志导出评估候选（金标准留空给人填）"
+    )
+    import_real.add_argument("--out", default="tests/fixtures/eval_real_draft.json")
+    import_real.add_argument("--since", default="", help="只导这个时间之后的记录")
+    import_real.add_argument("--limit", type=int, default=0)
+    import_real.add_argument("--clients", default="node-fetch", help="只导这些 UA 的记录，逗号分隔；留空则全部")
+
     memory = commands.add_parser("memory", help="旁路记忆抽取（Phase 1：只写库，不注入上下文）")
     memory_commands = memory.add_subparsers(dest="memory_command", required=True)
 
@@ -144,6 +152,17 @@ def main(argv: list[str] | None = None) -> int:
         return safety_test(config, args) if args.safety_command == "test" else safety_show(config, args)
     if args.command == "explain":
         return _cmd_explain(config, args.turn_id)
+    if args.command == "import-real":
+        from .eval.import_real import import_cases, write_draft
+
+        clients = tuple(c.strip() for c in args.clients.split(",") if c.strip())
+        cases = import_cases(config.log_dir, since=args.since, clients=clients, limit=args.limit)
+        write_draft(cases, args.out)
+        print(f"导出 {len(cases)} 个候选用例 -> {args.out}")
+        for case in cases:
+            flags = f"  flag: {', '.join(case['flags'])}" if case["flags"] else ""
+            print(f"  {case['id']}  {case['user'][:34]!r}{flags}")
+        return 0
     if args.command == "eval":
         return cmd_eval(config, args)
     if args.command == "memory":

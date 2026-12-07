@@ -9,6 +9,16 @@ from ..config import Config
 from ..memory.extract import make_llm
 from .conflicts import render_conflicts, run_conflicts
 from .dataset import load_cases, validate
+
+REAL_FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "eval_real_turns.json"
+
+
+def load_all_cases(dataset=None) -> list:
+    """合成用例 + 真实用例（如果已经审核过并放进了 eval_real_turns.json）。"""
+    cases = load_cases(dataset)
+    if REAL_FIXTURE.is_file():
+        cases += load_cases(REAL_FIXTURE)
+    return cases
 from .extraction import run_extraction, run_replay
 from .metrics import aggregate, render
 from .retrieval import render_retrieval, run_retrieval
@@ -24,6 +34,12 @@ def flatten(report: dict) -> dict:
         for group in ("facts", "loops"):
             for key in ("tp", "pred", "gold", "precision", "recall", "f1"):
                 flat[f"extraction.{group}.{key}"] = extraction[group][key]
+        for source, bucket in (extraction.get("by_source") or {}).items():
+            for group in ("facts", "loops"):
+                for key in ("precision", "recall", "f1"):
+                    flat[f"extraction.{source}.{group}.{key}"] = bucket[group][key]
+            flat[f"extraction.{source}.cases"] = bucket["cases"]
+            flat[f"extraction.{source}.forbidden_hits"] = bucket["forbidden_hits"]
         for key in (
             "kind_accuracy",
             "forbidden_hits",
@@ -88,7 +104,7 @@ def build_report(
 ) -> dict:
     report: dict = {}
     if what in ("all", "extract"):
-        cases = load_cases(dataset)
+        cases = load_all_cases(dataset)
         problems = validate(cases)
         if problems:
             raise ValueError("评估集有问题：\n  " + "\n  ".join(problems))
