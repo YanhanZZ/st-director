@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from . import diagnose, director, safety
 from .config import Config
 from .logger import new_turn_id, write_turn
+from .memory.worker import run_worker
 from .upstream import open_upstream, resolve_model
 
 SCHEMA = "st-director.trajectory.v1"
@@ -177,6 +178,8 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
 
     config: Config  # 由 create_server 注入
+    inflight = 0  # 正在处理的对话请求数，后台抽取靠它判断是否空闲
+    inflight_lock = threading.Lock()
 
     def log_message(self, fmt: str, *args) -> None:
         """关掉标准库默认的 stderr 访问日志，改由 _access 输出一行摘要。"""
@@ -333,6 +336,15 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- chat/completions ----------
 
     def _handle_chat(self, incoming: dict) -> None:
+        with type(self).inflight_lock:
+            type(self).inflight += 1
+        try:
+            self._handle_chat_inner(incoming)
+        finally:
+            with type(self).inflight_lock:
+                type(self).inflight -= 1
+
+    def _handle_chat_inner(self, incoming: dict) -> None:
         config = self.config
         ts_start = time.time()
         turn_id = new_turn_id()
@@ -612,10 +624,31 @@ def create_server(config: Config) -> ThreadingHTTPServer:
     return server
 
 
+def _inflight() -> int:
+    return Handler.inflight
+
+
 def run(config: Config) -> int:
     server = create_server(config)
 
+    stop = threading.Event()
+    worker: threading.Thread | None = None
+    if config.memory_auto and config.log_enabled:
+        worker = threading.Thread(
+            target=run_worker,
+            kwargs={
+                "config": config,
+                "should_run": lambda: _inflight() == 0,
+                "stop": stop,
+                "on_report": lambda text: print(text, file=sys.stderr, flush=True),
+            },
+            name="memory-worker",
+            daemon=True,
+        )
+        worker.start()
+
     def _stop(signum, frame) -> None:
+        stop.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -626,6 +659,13 @@ def run(config: Config) -> int:
     print(f"  model ids     : {', '.join(config.model_ids)}")
     print(f"  model map     : {json.dumps(config.model_map, ensure_ascii=False)}")
     print(f"  director      : {'enabled' if config.director_enabled else 'disabled'}")
+    if worker is not None:
+        print(
+            f"  memory worker : on（空闲时每 {config.memory_poll_seconds:.0f}s 抽 {config.memory_batch} 轮，"
+            f"最多试 {config.memory_max_attempts} 次）"
+        )
+    else:
+        print("  memory worker : off（手动跑 `st-director memory extract`）")
     print(f"  trajectory log: {config.log_dir if config.log_enabled else 'disabled'}")
     if not config.upstream_api_key and "api.openai.com" in config.upstream_base_url:
         print("  [!] 上游是 api.openai.com 但没有设置 UPSTREAM_API_KEY，请求会 401")
@@ -634,5 +674,8 @@ def run(config: Config) -> int:
     try:
         server.serve_forever()
     finally:
+        stop.set()
+        if worker is not None:
+            worker.join(timeout=5)
         server.server_close()
     return 0

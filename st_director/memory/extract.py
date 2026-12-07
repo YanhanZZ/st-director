@@ -68,6 +68,7 @@ class TurnResult:
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
     raw_output: str | None = None
+    record: dict | None = None  # 原始轨迹记录，worker 重试时要用
 
 
 def clip(text: str, limit: int) -> str:
@@ -274,7 +275,7 @@ def extract_turn(store, record: dict, *, llm, dry_run: bool = False) -> TurnResu
         message = f"{type(err).__name__}: {err}"
         if not dry_run:
             store.mark_processed(turn_id, "llm_error", error=message)
-        return TurnResult(turn_id, "llm_error", error=message)
+        return TurnResult(turn_id, "llm_error", error=message, record=record)
 
     try:
         facts, episodes, warnings = parse_extraction(raw)
@@ -282,10 +283,10 @@ def extract_turn(store, record: dict, *, llm, dry_run: bool = False) -> TurnResu
         clipped = clip(raw, 2000)
         if not dry_run:
             store.mark_processed(turn_id, "parse_error", error=str(err), raw_output=clipped)
-        return TurnResult(turn_id, "parse_error", error=str(err), raw_output=clipped)
+        return TurnResult(turn_id, "parse_error", error=str(err), raw_output=clipped, record=record)
 
     if dry_run:
-        return TurnResult(turn_id, "dry_run", facts, episodes, warnings=warnings)
+        return TurnResult(turn_id, "dry_run", facts, episodes, warnings=warnings, record=record)
 
     added = store.add_facts(turn_id, turn_ts, facts)
     episodes_added = store.add_episodes(turn_id, turn_ts, episodes)
@@ -307,4 +308,5 @@ def extract_turn(store, record: dict, *, llm, dry_run: bool = False) -> TurnResu
         conflicts=added.conflicts,
         episodes_added=episodes_added,
         warnings=warnings,
+        record=record,
     )

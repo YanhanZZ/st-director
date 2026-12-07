@@ -77,6 +77,7 @@ class Config:
     memory_auto: bool
     memory_poll_seconds: float
     memory_max_attempts: int
+    memory_batch: int
     safety_mode: str
     safety_age_group: str
     safety_content_level: str
@@ -137,6 +138,7 @@ def load_config() -> Config:
         memory_auto=_bool(env.get("MEMORY_AUTO"), True),
         memory_poll_seconds=_num(env.get("MEMORY_POLL_SECONDS"), 20.0),
         memory_max_attempts=_num(env.get("MEMORY_MAX_ATTEMPTS"), 3),
+        memory_batch=_num(env.get("MEMORY_BATCH"), 2),
         safety_mode=(env.get("SAFETY_MODE") or "fixed").strip().lower(),
         safety_age_group=(env.get("SAFETY_AGE_GROUP") or "unknown").strip().lower(),
         safety_content_level=(env.get("SAFETY_CONTENT_LEVEL") or "standard").strip().lower(),

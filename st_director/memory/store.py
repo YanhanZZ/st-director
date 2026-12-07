@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS processed_turns (
     facts_added  INTEGER NOT NULL DEFAULT 0,
     duplicates   INTEGER NOT NULL DEFAULT 0,
     conflicts    INTEGER NOT NULL DEFAULT 0,
-    raw_output   TEXT
+    raw_output   TEXT,
+    attempts     INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -92,7 +93,14 @@ class MemoryStore:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """给早先建的库补上后加的列（schema 只增不改）。"""
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(processed_turns)").fetchall()}
+        if "attempts" not in columns:
+            self.conn.execute("ALTER TABLE processed_turns ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         self.conn.close()
@@ -105,11 +113,16 @@ class MemoryStore:
 
     # ---------- 幂等 ----------
 
-    def processed_status(self, turn_id: str) -> str | None:
+    def processed_info(self, turn_id: str) -> tuple[str, int] | None:
+        """返回 (状态, 已尝试次数)；没处理过返回 None。"""
         row = self.conn.execute(
-            "SELECT status FROM processed_turns WHERE turn_id = ?", (turn_id,)
+            "SELECT status, attempts FROM processed_turns WHERE turn_id = ?", (turn_id,)
         ).fetchone()
-        return row["status"] if row else None
+        return (row["status"], row["attempts"]) if row else None
+
+    def processed_status(self, turn_id: str) -> str | None:
+        info = self.processed_info(turn_id)
+        return info[0] if info else None
 
     def mark_processed(
         self,
@@ -124,8 +137,8 @@ class MemoryStore:
     ) -> None:
         self.conn.execute(
             """INSERT INTO processed_turns
-               (turn_id, processed_at, status, error, facts_added, duplicates, conflicts, raw_output)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               (turn_id, processed_at, status, error, facts_added, duplicates, conflicts, raw_output, attempts)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
                ON CONFLICT(turn_id) DO UPDATE SET
                  processed_at = excluded.processed_at,
                  status       = excluded.status,
@@ -133,7 +146,8 @@ class MemoryStore:
                  facts_added  = excluded.facts_added,
                  duplicates   = excluded.duplicates,
                  conflicts    = excluded.conflicts,
-                 raw_output   = excluded.raw_output""",
+                 raw_output   = excluded.raw_output,
+                 attempts     = processed_turns.attempts + 1""",
             (turn_id, now_iso(), status, error, facts_added, duplicates, conflicts, raw_output),
         )
         self.conn.commit()

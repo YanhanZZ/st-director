@@ -19,8 +19,9 @@ from st_director.memory.extract import (
     parse_extraction,
     turn_texts,
 )
-from st_director.memory.runner import run_extract, skip_reason
+from st_director.memory.runner import LogCursor, run_extract, skip_reason
 from st_director.memory.store import MemoryStore
+from st_director.memory.worker import run_worker
 
 
 def make_record(
@@ -276,6 +277,127 @@ class ExtractTurnTest(unittest.TestCase):
         self.assertTrue(result.warnings)
 
 
+class CursorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.log_dir = Path(self.tmp.name) / "logs"
+        self.log_dir.mkdir()
+        self.path = self.log_dir / "trajectory-2026-12-07.jsonl"
+
+    def append(self, *records, newline=True):
+        with self.path.open("a", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(json.dumps(record, ensure_ascii=False) + ("\n" if newline else ""))
+
+    def test_reads_only_new_records(self):
+        cursor = LogCursor()
+        self.append(make_record(turn_id="a"), make_record(turn_id="b"))
+        first = [r["turn_id"] for r in cursor.iter_new(self.log_dir)]
+        self.assertEqual(first, ["a", "b"])
+        self.append(make_record(turn_id="c"))
+        second = [r["turn_id"] for r in cursor.iter_new(self.log_dir)]
+        self.assertEqual(second, ["c"])
+        self.assertEqual(list(cursor.iter_new(self.log_dir)), [])
+
+    def test_ignores_partial_line(self):
+        cursor = LogCursor()
+        self.append(make_record(turn_id="a"))
+        self.append(make_record(turn_id="b"), newline=False)  # 写了一半
+        self.assertEqual([r["turn_id"] for r in cursor.iter_new(self.log_dir)], ["a"])
+        # 补上换行后，下一轮才读得到
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write("\n")
+        self.assertEqual([r["turn_id"] for r in cursor.iter_new(self.log_dir)], ["b"])
+
+    def test_resets_when_file_shrinks(self):
+        cursor = LogCursor()
+        self.append(make_record(turn_id="a"), make_record(turn_id="b"))
+        self.assertEqual(len(list(cursor.iter_new(self.log_dir))), 2)
+        self.path.write_text(json.dumps(make_record(turn_id="a"), ensure_ascii=False) + "\n", encoding="utf-8")
+        self.assertEqual([r["turn_id"] for r in cursor.iter_new(self.log_dir)], ["a"])
+
+    def test_skips_bad_json_lines(self):
+        self.path.write_text("{坏行\n" + json.dumps(make_record(turn_id="ok"), ensure_ascii=False) + "\n", encoding="utf-8")
+        cursor = LogCursor()
+        self.assertEqual([r["turn_id"] for r in cursor.iter_new(self.log_dir)], ["ok"])
+
+
+def worker_config(root: Path, **overrides):
+    base = dict(
+        log_dir=root / "logs",
+        memory_db=root / "memory.sqlite3",
+        log_enabled=True,
+        memory_batch=2,
+        memory_max_attempts=2,
+        memory_poll_seconds=0.0,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+class WorkerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "logs").mkdir()
+        self.config = worker_config(self.root)
+
+    def write(self, count: int):
+        path = self.root / "logs" / "trajectory-2026-12-07.jsonl"
+        with path.open("w", encoding="utf-8") as handle:
+            for index in range(count):
+                handle.write(json.dumps(make_record(turn_id=f"t{index}"), ensure_ascii=False) + "\n")
+
+    def facts(self) -> int:
+        with MemoryStore(self.config.memory_db) as store:
+            return store.stats()["facts"]
+
+    def test_extracts_when_idle(self):
+        self.write(2)
+        lines = []
+        run_worker(self.config, llm=stub_llm(GOOD_PAYLOAD), max_cycles=1, on_report=lines.append)
+        self.assertEqual(self.facts(), 1)  # 两条记录抽到同一个事实，第二次算重复
+        self.assertTrue(any("抽取" in line for line in lines))
+
+    def test_does_nothing_when_busy(self):
+        self.write(2)
+        run_worker(self.config, llm=stub_llm(GOOD_PAYLOAD), max_cycles=2, should_run=lambda: False)
+        self.assertEqual(self.facts(), 0)
+
+    def test_respects_batch_limit(self):
+        self.write(5)
+        run_worker(self.config, llm=stub_llm(GOOD_PAYLOAD), max_cycles=1)
+        with MemoryStore(self.config.memory_db) as store:
+            self.assertEqual(store.stats()["turns_processed"], 2)
+
+    def test_cursor_prevents_rescan(self):
+        self.write(2)
+        run_worker(self.config, llm=stub_llm(GOOD_PAYLOAD), max_cycles=1)
+        run_worker(self.config, llm=stub_llm(GOOD_PAYLOAD), max_cycles=1)
+        with MemoryStore(self.config.memory_db) as store:
+            self.assertEqual(store.stats()["turns_processed"], 2)
+
+    def test_stops_after_max_attempts(self):
+        self.write(1)
+        run_worker(self.config, llm=exploding_llm("上游挂了"), max_cycles=5)
+        with MemoryStore(self.config.memory_db) as store:
+            status, attempts = store.processed_info("t0")
+        self.assertEqual(status, "llm_error")
+        self.assertEqual(attempts, 2)  # memory_max_attempts=2，之后不再重试
+
+    def test_disabled_when_logging_off(self):
+        self.write(1)
+        run_worker(worker_config(self.root, log_enabled=False), llm=stub_llm(GOOD_PAYLOAD), max_cycles=1)
+        self.assertFalse(self.config.memory_db.exists())
+
+    def test_worker_survives_llm_crash(self):
+        self.write(1)
+        # llm 抛异常时 worker 不能退出，也不能把异常抛出来
+        run_worker(self.config, llm=exploding_llm("boom"), max_cycles=2)
+
+
 class RunnerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -361,6 +483,16 @@ class RunnerTest(unittest.TestCase):
         report = run_extract(self.config, llm=stub_llm(GOOD_PAYLOAD))
         self.assertEqual(report.scanned, 1)
         self.assertEqual(len(report.results), 1)
+
+    def test_max_attempts_blocks_retry(self):
+        self.write([make_record(turn_id="ok")])
+        config = SimpleNamespace(log_dir=self.log_dir, memory_db=self.root / "memory.sqlite3")
+        run_extract(config, llm=exploding_llm())
+        blocked = run_extract(config, llm=stub_llm(GOOD_PAYLOAD), retry_failed=True, max_attempts=1)
+        self.assertEqual(len(blocked.results), 0)
+        self.assertEqual(blocked.skipped.get("超过重试上限（1 次）"), 1)
+        allowed = run_extract(config, llm=stub_llm(GOOD_PAYLOAD), retry_failed=True, max_attempts=5)
+        self.assertEqual(len(allowed.results), 1)
 
     def test_skip_reason_returns_none_for_good_record(self):
         self.assertIsNone(

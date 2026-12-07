@@ -31,6 +31,49 @@ def iter_records(log_dir: Path):
                     continue
 
 
+class LogCursor:
+    """记住每个日志文件读到哪了，轮询时只读新增部分。
+
+    没有游标的话，后台 worker 每次轮询都要重扫全部日志；而且被跳过的记录
+    （比如「助手正文为空」）没被标记成已处理，全量重扫会一遍遍重试它们。
+    """
+
+    def __init__(self) -> None:
+        self.offsets: dict[str, int] = {}
+
+    def iter_new(self, log_dir: Path):
+        for path in sorted(Path(log_dir).glob("*.jsonl")):
+            key = path.name
+            offset = self.offsets.get(key, 0)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size < offset:  # 文件被轮转或截断，从头再来
+                offset = 0
+            if size == offset:
+                continue
+            try:
+                handle = path.open("rb")
+            except OSError:
+                continue
+            with handle:
+                handle.seek(offset)
+                while True:
+                    line = handle.readline()
+                    if not line or not line.endswith(b"\n"):  # 半行留给下一次
+                        break
+                    offset += len(line)
+                    text = line.strip()
+                    if not text:
+                        continue
+                    try:
+                        yield json.loads(text)
+                    except json.JSONDecodeError:
+                        continue
+                self.offsets[key] = offset
+
+
 def parse_ts(value: str):
     try:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -45,6 +88,7 @@ def skip_reason(
     since: datetime | None,
     store: MemoryStore | None,
     retry_failed: bool,
+    max_attempts: int = 0,
 ) -> str | None:
     """返回跳过原因；None 表示这条值得抽取。"""
     safety = (record.get("signals") or {}).get("safety") or {}
@@ -62,11 +106,15 @@ def skip_reason(
         if ts is None or ts < since:
             return "早于 --since"
     if store is not None:
-        previous = store.processed_status(record.get("turn_id", ""))
-        if previous == "extracted":
-            return "已处理过"
-        if previous and not retry_failed:
-            return "之前失败过（加 --retry-failed 重试）"
+        info = store.processed_info(record.get("turn_id", ""))
+        if info:
+            previous, attempts = info
+            if previous == "extracted":
+                return "已处理过"
+            if max_attempts and attempts >= max_attempts:
+                return f"超过重试上限（{max_attempts} 次）"
+            if not retry_failed:
+                return "之前失败过（加 --retry-failed 重试）"
     user_text, assistant_text = turn_texts(record)
     if not user_text:
         return "没有用户消息"
@@ -147,6 +195,9 @@ def run_extract(
     verbose: bool = False,
     log_dir: Path | str | None = None,
     llm=None,
+    cursor: LogCursor | None = None,
+    max_attempts: int = 0,
+    records=None,
 ) -> Report:
     """config 只需要有 log_dir 和 memory_db 两个属性，测试里可以用 SimpleNamespace 顶替。"""
     directory = Path(log_dir) if log_dir else Path(config.log_dir)
@@ -158,7 +209,13 @@ def run_extract(
     store = MemoryStore(config.memory_db)
     call = llm or make_llm(config)
     try:
-        for record in iter_records(directory):
+        if records is not None:  # worker 重试时直接喂记录，不碰日志
+            stream = records
+        elif cursor is not None:
+            stream = cursor.iter_new(directory)
+        else:
+            stream = iter_records(directory)
+        for record in stream:
             report.scanned += 1
             reason = skip_reason(
                 record,
@@ -166,6 +223,7 @@ def run_extract(
                 since=since_dt,
                 store=store,
                 retry_failed=retry_failed,
+                max_attempts=max_attempts,
             )
             if reason:
                 report.skipped[reason] = report.skipped.get(reason, 0) + 1
