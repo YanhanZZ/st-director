@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # 项目零第三方依赖：不需要 pip install，也不需要联网和 API key
+      - name: 跑全部单元测试
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: 语法检查
+        run: python -m compileall -q st_director tools tests
+
+      - name: CLI 能启动并打印配置
+        run: python -m st_director check

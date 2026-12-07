@@ -1,5 +1,7 @@
 # st-director
 
+![CI](https://github.com/YanhanZZ/st-director/actions/workflows/ci.yml/badge.svg)
+
 SillyTavern 的接入层：一个**零依赖的 OpenAI 兼容代理**，把 ST 的对话请求转发给真正的模型服务，
 同时把每一轮完整落盘成 JSONL 轨迹日志。
 
@@ -52,7 +54,8 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 /Users/yanhan/anaconda3/bin/python -m unittest tests.test_smoke tests.test_memory tests.test_diagnose tests.test_doctor tests.test_safety -v
 ```
 
-142 项，全部不联网（需要本地端口的用假上游）：
+142 项，全部不联网（需要本地端口的用假上游）。CI 在每次 push 和 PR 时用 Python 3.11 / 3.12 跑一遍
+（`.github/workflows/ci.yml`，零依赖所以不需要 `pip install`）：
 
 - `test_smoke`（25）：非流式 / SSE / `tool_calls` 分片拼接 / 鉴权 / CORS / 上游错误透传 /
   客户端中断 / 安全边界端到端 / 日志完整性
