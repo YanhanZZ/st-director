@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-from . import director
+from . import diagnose, director
 from .config import Config
 from .logger import new_turn_id, write_turn
 from .upstream import open_upstream, resolve_model
@@ -390,8 +390,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as err:  # URLError / 超时 / 连接被拒
             record["error"] = {"stage": "upstream_connect", "message": str(err) or repr(err)}
             self._finalize(record, ts_start)
+            advice = diagnose.classify_upstream_error(None)
             self._oai_error(
-                502, f"Upstream request failed: {record['error']['message']}", "upstream_error"
+                502, f"{advice}（原始错误：{record['error']['message']}）", "upstream_error"
             )
             return
 
@@ -406,7 +407,7 @@ class Handler(BaseHTTPRequestHandler):
                 "body": truncate(raw.decode("utf-8", "replace"), 4000),
             }
             self._finalize(record, ts_start)
-            self._send_bytes(status, raw, resp.headers.get("Content-Type"))
+            self._send_upstream_error(status, raw)
             return
 
         if stream:
@@ -433,6 +434,39 @@ class Handler(BaseHTTPRequestHandler):
 
         self._finalize(record, ts_start)
         self._send_bytes(status, raw, resp.headers.get("Content-Type"))
+
+    def _send_upstream_error(self, status: int, raw: bytes) -> None:
+        """把上游错误翻译成可操作的提示再返回给 ST。
+
+        ST 只会把 error.message 显示出来，所以把可操作提示放在那里，
+        原始错误挪到 upstream_message（ST 忽略这个字段，日志里也有完整副本）。
+        """
+        text = raw.decode("utf-8", "replace")
+        advice = diagnose.classify_upstream_error(status, text)
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+            original = obj["error"].get("message")
+            obj["error"]["message"] = advice
+            obj["error"]["upstream_message"] = original
+        else:
+            obj = {
+                "error": {
+                    "message": advice,
+                    "type": "upstream_error",
+                    "code": status,
+                    "param": None,
+                    "upstream_message": text[:500],
+                }
+            }
+        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send_headers(
+            status,
+            {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(payload))},
+        )
+        self.wfile.write(payload)
 
     @staticmethod
     def _read_all(resp) -> bytes:

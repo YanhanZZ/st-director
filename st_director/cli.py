@@ -8,6 +8,7 @@ import sys
 
 from . import __version__
 from .config import load_config
+from .diagnose import explain_record
 from .memory import runner as memory_runner
 from .server import run
 
@@ -24,6 +25,9 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("serve", help="启动代理（默认）")
     commands.add_parser("check", help="打印解析后的配置并退出，不启动服务")
+
+    explain = commands.add_parser("explain", help="解释一条轨迹记录：为什么不成功、该怎么处理")
+    explain.add_argument("turn_id", nargs="?", default="", help="turn_id 或其前几位；留空则看最后一条")
 
     memory = commands.add_parser("memory", help="旁路记忆抽取（Phase 1：只写库，不注入上下文）")
     memory_commands = memory.add_subparsers(dest="memory_command", required=True)
@@ -47,6 +51,39 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _cmd_explain(config, turn_id: str) -> int:
+    records = list(memory_runner.iter_records(config.log_dir))
+    if not records:
+        print(f"日志目录里没有记录：{config.log_dir}", file=sys.stderr)
+        return 2
+    record = None
+    if turn_id:
+        matches = [r for r in records if str(r.get("turn_id", "")).startswith(turn_id)]
+        if not matches:
+            print(f"找不到 turn_id 以 {turn_id} 开头的记录", file=sys.stderr)
+            return 2
+        record = matches[-1]
+    else:
+        record = records[-1]
+
+    request = record.get("request") or {}
+    response = record.get("response") or {}
+    print(f"turn_id   : {record.get('turn_id')}")
+    print(f"时间      : {record.get('ts_start')}  耗时 {record.get('duration_ms')}ms")
+    print(f"模型      : {request.get('model')} -> {request.get('upstream_model')}  stream={request.get('stream')}")
+    print(f"上游状态  : {(record.get('upstream') or {}).get('status')}")
+    print(f"正文/思考 : {len(response.get('content') or '')} / {len(response.get('reasoning_content') or '')} 字符  finish={response.get('finish_reason')}")
+    notes = explain_record(record)
+    print()
+    if notes:
+        print("诊断：")
+        for note in notes:
+            print(f"  - {note}")
+    else:
+        print("诊断：这条记录看起来正常。")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     if sys.version_info < MIN_PYTHON:
         print(
@@ -60,6 +97,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         print(json.dumps(config.summary(), ensure_ascii=False, indent=2))
         return 0
+    if args.command == "explain":
+        return _cmd_explain(config, args.turn_id)
     if args.command == "memory":
         handlers = {
             "extract": memory_runner.cmd_extract,
