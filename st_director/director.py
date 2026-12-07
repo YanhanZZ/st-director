@@ -100,6 +100,13 @@ def before_request(*, body: dict, turn_id: str, config=None) -> dict:
                 open_loops=config.memory_open_loops,
                 half_life_days=config.memory_half_life_days,
                 min_score=config.memory_min_score,
+                weights=config.memory_weights,
+                profile_predicates=tuple(
+                    keyword.strip()
+                    for keyword in config.memory_profile_predicates.split(",")
+                    if keyword.strip()
+                ),
+                profile_facts=config.memory_profile_facts,
             )
             text = render(selection, max_chars=config.memory_inject_max_chars)
         if not text:

@@ -24,10 +24,16 @@
   "extraction.parse_errors": 0,
   "extraction.safety_cases": 6,
   "extraction.safety_correct": 6,
-  "retrieval.expected_hit": 8,
-  "retrieval.expected_total": 8,
-  "retrieval.hit_rate": 1.0,
-  "retrieval.noise_items": 31,
+  "retrieval.avg_chars": 360.6666666666667,
+  "retrieval.core_items": 180,
+  "retrieval.expected_hit": 17,
+  "retrieval.expected_total": 21,
+  "retrieval.f1": 0.8409893992932863,
+  "retrieval.noise_items": 1,
   "retrieval.open_loop_missing": 0,
-  "retrieval.queries": 7
+  "retrieval.precision": 0.875,
+  "retrieval.queries": 18,
+  "retrieval.recall": 0.8095238095238095,
+  "retrieval.retrieval_items": 8,
+  "retrieval.useful_items": 7
 }

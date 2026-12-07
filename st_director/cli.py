@@ -49,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--dataset", default="", help="评估集路径（默认 tests/fixtures/eval_turns.json）")
     evaluate.add_argument("--json", dest="json_path", default="", help="把完整结果写成 JSON")
     evaluate.add_argument("--record", default="", help="把这次模型原始输出录成回放文件")
+    evaluate.add_argument("--sweep", action="store_true", help="检索参数扫描（只对 retrieval 有效）")
     evaluate.add_argument("--check-baseline", default="", help="和基线比对，不一致则退出码 1")
     evaluate.add_argument("--update-baseline", default="", help="把这次结果写成新基线")
 

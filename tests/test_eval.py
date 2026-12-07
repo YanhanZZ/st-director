@@ -221,10 +221,12 @@ class ExtractionReplayTest(unittest.TestCase):
 
 
 class RetrievalTest(unittest.TestCase):
-    def test_hit_rate_and_open_loops(self):
+    def test_recall_and_open_loops(self):
         report = run_retrieval()
         self.assertEqual(report["open_loop_missing"], 0)
-        self.assertAlmostEqual(report["hit_rate"], 1.0)
+        # 默认参数下召回要过线；具体数值由基线守住，这里只防「漏一大片」
+        self.assertGreaterEqual(report["recall"], 0.75)
+        self.assertGreaterEqual(report["precision"], 0.5)
 
 
 class ConflictsTest(unittest.TestCase):

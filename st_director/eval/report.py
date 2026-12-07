@@ -38,7 +38,20 @@ def flatten(report: dict) -> dict:
             flat[f"extraction.{key}"] = extraction[key]
     retrieval = report.get("retrieval")
     if retrieval:
-        for key in ("queries", "expected_total", "expected_hit", "hit_rate", "noise_items", "open_loop_missing"):
+        for key in (
+            "queries",
+            "expected_total",
+            "expected_hit",
+            "recall",
+            "precision",
+            "f1",
+            "retrieval_items",
+            "useful_items",
+            "noise_items",
+            "core_items",
+            "open_loop_missing",
+            "avg_chars",
+        ):
             flat[f"retrieval.{key}"] = retrieval[key]
     conflicts = report.get("conflicts")
     if conflicts:
@@ -92,6 +105,23 @@ def build_report(
 
 
 def cmd_eval(config: Config, args) -> int:
+    if args.sweep:
+        from .sweep import best, render_sweep, sweep
+
+        results = sweep()
+        print(render_sweep(results))
+        print()
+        for floor in (0.0, 0.9):
+            pick = best(results, min_recall=floor)
+            if pick:
+                print(
+                    f"召回 ≥ {floor:.1f} 时 F1 最优：weights={pick['weights']} min_score={pick['min_score']} "
+                    f"top_k={pick['top_k']} open_loops={pick['open_loops']} core_facts={pick['core_facts']} "
+                    f"profile_facts={pick.get('profile_facts')}"
+                    f"  -> 召回 {pick['recall']:.2f} 精度 {pick['precision']:.2f} F1 {pick['f1']:.2f} "
+                    f"噪声 {pick['noise_items']} 漏注入 {pick['open_loop_missing']}"
+                )
+        return 0
     try:
         collector: dict = {} if args.record else None
         report = build_report(

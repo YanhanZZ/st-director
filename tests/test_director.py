@@ -20,6 +20,9 @@ def fake_config(db: Path, **overrides):
         memory_open_loops=3,
         memory_half_life_days=30.0,
         memory_min_score=0.15,
+        memory_weights=(0.5, 0.3, 0.2),
+        memory_profile_predicates="职业,城市,年龄,家人,宠物,学历,名字,身份",
+        memory_profile_facts=5,
         memory_inject_max_chars=600,
     )
     base.update(overrides)

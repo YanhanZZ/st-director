@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import math
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -30,12 +32,36 @@ def _bigrams(text: str) -> set[str]:
     return {compact[i : i + 2] for i in range(len(compact) - 1)}
 
 
-def relevance(query: str, text: str) -> float:
-    """字符二元组 Jaccard。中文不需要分词就能用，英文也够用。"""
+def build_idf(texts: list[str]) -> dict[str, float]:
+    """在当前记忆库上算字符二元组的 IDF。
+
+    没有 IDF 的话，「用户喜欢咖啡」和「用户喜欢茶」共享的「用户/喜欢」这些高频片段
+    会把不相关的两条拉到很高；有了 IDF，区分性片段（「咖啡」vs「茶」）权重才大。
+    """
+    document_frequency: Counter = Counter()
+    for text in texts:
+        for gram in _bigrams(text):
+            document_frequency[gram] += 1
+    total = len(texts) or 1
+    return {
+        gram: math.log((total + 1) / (count + 1)) + 1.0
+        for gram, count in document_frequency.items()
+    }
+
+
+def relevance(query: str, text: str, idf: dict[str, float] | None = None) -> float:
+    """字符二元组的（IDF 加权）Jaccard。中文不需要分词就能用，英文也够用。
+
+    idf 为 None 时退回普通 Jaccard——单元测试和没有语料的场景用它。
+    """
     q, t = _bigrams(query), _bigrams(text)
     if not q or not t:
         return 0.0
-    return len(q & t) / len(q | t)
+    if idf is None:
+        return len(q & t) / len(q | t)
+    shared = sum(idf.get(gram, 1.0) for gram in (q & t))
+    total = sum(idf.get(gram, 1.0) for gram in (q | t))
+    return shared / total if total else 0.0
 
 
 def _parse_ts(value: str):
@@ -100,8 +126,17 @@ def select(
     half_life_days: float = 30.0,
     min_score: float = 0.15,
     weights: tuple[float, float, float] = (0.5, 0.3, 0.2),
+    profile_predicates: tuple[str, ...] = (),
+    profile_facts: int = 5,
 ) -> Selection:
-    """按四个信号挑记忆。weights = (语义相关, 时间衰减, 情感显著度)。"""
+    """按四个信号挑记忆。weights = (语义相关, 时间衰减, 情感显著度)。
+
+    核心档案分两块：
+    - **身份档案**：predicate 命中 profile_predicates 的事实（职业 / 城市 / 年龄 / 家人…），
+      每个 (subject, predicate) 取最新一条。「它记得我是谁」比「它记得我上次说了什么」更基础，
+      而身份事实往往很旧——只按时间取最近 N 条永远轮不到它们。
+    - **近期偏好**：其余 user_fact / user_preference，同样每个 (subject, predicate) 取最新一条。
+    """
     now = now or datetime.now(timezone.utc)
     w_rel, w_rec, w_sal = weights
     selection = Selection()
@@ -113,9 +148,12 @@ def select(
     ]
 
     facts = store.list_facts(limit=500, include_retracted=False)
+    episodes = store.list_episodes(limit=500)
+    idf = build_idf([row["statement"] for row in facts] + [row["summary"] for row in episodes])
+
     scored: list[Pick] = []
     for row in facts:
-        rel = relevance(query, row["statement"])
+        rel = relevance(query, row["statement"], idf)
         rec = recency(row["turn_ts"], now, half_life_days)
         sal = float(row["confidence"])
         score = w_rel * rel + w_rec * rec + w_sal * sal
@@ -130,20 +168,39 @@ def select(
             )
         )
 
-    core_candidates = [row for row in facts if row["kind"] in CORE_KINDS]
-    core_candidates.sort(key=lambda row: row["turn_ts"], reverse=True)
-    core_ids = {row["id"] for row in core_candidates[:core_facts]}
-    by_id = {pick.id: pick for pick in scored}
-    selection.core = [by_id[i] for i in core_ids if i in by_id]
-    selection.core.sort(key=lambda pick: pick.turn_ts, reverse=True)
+    def latest_per_key(rows: list[dict]) -> list[dict]:
+        """每个 (subject, predicate) 只留最新的一条，避免同一个属性注入好几遍。"""
+        newest: dict[tuple[str, str], dict] = {}
+        for row in rows:
+            key = (row["subject"], row["predicate"])
+            current = newest.get(key)
+            if current is None or row["turn_ts"] > current["turn_ts"]:
+                newest[key] = row
+        return sorted(newest.values(), key=lambda row: row["turn_ts"], reverse=True)
 
+    core_rows = [row for row in facts if row["kind"] in CORE_KINDS]
+    profile_rows = [
+        row
+        for row in core_rows
+        if profile_predicates and any(keyword and keyword in row["predicate"] for keyword in profile_predicates)
+    ]
+    profile = latest_per_key(profile_rows)[:profile_facts] if profile_predicates else []
+    profile_ids = {row["id"] for row in profile}
+    recent = [row for row in latest_per_key(core_rows) if row["id"] not in profile_ids][:core_facts]
+
+    by_id = {pick.id: pick for pick in scored}
+    selection.core = [by_id[row["id"]] for row in [*profile, *recent] if row["id"] in by_id]
+    for pick in selection.core:
+        pick.parts["boost"] = "profile" if pick.id in profile_ids else "recent"
+
+    core_ids = {pick.id for pick in selection.core}
     rest = [pick for pick in scored if pick.id not in core_ids and pick.score >= min_score]
     rest.sort(key=lambda pick: pick.score, reverse=True)
     selection.relevant = rest[:top_k]
 
     episode_picks: list[Pick] = []
-    for row in store.list_episodes(limit=500):
-        rel = relevance(query, row["summary"])
+    for row in episodes:
+        rel = relevance(query, row["summary"], idf)
         rec = recency(row["turn_ts"], now, half_life_days)
         sal = abs(float(row["valence"]))
         score = w_rel * rel + w_rec * rec + w_sal * sal

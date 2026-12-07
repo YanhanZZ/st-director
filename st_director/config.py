@@ -42,6 +42,17 @@ def _bool(value: str | None, default: bool) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_weights(value: str | None, default: tuple[float, float, float]) -> tuple[float, float, float]:
+    """解析 "0.7,0.2,0.1" 这样的三元组（语义相关 / 时间衰减 / 情感显著度）。"""
+    if not value:
+        return default
+    try:
+        parts = tuple(float(x.strip()) for x in value.split(","))
+    except ValueError:
+        return default
+    return parts if len(parts) == 3 else default
+
+
 def _parse_model_map(value: str | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for pair in (value or "").split(","):
@@ -82,10 +93,13 @@ class Config:
     memory_inject: bool
     memory_inject_max_chars: int
     memory_core_facts: int
+    memory_profile_predicates: str
+    memory_profile_facts: int
     memory_top_k: int
     memory_open_loops: int
     memory_half_life_days: float
     memory_min_score: float
+    memory_weights: tuple[float, float, float]
     safety_mode: str
     safety_age_group: str
     safety_content_level: str
@@ -115,6 +129,12 @@ class Config:
             "memory_auto": self.memory_auto,
             "memory_inject": self.memory_inject,
             "memory_inject_max_chars": self.memory_inject_max_chars,
+            "memory_min_score": self.memory_min_score,
+            "memory_weights": list(self.memory_weights),
+            "memory_core_facts": self.memory_core_facts,
+            "memory_profile_facts": self.memory_profile_facts,
+            "memory_top_k": self.memory_top_k,
+            "memory_open_loops": self.memory_open_loops,
             "memory_poll_seconds": self.memory_poll_seconds,
             "safety_mode": self.safety_mode,
             "safety_age_group": self.safety_age_group,
@@ -153,11 +173,14 @@ def load_config() -> Config:
         memory_batch=_num(env.get("MEMORY_BATCH"), 2),
         memory_inject=_bool(env.get("MEMORY_INJECT"), True),
         memory_inject_max_chars=_num(env.get("MEMORY_INJECT_MAX_CHARS"), 600),
-        memory_core_facts=_num(env.get("MEMORY_CORE_FACTS"), 3),
+        memory_core_facts=_num(env.get("MEMORY_CORE_FACTS"), 5),
+        memory_profile_predicates=env.get("MEMORY_PROFILE_PREDICATES", "职业,城市,年龄,家人,宠物,学历,名字,身份"),
+        memory_profile_facts=_num(env.get("MEMORY_PROFILE_FACTS"), 5),
         memory_top_k=_num(env.get("MEMORY_TOP_K"), 5),
-        memory_open_loops=_num(env.get("MEMORY_OPEN_LOOPS"), 3),
+        memory_open_loops=_num(env.get("MEMORY_OPEN_LOOPS"), 5),
         memory_half_life_days=_num(env.get("MEMORY_HALF_LIFE_DAYS"), 30.0),
-        memory_min_score=_num(env.get("MEMORY_MIN_SCORE"), 0.15),
+        memory_min_score=_num(env.get("MEMORY_MIN_SCORE"), 0.35),
+        memory_weights=_parse_weights(env.get("MEMORY_WEIGHTS"), (0.7, 0.2, 0.1)),
         safety_mode=(env.get("SAFETY_MODE") or "fixed").strip().lower(),
         safety_age_group=(env.get("SAFETY_AGE_GROUP") or "unknown").strip().lower(),
         safety_content_level=(env.get("SAFETY_CONTENT_LEVEL") or "standard").strip().lower(),

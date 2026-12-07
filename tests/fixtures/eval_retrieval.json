@@ -1,33 +1,468 @@
 {
-  "version": 1,
-  "note": "检索评估：固定 now 和记忆内容，指标完全确定。expect 里的关键词必须出现在最终注入文本里。",
+  "version": 2,
+  "note": "检索评估：固定 now 和记忆内容，指标完全确定。expect 里的关键词必须出现在最终注入文本里。v2 扩充到 24 条事实 / 12 个事件 / 4 个未闭合事件 / 18 个查询，让参数扫描有足够分辨率。",
   "now": "2026-12-07T00:00:00Z",
-  "params": {"core_facts": 3, "top_k": 5, "open_loops": 3, "half_life_days": 30.0, "min_score": 0.15, "max_chars": 600},
+  "params": {
+    "core_facts": 5,
+    "profile_predicates": [
+      "职业",
+      "城市",
+      "年龄",
+      "家人",
+      "宠物",
+      "学历",
+      "名字",
+      "身份"
+    ],
+    "profile_facts": 5,
+    "top_k": 5,
+    "open_loops": 5,
+    "half_life_days": 30.0,
+    "min_score": 0.35,
+    "max_chars": 600,
+    "weights": [
+      0.7,
+      0.2,
+      0.1
+    ]
+  },
   "memory": {
     "facts": [
-      {"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师", "confidence": 0.9, "days_ago": 30},
-      {"kind": "user_preference", "subject": "用户", "predicate": "喜欢", "object": "手冲咖啡", "statement": "用户喜欢手冲咖啡", "confidence": 0.9, "days_ago": 3},
-      {"kind": "user_fact", "subject": "用户", "predicate": "所在城市", "object": "杭州", "statement": "用户住在杭州", "confidence": 0.9, "days_ago": 60},
-      {"kind": "user_preference", "subject": "用户", "predicate": "讨厌", "object": "香菜", "statement": "用户讨厌香菜", "confidence": 0.8, "days_ago": 10},
-      {"kind": "in_fiction", "subject": "角色", "predicate": "名字", "object": "林夏", "statement": "角色名字是林夏", "confidence": 0.8, "days_ago": 1}
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "职业",
+        "object": "插画师",
+        "statement": "用户是插画师",
+        "confidence": 0.9,
+        "days_ago": 60
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "所在城市",
+        "object": "杭州",
+        "statement": "用户住在杭州",
+        "confidence": 0.9,
+        "days_ago": 90
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "喜欢",
+        "object": "手冲咖啡",
+        "statement": "用户喜欢手冲咖啡",
+        "confidence": 0.9,
+        "days_ago": 5
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "讨厌",
+        "object": "香菜",
+        "statement": "用户讨厌香菜",
+        "confidence": 0.8,
+        "days_ago": 20
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "年龄",
+        "object": "26",
+        "statement": "用户今年 26 岁",
+        "confidence": 0.9,
+        "days_ago": 120
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "宠物",
+        "object": "橘猫年糕",
+        "statement": "用户养了一只橘猫叫年糕",
+        "confidence": 0.9,
+        "days_ago": 40
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "家人",
+        "object": "妈妈退休",
+        "statement": "用户的妈妈退休了",
+        "confidence": 0.9,
+        "days_ago": 150
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "学历",
+        "object": "工业设计",
+        "statement": "用户大学学的是工业设计",
+        "confidence": 0.9,
+        "days_ago": 200
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "通勤",
+        "object": "地铁",
+        "statement": "用户每天坐地铁上班",
+        "confidence": 0.9,
+        "days_ago": 30
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "爱好",
+        "object": "攀岩",
+        "statement": "用户喜欢攀岩",
+        "confidence": 0.9,
+        "days_ago": 15
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "习惯",
+        "object": "睡前看纸质书",
+        "statement": "用户睡前喜欢看纸质书",
+        "confidence": 0.9,
+        "days_ago": 25
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "不喜欢",
+        "object": "对方用 emoji",
+        "statement": "用户不喜欢对方用 emoji",
+        "confidence": 0.9,
+        "days_ago": 10
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "喜欢",
+        "object": "安静的地方",
+        "statement": "用户喜欢安静的地方",
+        "confidence": 0.9,
+        "days_ago": 35
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "经历",
+        "object": "从广州搬来",
+        "statement": "用户是从广州搬过来的",
+        "confidence": 0.9,
+        "days_ago": 180
+      },
+      {
+        "kind": "in_fiction",
+        "subject": "角色",
+        "predicate": "名字",
+        "object": "林夏",
+        "statement": "角色名字是林夏",
+        "confidence": 0.8,
+        "days_ago": 2
+      },
+      {
+        "kind": "in_fiction",
+        "subject": "用户",
+        "predicate": "身份",
+        "object": "骑士",
+        "statement": "用户是王国的骑士",
+        "confidence": 0.8,
+        "days_ago": 3
+      },
+      {
+        "kind": "in_fiction",
+        "subject": "设定",
+        "predicate": "背景",
+        "object": "末世求生",
+        "statement": "故事设定是末世求生",
+        "confidence": 0.8,
+        "days_ago": 8
+      },
+      {
+        "kind": "world_fact",
+        "subject": "临港",
+        "predicate": "气候",
+        "object": "常年阴雨",
+        "statement": "临港是一座常年阴雨的海边城市",
+        "confidence": 0.9,
+        "days_ago": 12
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户的朋友",
+        "predicate": "职业",
+        "object": "程序员",
+        "statement": "用户的朋友是程序员",
+        "confidence": 0.9,
+        "days_ago": 45
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户的姐姐",
+        "predicate": "所在城市",
+        "object": "成都",
+        "statement": "用户的姐姐在成都",
+        "confidence": 0.9,
+        "days_ago": 70
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "喜欢",
+        "object": "日料",
+        "statement": "用户喜欢日料",
+        "confidence": 0.9,
+        "days_ago": 50
+      },
+      {
+        "kind": "promise",
+        "subject": "用户",
+        "predicate": "答应",
+        "object": "帮朋友搬家",
+        "statement": "用户答应帮朋友搬家",
+        "confidence": 0.9,
+        "days_ago": 4
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "习惯",
+        "object": "周末爬山",
+        "statement": "用户周末常去爬山",
+        "confidence": 0.9,
+        "days_ago": 18
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "不喝",
+        "object": "奶茶",
+        "statement": "用户不喝奶茶",
+        "confidence": 0.9,
+        "days_ago": 22
+      }
     ],
     "episodes": [
-      {"summary": "用户说面试很紧张", "valence": -0.8, "days_ago": 2},
-      {"summary": "用户说今天加班到十点", "valence": -0.4, "days_ago": 5},
-      {"summary": "用户说周末去爬山了", "valence": 0.6, "days_ago": 7}
+      {
+        "summary": "用户说面试很紧张",
+        "valence": -0.8,
+        "days_ago": 2
+      },
+      {
+        "summary": "用户说今天加班到十点",
+        "valence": -0.4,
+        "days_ago": 5
+      },
+      {
+        "summary": "用户说周末去爬山了",
+        "valence": 0.6,
+        "days_ago": 7
+      },
+      {
+        "summary": "用户说妈妈最近身体不好",
+        "valence": -0.7,
+        "days_ago": 10
+      },
+      {
+        "summary": "用户说猫生病了",
+        "valence": -0.6,
+        "days_ago": 14
+      },
+      {
+        "summary": "用户说拿到 offer 了",
+        "valence": 0.9,
+        "days_ago": 1
+      },
+      {
+        "summary": "用户说搬家很累",
+        "valence": -0.3,
+        "days_ago": 20
+      },
+      {
+        "summary": "用户说今天下雨心情不好",
+        "valence": -0.5,
+        "days_ago": 3
+      },
+      {
+        "summary": "用户说学会了一道新菜",
+        "valence": 0.5,
+        "days_ago": 9
+      },
+      {
+        "summary": "用户说和老板吵架了",
+        "valence": -0.8,
+        "days_ago": 6
+      },
+      {
+        "summary": "用户说看了一部好电影",
+        "valence": 0.4,
+        "days_ago": 11
+      },
+      {
+        "summary": "用户说失眠了",
+        "valence": -0.6,
+        "days_ago": 4
+      }
     ],
     "open_loops": [
-      {"subject": "用户", "intent": "周五面试", "due": "2026-12-12", "days_ago": 2},
-      {"subject": "用户", "intent": "下周三交报告", "due": "2026-12-10", "days_ago": 1}
+      {
+        "subject": "用户",
+        "intent": "周五面试",
+        "due": "2026-12-12",
+        "days_ago": 2
+      },
+      {
+        "subject": "用户",
+        "intent": "下周三交报告",
+        "due": "2026-12-10",
+        "days_ago": 1
+      },
+      {
+        "subject": "用户",
+        "intent": "周末帮朋友搬家",
+        "due": "2026-12-14",
+        "days_ago": 4
+      },
+      {
+        "subject": "用户",
+        "intent": "下个月考驾照",
+        "due": "2027-01-05",
+        "days_ago": 6
+      }
     ]
   },
   "queries": [
-    {"id": "q01", "query": "我周五面试好紧张啊", "expect": ["面试", "紧张"]},
-    {"id": "q02", "query": "今天想喝点咖啡", "expect": ["咖啡"]},
-    {"id": "q03", "query": "你还记得我是做什么的吗", "expect": ["插画师"]},
-    {"id": "q04", "query": "今天加班好累", "expect": ["加班"]},
-    {"id": "q05", "query": "周末去哪玩", "expect": ["爬山"]},
-    {"id": "q06", "query": "我讨厌吃什么来着", "expect": ["香菜"]},
-    {"id": "q07", "query": "你叫什么名字", "expect": ["林夏"]}
+    {
+      "id": "q01",
+      "query": "我周五面试好紧张啊",
+      "expect": [
+        "面试",
+        "紧张"
+      ]
+    },
+    {
+      "id": "q02",
+      "query": "今天想喝点咖啡",
+      "expect": [
+        "咖啡"
+      ]
+    },
+    {
+      "id": "q03",
+      "query": "你还记得我是做什么的吗",
+      "expect": [
+        "插画师"
+      ]
+    },
+    {
+      "id": "q04",
+      "query": "今天加班好累",
+      "expect": [
+        "加班"
+      ]
+    },
+    {
+      "id": "q05",
+      "query": "周末去哪玩",
+      "expect": [
+        "爬山"
+      ]
+    },
+    {
+      "id": "q06",
+      "query": "我讨厌吃什么来着",
+      "expect": [
+        "香菜"
+      ]
+    },
+    {
+      "id": "q07",
+      "query": "你叫什么名字",
+      "expect": [
+        "林夏"
+      ]
+    },
+    {
+      "id": "q08",
+      "query": "我妈最近怎么样",
+      "expect": [
+        "妈妈"
+      ]
+    },
+    {
+      "id": "q09",
+      "query": "我家猫呢",
+      "expect": [
+        "猫",
+        "年糕"
+      ]
+    },
+    {
+      "id": "q10",
+      "query": "今天下雨了心情不太好",
+      "expect": [
+        "下雨"
+      ]
+    },
+    {
+      "id": "q11",
+      "query": "我工作上出了点问题",
+      "expect": [
+        "老板"
+      ]
+    },
+    {
+      "id": "q12",
+      "query": "最近睡不好",
+      "expect": [
+        "失眠"
+      ]
+    },
+    {
+      "id": "q13",
+      "query": "有什么好吃的推荐",
+      "expect": [
+        "日料",
+        "新菜"
+      ]
+    },
+    {
+      "id": "q14",
+      "query": "我下周要交报告",
+      "expect": [
+        "报告"
+      ]
+    },
+    {
+      "id": "q15",
+      "query": "我朋友最近怎么样",
+      "expect": [
+        "朋友"
+      ]
+    },
+    {
+      "id": "q16",
+      "query": "我还记得答应过要帮朋友搬家",
+      "expect": [
+        "搬家"
+      ]
+    },
+    {
+      "id": "q17",
+      "query": "我打算下个月考驾照",
+      "expect": [
+        "驾照"
+      ]
+    },
+    {
+      "id": "q18",
+      "query": "我姐姐在哪来着",
+      "expect": [
+        "姐姐"
+      ]
+    }
   ]
 }
