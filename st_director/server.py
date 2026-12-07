@@ -1,0 +1,533 @@
+"""HTTP 服务：路由、CORS、SSE 透传与拼装。零依赖，只用标准库。
+
+    GET  /health
+    GET  /v1/models
+    POST /v1/chat/completions   (支持 stream / 非 stream，tool_calls 透传)
+"""
+
+from __future__ import annotations
+
+import json
+import signal
+import sys
+import threading
+import time
+import urllib.error
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from . import director
+from .config import Config
+from .logger import new_turn_id, write_turn
+from .upstream import open_upstream, resolve_model
+
+SCHEMA = "st-director.trajectory.v1"
+STARTED_AT = time.time()
+
+# ST 是浏览器直连，必须带 CORS；ST 会带 Authorization 等头，所以直接放行所有请求头
+CORS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "*",
+    "Access-Control-Expose-Headers": "*",
+    "Access-Control-Max-Age": "86400",
+}
+
+
+def iso(ts: float) -> str:
+    """和 JS 的 toISOString() 对齐：毫秒 + Z。"""
+    return (
+        datetime.fromtimestamp(ts, tz=timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"…[+{len(text) - limit} chars]"
+
+
+def pick_params(body: dict) -> dict:
+    """除 messages / model / stream 外的所有参数原样留档，方便以后回放。"""
+    return {k: v for k, v in body.items() if k not in ("messages", "model", "stream")}
+
+
+def extract_response(parsed: dict) -> dict:
+    choices = parsed.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices else {}
+    message = choice.get("message") or {}
+    reasoning = message.get("reasoning_content")
+    reasoning_key = "reasoning_content" if isinstance(reasoning, str) and reasoning else None
+    if reasoning_key is None:
+        candidate = message.get("reasoning")
+        if isinstance(candidate, str) and candidate:
+            reasoning, reasoning_key = candidate, "reasoning"
+    return {
+        "id": parsed.get("id"),
+        "model": parsed.get("model"),
+        "finish_reason": choice.get("finish_reason"),
+        "content": message.get("content"),
+        "reasoning_content": reasoning,
+        "reasoning_source_key": reasoning_key,
+        "tool_calls": message.get("tool_calls"),
+        "usage": parsed.get("usage"),
+    }
+
+
+class SseAssembler:
+    """边转发边解析 SSE，把 delta 拼成完整响应用于日志。
+
+    原始字节流原样写回客户端，不改变流的行为。按行切分后再解码，
+    所以多字节字符被拆到两个 chunk 里也不会出错。
+    """
+
+    def __init__(self) -> None:
+        self._buf = b""
+        self.content = ""
+        self.reasoning = ""
+        self.reasoning_key = None
+        self.tool_calls: dict[int, dict] = {}
+        self.finish_reason = None
+        self.usage = None
+        self.model = None
+        self.id = None
+        self.chunks = 0
+
+    def push(self, data: bytes) -> None:
+        self._buf += data
+        while b"\n" in self._buf:
+            line, _, self._buf = self._buf.partition(b"\n")
+            self._consume(line.rstrip(b"\r"))
+
+    def _consume(self, raw: bytes) -> None:
+        if not raw.startswith(b"data:"):
+            return
+        payload = raw[5:].strip()
+        if not payload or payload == b"[DONE]":
+            return
+        try:
+            obj = json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        self.chunks += 1
+        if obj.get("id"):
+            self.id = obj["id"]
+        if obj.get("model"):
+            self.model = obj["model"]
+        if obj.get("usage"):
+            self.usage = obj["usage"]
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return
+        choice = choices[0]
+        if choice.get("finish_reason"):
+            self.finish_reason = choice["finish_reason"]
+        delta = choice.get("delta") or choice.get("message") or {}
+        if isinstance(delta.get("content"), str):
+            self.content += delta["content"]
+        # OpenAI 官方用 reasoning_content，Ollama 用 reasoning，两种都收
+        for key in ("reasoning_content", "reasoning"):
+            value = delta.get(key)
+            if isinstance(value, str) and value:
+                self.reasoning += value
+                if self.reasoning_key is None:
+                    self.reasoning_key = key
+        for call in delta.get("tool_calls") or []:
+            index = call.get("index", 0)
+            current = self.tool_calls.setdefault(
+                index,
+                {"id": None, "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            if call.get("id"):
+                current["id"] = call["id"]
+            if call.get("type"):
+                current["type"] = call["type"]
+            function = call.get("function") or {}
+            name = function.get("name")
+            if name:
+                # 个别供应商会在每个 chunk 重复发 name，这里去重
+                if current["function"]["name"] == "":
+                    current["function"]["name"] = name
+                elif not current["function"]["name"].endswith(name):
+                    current["function"]["name"] += name
+            if function.get("arguments"):
+                current["function"]["arguments"] += function["arguments"]
+
+    def result(self) -> dict:
+        tool_calls = [{"index": i, **self.tool_calls[i]} for i in sorted(self.tool_calls)]
+        return {
+            "id": self.id,
+            "model": self.model,
+            "finish_reason": self.finish_reason,
+            "content": self.content or None,
+            "reasoning_content": self.reasoning or None,
+            "reasoning_source_key": self.reasoning_key,
+            "tool_calls": tool_calls or None,
+            "usage": self.usage,
+            "sse_chunks": self.chunks,
+        }
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "st-director"
+    sys_version = ""
+
+    config: Config  # 由 create_server 注入
+
+    def log_message(self, fmt: str, *args) -> None:
+        """关掉标准库默认的 stderr 访问日志，改由 _access 输出一行摘要。"""
+
+    # ---------- 基础工具 ----------
+
+    def _path(self) -> str:
+        """同时接受 /v1/xxx 和 /xxx —— ST 不同版本 / 不同填法都会出现。"""
+        path = urlsplit(self.path).path
+        if len(path) > 1:
+            path = path.rstrip("/")
+        if path.startswith("/v1/"):
+            path = path[3:]
+        return path or "/"
+
+    def _send_headers(self, status: int, extra: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        for key, value in CORS.items():
+            self.send_header(key, value)
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+
+    def _send_json(self, status: int, obj: dict) -> None:
+        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send_headers(
+            status,
+            {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(payload))},
+        )
+        self.wfile.write(payload)
+
+    def _oai_error(self, status: int, message: str, type_: str = "proxy_error", code: str | None = None) -> None:
+        self._send_json(status, {"error": {"message": message, "type": type_, "code": code, "param": None}})
+
+    def _check_auth(self) -> bool:
+        if not self.config.proxy_api_key:
+            return True
+        auth = self.headers.get("Authorization") or ""
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if token != self.config.proxy_api_key:
+            self._oai_error(
+                401,
+                "Invalid API key provided to st-director proxy",
+                "invalid_request_error",
+                "invalid_api_key",
+            )
+            return False
+        return True
+
+    def _read_json_body(self) -> dict | None:
+        """读请求体并解析 JSON。出错时已经回过响应，返回 None。"""
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            # 浏览器 fetch 不会这样发；真遇到就明确拒绝，而不是错位地读流
+            self._oai_error(411, "Chunked request bodies are not supported", "invalid_request_error")
+            self.close_connection = True
+            return None
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > self.config.max_body_bytes:
+            self._oai_error(413, "Request body too large", "invalid_request_error")
+            self.close_connection = True
+            return None
+        raw = self.rfile.read(length) if length else b""
+        if not raw.strip():
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._oai_error(400, "Invalid JSON body", "invalid_request_error")
+            return None
+
+    def _access(self, record: dict) -> None:
+        request = record["request"]
+        print(
+            f"[{record['turn_id'][:8]}] {request['model']} -> {request['upstream_model']} "
+            f"stream={request['stream']} status={record['upstream']['status']} "
+            f"{record['duration_ms']}ms"
+            + (f" error={record['error']['stage']}" if record["error"] else ""),
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _finalize(self, record: dict, ts_start: float) -> None:
+        if self.config.director_enabled:
+            try:
+                signals = director.after_response(
+                    request=record["request"],
+                    response=record["response"],
+                    notes=record["director"]["notes"],
+                )
+                if signals:
+                    record["signals"] = signals
+            except Exception as err:  # 钩子出错不能影响主链路
+                record["director"]["notes"].append({"hook": "afterResponse", "error": str(err)})
+        ts_end = time.time()
+        record["ts_end"] = iso(ts_end)
+        record["duration_ms"] = int((ts_end - ts_start) * 1000)
+        write_turn(self.config, record)
+        self._access(record)
+
+    # ---------- 路由 ----------
+
+    def do_OPTIONS(self) -> None:
+        self._send_headers(204, {"Content-Length": "0"})
+
+    def do_GET(self) -> None:
+        path = self._path()
+        if path in ("/", "/health"):
+            self._send_json(200, self._health())
+            return
+        if not self._check_auth():
+            return
+        if path == "/models":
+            self._send_json(
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": model_id,
+                            "object": "model",
+                            "created": 1_700_000_000,
+                            "owned_by": "st-director",
+                        }
+                        for model_id in self.config.model_ids
+                    ],
+                },
+            )
+            return
+        self._oai_error(404, f"Unknown route: GET {self.path}", "invalid_request_error", "not_found")
+
+    def do_POST(self) -> None:
+        # 先把请求体读完再鉴权 / 路由，否则这条连接没法复用
+        body = self._read_json_body()
+        if body is None:
+            return
+        if not self._check_auth():
+            return
+        path = self._path()
+        if path == "/chat/completions":
+            self._handle_chat(body)
+            return
+        self._oai_error(404, f"Unknown route: POST {self.path}", "invalid_request_error", "not_found")
+
+    def _health(self) -> dict:
+        return {
+            "status": "ok",
+            "uptime_s": int(time.time() - STARTED_AT),
+            **self.config.summary(),
+        }
+
+    # ---------- chat/completions ----------
+
+    def _handle_chat(self, incoming: dict) -> None:
+        config = self.config
+        ts_start = time.time()
+        turn_id = new_turn_id()
+
+        body = incoming
+        notes: list = []
+        if config.director_enabled:
+            try:
+                result = director.before_request(body=body, turn_id=turn_id)
+                if result.get("body") is not None:
+                    body = result["body"]
+                notes = list(result.get("notes") or [])
+            except Exception as err:  # 钩子出错不能影响主链路
+                notes.append({"hook": "beforeRequest", "error": str(err)})
+
+        requested_model = body.get("model")
+        upstream_model = resolve_model(config, requested_model)
+        forward_body = {**body, "model": upstream_model}
+        stream = bool(forward_body.get("stream"))
+
+        request_record = {
+            "model": requested_model,
+            "upstream_model": upstream_model,
+            "stream": stream,
+            "params": pick_params(forward_body),
+        }
+        if config.log_prompts:
+            request_record["messages"] = forward_body.get("messages")
+        else:
+            request_record["summary"] = director.summarize_request(forward_body)
+
+        record = {
+            "schema": SCHEMA,
+            "turn_id": turn_id,
+            "ts_start": iso(ts_start),
+            "ts_end": None,
+            "duration_ms": None,
+            "conv_fingerprint": director.fingerprint(body),
+            "client": {
+                "ip": self.client_address[0] if self.client_address else None,
+                "ua": self.headers.get("User-Agent"),
+                # 调用方可以带 X-St-Director-Source 标注自己（预检脚本、未来的 ST 扩展）
+                "source": self.headers.get("X-St-Director-Source"),
+            },
+            "request": request_record,
+            "director": {"enabled": config.director_enabled, "notes": notes},
+            "upstream": {"base_url": config.upstream_base_url, "status": None},
+            "response": None,
+            "signals": None,
+            "error": None,
+        }
+
+        try:
+            resp, status = open_upstream(config, forward_body)
+        except Exception as err:  # URLError / 超时 / 连接被拒
+            record["error"] = {"stage": "upstream_connect", "message": str(err) or repr(err)}
+            self._finalize(record, ts_start)
+            self._oai_error(
+                502, f"Upstream request failed: {record['error']['message']}", "upstream_error"
+            )
+            return
+
+        record["upstream"]["status"] = status
+
+        # 上游报错：原样把状态码和 body 透传给 ST，并记进日志
+        if not 200 <= status < 300:
+            raw = self._read_all(resp)
+            record["error"] = {
+                "stage": "upstream_response",
+                "message": f"upstream returned {status}",
+                "body": truncate(raw.decode("utf-8", "replace"), 4000),
+            }
+            self._finalize(record, ts_start)
+            self._send_bytes(status, raw, resp.headers.get("Content-Type"))
+            return
+
+        if stream:
+            self._stream_to_client(resp, record, ts_start)
+            return
+
+        raw = b""
+        try:
+            raw = self._read_all(resp)
+        except Exception as err:
+            record["error"] = {"stage": "upstream_body", "message": str(err) or repr(err)}
+
+        parsed = None
+        if raw:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                record["error"] = {
+                    "stage": "parse",
+                    "message": "upstream returned non-JSON body",
+                    "body": truncate(raw.decode("utf-8", "replace"), 4000),
+                }
+        record["response"] = extract_response(parsed) if isinstance(parsed, dict) else None
+
+        self._finalize(record, ts_start)
+        self._send_bytes(status, raw, resp.headers.get("Content-Type"))
+
+    @staticmethod
+    def _read_all(resp) -> bytes:
+        try:
+            return resp.read()
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def _send_bytes(self, status: int, raw: bytes, content_type: str | None) -> None:
+        self._send_headers(
+            status,
+            {
+                "Content-Type": content_type or "application/json; charset=utf-8",
+                "Content-Length": str(len(raw)),
+            },
+        )
+        self.wfile.write(raw)
+
+    def _stream_to_client(self, resp, record: dict, ts_start: float) -> None:
+        """把上游 SSE 原样转给客户端，同时旁路拼装一份完整响应写日志。
+
+        响应用 chunked 传输：每收到一块就立刻推给客户端，不做缓冲。
+        """
+        self._send_headers(
+            200,
+            {
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+                "Transfer-Encoding": "chunked",
+            },
+        )
+        self.wfile.flush()
+
+        assembler = SseAssembler()
+        try:
+            while True:
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                assembler.push(chunk)
+                self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError) as err:
+            record["error"] = {"stage": "stream", "message": "client disconnected", "detail": str(err)}
+            self.close_connection = True
+        except Exception as err:
+            record["error"] = {"stage": "stream", "message": str(err) or repr(err)}
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+
+        record["response"] = assembler.result()
+        self._finalize(record, ts_start)
+
+
+def create_server(config: Config) -> ThreadingHTTPServer:
+    handler = type("BoundHandler", (Handler,), {"config": config})
+    server = ThreadingHTTPServer((config.host, config.port), handler)
+    server.daemon_threads = True
+    return server
+
+
+def run(config: Config) -> int:
+    server = create_server(config)
+
+    def _stop(signum, frame) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, _stop)
+
+    print(f"st-director listening on http://{config.host}:{config.port}")
+    print(f"  upstream      : {config.upstream_base_url} (key {'set' if config.upstream_api_key else 'MISSING'})")
+    print(f"  model ids     : {', '.join(config.model_ids)}")
+    print(f"  model map     : {json.dumps(config.model_map, ensure_ascii=False)}")
+    print(f"  director      : {'enabled' if config.director_enabled else 'disabled'}")
+    print(f"  trajectory log: {config.log_dir if config.log_enabled else 'disabled'}")
+    if not config.upstream_api_key and "api.openai.com" in config.upstream_base_url:
+        print("  [!] 上游是 api.openai.com 但没有设置 UPSTREAM_API_KEY，请求会 401")
+    sys.stdout.flush()
+
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0

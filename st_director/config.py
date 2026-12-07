@@ -1,0 +1,123 @@
+"""配置：环境变量 + 可选 .env（零依赖解析）。"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_dotenv(path: Path) -> None:
+    """把 .env 里尚未定义的变量补进 os.environ。
+
+    真实环境变量优先，所以命令行里临时覆盖的值得以生效。
+    """
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key.strip(), value)
+
+
+def _num(value: str | None, default):
+    if value in (None, ""):
+        return default
+    try:
+        return type(default)(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _bool(value: str | None, default: bool) -> bool:
+    if value in (None, ""):
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_model_map(value: str | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for pair in (value or "").split(","):
+        if "=" not in pair:
+            continue
+        src, _, dst = pair.partition("=")
+        src, dst = src.strip(), dst.strip()
+        if src and dst:
+            out[src] = dst
+    return out
+
+
+@dataclass(frozen=True)
+class Config:
+    root: Path
+    host: str
+    port: int
+    upstream_base_url: str
+    upstream_api_key: str
+    upstream_timeout_s: float
+    proxy_api_key: str
+    upstream_model: str
+    model_map: dict[str, str]
+    model_ids: list[str]
+    log_enabled: bool
+    log_dir: Path
+    log_prompts: bool
+    director_enabled: bool
+    max_body_bytes: int
+    memory_db: Path
+    memory_model: str
+    memory_reasoning_effort: str
+
+    def summary(self) -> dict:
+        """给 `st-director check` 和 /health 用的可读配置摘要。"""
+        return {
+            "host": self.host,
+            "port": self.port,
+            "upstream_base_url": self.upstream_base_url,
+            "upstream_key_set": bool(self.upstream_api_key),
+            "model_ids": self.model_ids,
+            "model_map": self.model_map,
+            "upstream_model": self.upstream_model or None,
+            "proxy_key_required": bool(self.proxy_api_key),
+            "director_enabled": self.director_enabled,
+            "log_enabled": self.log_enabled,
+            "log_prompts": self.log_prompts,
+            "log_dir": str(self.log_dir),
+            "max_body_bytes": self.max_body_bytes,
+            "memory_db": str(self.memory_db),
+            "memory_model": self.memory_model or None,
+            "memory_reasoning_effort": self.memory_reasoning_effort or None,
+        }
+
+
+def load_config() -> Config:
+    load_dotenv(ROOT / ".env")
+    env = os.environ
+    return Config(
+        root=ROOT,
+        host=env.get("HOST") or "127.0.0.1",
+        port=_num(env.get("PORT"), 8787),
+        upstream_base_url=(env.get("UPSTREAM_BASE_URL") or "https://api.openai.com/v1").rstrip("/"),
+        upstream_api_key=env.get("UPSTREAM_API_KEY") or "",
+        # 环境变量沿用毫秒，内部换算成秒
+        upstream_timeout_s=_num(env.get("UPSTREAM_TIMEOUT_MS"), 600_000) / 1000.0,
+        proxy_api_key=env.get("PROXY_API_KEY") or "",
+        upstream_model=env.get("UPSTREAM_MODEL") or "",
+        model_map=_parse_model_map(env.get("MODEL_MAP")),
+        model_ids=[s.strip() for s in (env.get("MODEL_IDS") or "st-director").split(",") if s.strip()],
+        log_enabled=_bool(env.get("LOG_ENABLED"), True),
+        log_dir=(ROOT / (env.get("LOG_DIR") or "logs")).resolve(),
+        log_prompts=_bool(env.get("LOG_PROMPTS"), True),
+        director_enabled=_bool(env.get("DIRECTOR_ENABLED"), False),
+        max_body_bytes=_num(env.get("MAX_BODY_BYTES"), 64 * 1024 * 1024),
+        memory_db=(ROOT / (env.get("MEMORY_DB") or "data/memory.sqlite3")).resolve(),
+        memory_model=env.get("MEMORY_MODEL") or "",
+        memory_reasoning_effort=env.get("MEMORY_REASONING_EFFORT", "none"),
+    )
