@@ -32,6 +32,13 @@ jobs:
             --replay tests/fixtures/eval_replay.json \
             --check-baseline tests/fixtures/eval_baseline.json
 
+      # 模拟器长程：回放录制好的 16 轮对话（角色 qwen3:4b + 模拟器/抽取器 qwen3:1.7b）
+      - name: 用户模拟器长程（回放 + 基线比对）
+        run: |
+          python -m st_director eval simulate \
+            --replay tests/fixtures/simulate_replay.json \
+            --check-baseline tests/fixtures/simulate_baseline.json
+
       - name: 长程一致性（回放 + 基线比对）
         run: |
           python -m st_director eval longhorizon \

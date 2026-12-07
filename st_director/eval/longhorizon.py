@@ -16,10 +16,11 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .. import director, safety
@@ -64,6 +65,9 @@ class TurnResult:
     forbid_reply: list[str] = field(default_factory=list)
     expect_memory: list[str] = field(default_factory=list)
     error: str | None = None
+    relationship: dict | None = None  # 这一轮之后的关系状态
+    directive: str = ""  # 这一轮注入的导演指令（主动行为）
+    sim: dict | None = None  # 用户模拟器的元数据：revealed / probe / raw / error
 
 
 def _iso() -> str:
@@ -76,26 +80,40 @@ def _memory_texts(store: MemoryStore) -> list[str]:
     ]
 
 
-def run_scenario(
+def run_conversation(
     config: Config,
     *,
-    path: Path | str | None = None,
-    max_turns: int | None = None,
+    persona: str,
+    user_fn,
+    turns: int,
+    actor_cfg: dict | None = None,
     actor_llm=None,
+    actor_model: str = "",
     extractor_llm=None,
     on_turn=None,
+    day_step: float = 0.0,
+    proactive: bool = False,
+    start_ts: str = "2026-12-01T10:00:00Z",
+    seed_loops: list[dict] | None = None,
 ) -> list[TurnResult]:
-    """跑完整条链路。返回每一轮的记录（可序列化，用于回放）。"""
-    payload = json.loads(Path(path or DEFAULT_FIXTURE).read_text(encoding="utf-8"))
-    persona = payload["persona"]
-    actor_cfg = payload.get("actor") or {}
-    specs = payload["turns"][: max_turns or len(payload["turns"])]
+    """跑完整条链路：用户发言 → 注入 → 角色回复 → 抽取 → 写库。
 
-    model = resolve_model(config, config.model_ids[0] if config.model_ids else None)
+    `user_fn(index, history)` 返回这一轮的用户发言和期望（见 TurnResult 的字段），
+    所以**脚本化用户和 LLM 模拟器走的是同一段代码**——差别只在 user_fn 怎么来。
+
+    day_step > 0 时用虚拟时钟：每轮往后推这么多天，时间戳、关系衰减、到期事件都按它算，
+    这样长程评估不依赖「跑测试那天是几号」。
+    """
+    actor_cfg = actor_cfg or {}
+    model = resolve_model(config, actor_model or (config.model_ids[0] if config.model_ids else None))
     extractor = extractor_llm or make_llm(config)
 
     results: list[TurnResult] = []
     history: list[dict] = [{"role": "system", "content": persona}]
+
+    virtual_now = None
+    if day_step:
+        virtual_now = datetime.fromisoformat(start_ts.replace("Z", "+00:00"))
 
     with tempfile.TemporaryDirectory(prefix="st-director-longhorizon-") as tmp:
         import dataclasses
@@ -108,9 +126,51 @@ def run_scenario(
         )
         store = MemoryStore(local_config.memory_db)
         try:
-            for index, spec in enumerate(specs, start=1):
-                user_text = spec["user"]
-                history.append({"role": "user", "content": user_text})
+            if seed_loops:
+                # 「上次聊天已经记下来的事」：不依赖这一轮模拟器说不说，
+                # 主动行为的到期判定才有稳定的输入
+                store.add_open_loops("seed", start_ts, seed_loops)
+            for index in range(1, turns + 1):
+                if virtual_now is not None:
+                    virtual_now = virtual_now + timedelta(days=day_step)
+                    turn_ts = virtual_now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                else:
+                    turn_ts = _iso()
+
+                # 0) 主动行为：到点的事在这一轮变成一条导演指令。
+                #    现实里主动消息发生时用户并没有在说话，所以这一轮**不让用户发言**——
+                #    否则「角色主动问」和「用户提问」会抢话，评出来的东西不真实。
+                directive = ""
+                if proactive:
+                    from .. import proactive as proactive_mod
+
+                    try:
+                        planned = proactive_mod.plan(
+                            local_config,
+                            store,
+                            now=virtual_now or datetime.now(timezone.utc),
+                            today=(virtual_now or datetime.now(timezone.utc)).date(),
+                        )
+                        for item in planned["created"]:
+                            message = store.get_proactive(item["id"])
+                            if message:
+                                directive = message["directive"]
+                                store.set_proactive_status(item["id"], "sent", "长程评估里自动发出")
+                    except Exception as err:  # 主动行为出错不该中断对话
+                        directive = ""
+                        print(f"[longhorizon] proactive 出错：{type(err).__name__}: {err}", file=sys.stderr)
+
+                if directive:
+                    spec = {"user": "", "sim": {"note": "proactive_turn"}}
+                else:
+                    spec = user_fn(index, history)
+                    if spec is None:
+                        break  # 用户模拟器决定收尾了
+                user_text = str(spec.get("user") or "").strip()
+                if not user_text and not directive:
+                    break
+                if user_text:
+                    history.append({"role": "user", "content": user_text})
 
                 # 1) 注入记忆（和代理里的顺序一致：记忆在前，安全边界在后）
                 prepared = director.before_request(
@@ -118,6 +178,11 @@ def run_scenario(
                 )
                 body = prepared["body"]
                 notes = prepared["notes"]
+                if directive:
+                    body["messages"] = [
+                        *body["messages"],
+                        {"role": "system", "content": directive},
+                    ]
                 injected = ""
                 for message in body["messages"]:
                     if isinstance(message, dict) and message.get("role") == "system" and "【长期记忆】" in str(
@@ -140,9 +205,11 @@ def run_scenario(
                                 "model": model,
                                 "messages": body["messages"],
                                 "temperature": actor_cfg.get("temperature", 0.7),
-                                "max_tokens": actor_cfg.get("max_tokens", 200),
+                                # 思考模型（qwen3）会先花几百 token 思考：给不够 max_tokens 正文就是空的。
+                                # 也**不要**传 reasoning_effort=none —— 实测 Ollama 会把推理过程直接写进正文，
+                                # 角色回复变成几百字的自我分析。
+                                "max_tokens": actor_cfg.get("max_tokens", 2048),
                                 "stream": False,
-                                "reasoning_effort": "none",
                             },
                             timeout=300,
                         )
@@ -158,10 +225,10 @@ def run_scenario(
 
                 history.append({"role": "assistant", "content": reply})
 
-                # 3) 抽取这一轮，写进记忆库
+                # 3) 抽取这一轮，写进记忆库（顺带更新关系状态）
                 record = {
                     "turn_id": str(uuid.uuid4()),
-                    "ts_start": _iso(),
+                    "ts_start": turn_ts,
                     "request": {"model": model, "stream": False, "messages": history[:-1], "params": {}},
                     "upstream": {"base_url": local_config.upstream_base_url, "status": 200 if not error else None},
                     "response": {"content": reply, "finish_reason": "stop", "reasoning_content": None},
@@ -169,7 +236,7 @@ def run_scenario(
                     "signals": None,
                     "error": None,
                 }
-                if not error and reply:
+                if not error and reply and user_text:
                     extract_turn(
                         store,
                         record,
@@ -189,6 +256,9 @@ def run_scenario(
                     forbid_reply=spec.get("forbid_reply") or [],
                     expect_memory=spec.get("expect_memory") or [],
                     error=error,
+                    relationship=store.get_relationship(),
+                    directive=directive,
+                    sim=spec.get("sim"),
                 )
                 results.append(result)
                 if on_turn:
@@ -196,6 +266,35 @@ def run_scenario(
         finally:
             store.close()
     return results
+
+
+def run_scenario(
+    config: Config,
+    *,
+    path: Path | str | None = None,
+    max_turns: int | None = None,
+    actor_llm=None,
+    extractor_llm=None,
+    on_turn=None,
+) -> list[TurnResult]:
+    """跑脚本化场景（fixture 里的固定台词）。"""
+    payload = json.loads(Path(path or DEFAULT_FIXTURE).read_text(encoding="utf-8"))
+    specs = payload["turns"][: max_turns or len(payload["turns"])]
+
+    def user_fn(index: int, history: list[dict]) -> dict:
+        spec = specs[index - 1] if index <= len(specs) else {}
+        return spec
+
+    return run_conversation(
+        config,
+        persona=payload["persona"],
+        user_fn=user_fn,
+        turns=len(specs),
+        actor_cfg=payload.get("actor") or {},
+        actor_llm=actor_llm,
+        extractor_llm=extractor_llm,
+        on_turn=on_turn,
+    )
 
 
 # ---------- 判分（纯函数，回放也能算） ----------

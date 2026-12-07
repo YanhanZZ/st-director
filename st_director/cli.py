@@ -67,6 +67,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="抽取时把助手回复也喂给抽取器（默认不给，见 docs/eval.md 的对照实验）",
     )
+    evaluate.add_argument("--profile", default="", help="用户模拟器的 profile（simulate 用）")
+    evaluate.add_argument("--actor-model", default="", help="simulate / longhorizon 里角色用的模型，默认取 MODEL_IDS 第一个")
+    evaluate.add_argument("--no-proactive", action="store_true", help="simulate 里关掉主动行为")
     evaluate.add_argument("--check-baseline", default="", help="和基线比对，不一致则退出码 1")
     evaluate.add_argument("--update-baseline", default="", help="把这次结果写成新基线")
 

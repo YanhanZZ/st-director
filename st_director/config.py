@@ -112,6 +112,7 @@ class Config:
     proactive_quiet_hours: str
     proactive_draft: bool
     proactive_model: str
+    simulator_model: str
     safety_mode: str
     safety_age_group: str
     safety_content_level: str
@@ -156,6 +157,7 @@ class Config:
             "proactive_idle_minutes": self.proactive_idle_minutes,
             "proactive_max_nudges": self.proactive_max_nudges,
             "proactive_quiet_hours": self.proactive_quiet_hours,
+            "simulator_model": self.simulator_model or None,
             "safety_mode": self.safety_mode,
             "safety_age_group": self.safety_age_group,
             "safety_content_level": self.safety_content_level,
@@ -213,6 +215,7 @@ def load_config() -> Config:
         proactive_quiet_hours=env.get("PROACTIVE_QUIET_HOURS") or "23-8",
         proactive_draft=_bool(env.get("PROACTIVE_DRAFT"), False),
         proactive_model=env.get("PROACTIVE_MODEL") or "",
+        simulator_model=env.get("SIMULATOR_MODEL") or "",
         safety_mode=(env.get("SAFETY_MODE") or "fixed").strip().lower(),
         safety_age_group=(env.get("SAFETY_AGE_GROUP") or "unknown").strip().lower(),
         safety_content_level=(env.get("SAFETY_CONTENT_LEVEL") or "standard").strip().lower(),

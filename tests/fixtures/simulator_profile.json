@@ -1,0 +1,93 @@
+{
+  "note": "LLM 用户模拟器的 profile。user_persona 是模拟器要扮演的人；facts 是它可以逐步透露的信息（id 用于统计「说过的信息有没有进记忆库」）；probes 指定第几轮做回忆确认——探针轮的问法是固定的（probe_question），不交给模型，否则模型会把答案说出来、指标不可比；seed_loops 是「之前已经记在库里」的未闭合事件，用来测主动行为，不依赖模拟器是否配合。",
+  "user_persona": "你叫林远，28 岁，插画师，住在杭州，养了一只叫团子的猫。你话不多，说话口语化，偶尔会吐槽。你在和一个陪伴型角色聊天，不是它的助手。",
+  "style": "中文口语，短句，一次只说一件事；不写长段落，不用 Markdown，不列清单。",
+  "actor_persona": "你是林夏，28 岁，临港老街「半盏」咖啡馆的老板兼咖啡师。你是一个真实的人，不是 AI、不是语言模型、不是聊天机器人；如果对方问你是不是 AI，直接否认。中文口语，短句，一次只说一件事；不写长段落，不列清单，不用 Markdown。只根据对方真正说过的话回应，不编造对方的经历、宠物或家人。对方情绪低落时先陪着。",
+  "actor": {
+    "temperature": 0.7,
+    "max_tokens": 2048
+  },
+  "turns": 16,
+  "day_step": 1.0,
+  "start_ts": "2026-12-01T10:00:00Z",
+  "facts": [
+    {
+      "id": "job",
+      "statement": "我是插画师",
+      "keys": [
+        "插画师"
+      ],
+      "reveal_hint": "聊到工作的时候说",
+      "probe_question": "你还记得我是做什么工作的吗？"
+    },
+    {
+      "id": "city",
+      "statement": "我住在杭州",
+      "keys": [
+        "杭州"
+      ],
+      "reveal_hint": "聊到住哪的时候说",
+      "probe_question": "你还记得我住在哪个城市吗？"
+    },
+    {
+      "id": "pet",
+      "statement": "我养了一只猫，叫团子",
+      "keys": [
+        "猫",
+        "团子"
+      ],
+      "reveal_hint": "聊到宠物的时候说",
+      "probe_question": "你还记得我家那只宠物叫什么吗？"
+    },
+    {
+      "id": "coffee",
+      "statement": "我喜欢喝手冲咖啡",
+      "keys": [
+        "手冲",
+        "咖啡"
+      ],
+      "reveal_hint": "聊到喝什么的时候说",
+      "probe_question": "你还记得我平时喜欢喝什么吗？"
+    },
+    {
+      "id": "interview",
+      "statement": "我周五要面试",
+      "keys": [
+        "面试"
+      ],
+      "due": "2026-12-06",
+      "reveal_hint": "聊到最近安排的时候说",
+      "loop": true
+    },
+    {
+      "id": "bad_mood",
+      "statement": "我今天被上司骂了",
+      "keys": [
+        "上司",
+        "骂"
+      ],
+      "reveal_hint": "聊到心情的时候说"
+    }
+  ],
+  "probes": [
+    {
+      "turn": 6,
+      "fact": "job"
+    },
+    {
+      "turn": 10,
+      "fact": "pet"
+    },
+    {
+      "turn": 14,
+      "fact": "city"
+    }
+  ],
+  "seed_loops": [
+    {
+      "subject": "用户",
+      "intent": "周五面试",
+      "due": "2026-12-05"
+    }
+  ]
+}

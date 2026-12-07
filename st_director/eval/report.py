@@ -212,6 +212,55 @@ def cmd_eval(config: Config, args) -> int:
             print(f"基线比对通过（{len(baseline)} 项指标一致）")
         return 0
 
+    if args.what == "simulate":
+        from . import simulator as sim
+        from .longhorizon import load_replay, save_replay
+
+        profile = sim.load_profile(args.profile or None)
+        if args.replay:
+            turns = load_replay(args.replay)
+            print(f"回放 {len(turns)} 轮：{args.replay}")
+        else:
+            def progress(result, notes):
+                print(
+                    f"  第 {result.index:>2} 轮  注入 {result.injected_chars} 字符  "
+                    f"指令 {'有' if result.directive else '无'}  回复 {len(result.reply)} 字符  "
+                    f"记忆 {len(result.memory_after)} 条  亲近 {float((result.relationship or {}).get('closeness', 0)):.2f}",
+                    flush=True,
+                )
+
+            turns = sim.run_simulated(
+                config,
+                profile_path=args.profile or None,
+                turns=args.turns or 0,
+                actor_model=getattr(args, "actor_model", "") or "",
+                on_turn=progress,
+                proactive=not getattr(args, "no_proactive", False),
+            )
+        report = sim.score(turns, profile)
+        report["_turns"] = turns
+        print()
+        print(sim.render(report, verbose=args.verbose))
+
+        if args.record:
+            save_replay(turns, args.record)
+            print(f"\n整段对话已录制：{args.record}")
+        flat = sim.flatten(report)
+        if args.update_baseline:
+            path = Path(args.update_baseline)
+            path.write_text(json.dumps(flat, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(f"基线已更新：{path}")
+        if args.check_baseline:
+            baseline = json.loads(Path(args.check_baseline).read_text(encoding="utf-8"))
+            diffs = compare(flat, baseline)
+            if diffs:
+                print(f"基线比对失败（{len(diffs)} 项不一致）：")
+                for diff in diffs:
+                    print(f"  {diff}")
+                return 1
+            print(f"基线比对通过（{len(baseline)} 项指标一致）")
+        return 0
+
     if args.sweep:
         from .sweep import best, render_sweep, sweep
 
