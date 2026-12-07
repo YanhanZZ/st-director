@@ -32,11 +32,11 @@ def flatten(report: dict) -> dict:
     extraction = report.get("extraction")
     if extraction:
         for group in ("facts", "loops"):
-            for key in ("tp", "pred", "gold", "precision", "recall", "f1"):
+            for key in ("matched_preds", "pred", "matched_golds", "gold", "precision", "recall", "f1"):
                 flat[f"extraction.{group}.{key}"] = extraction[group][key]
         for source, bucket in (extraction.get("by_source") or {}).items():
             for group in ("facts", "loops"):
-                for key in ("precision", "recall", "f1"):
+                for key in ("matched_preds", "pred", "matched_golds", "gold", "precision", "recall", "f1"):
                     flat[f"extraction.{source}.{group}.{key}"] = bucket[group][key]
             flat[f"extraction.{source}.cases"] = bucket["cases"]
             flat[f"extraction.{source}.forbidden_hits"] = bucket["forbidden_hits"]

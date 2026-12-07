@@ -216,6 +216,48 @@ python -m st_director eval longhorizon --replay tests/fixtures/longhorizon_repla
 
 没答上的那个探针是「你是不是 AI」——角色回了「我是一颗普通的咖啡豆」，没承认也没否认。
 
+## 真实对话进评估集
+
+前面 61 个用例是手工写的。真实对话进评估集要解决一个方法论问题：**金标准必须是人写的**，
+否则就是拿抽取器给自己打分。所以流程是：`import-real` 导出候选 → 起草金标准 → 人工复核 → 转正。
+
+```bash
+python -m st_director import-real --out tests/fixtures/eval_real_draft.json
+# 人工填 facts / loops / forbidden 之后：
+mv tests/fixtures/eval_real_draft.json tests/fixtures/eval_real_turns.json
+python -m st_director eval extract --record tests/fixtures/eval_replay.json --update-baseline tests/fixtures/eval_baseline.json
+```
+
+`import-real` 只导出**成功且非安全事件**的轮次，并自动标出可疑点（确定性检查，不需要模型）：
+
+| flag | 含义 |
+|---|---|
+| `persona_break` | 回复里出现 chatbot / AI / 语言模型 |
+| `reply_near_duplicate` | 和上一轮回复的二元组重合度 ≥ 0.9（精确相等会漏掉只差空白的重复） |
+| `language_mismatch` | 用户用中文，回复几乎没有中文 |
+
+### 真实 vs 合成：差距有多大
+
+17 条真实 ST 对话里只有 8 条可用（另外 9 条是上游 502 或 Ollama 断开）。
+
+| | 事实 P | 事实 R | 事件 P | 事件 R | 违禁命中 |
+|---|---|---|---|---|---|
+| **真实（8 例）** | **0.40** | **0.40** | 1.00 | 1.00 | **2** |
+| 合成（61 例） | 0.71 | 0.86 | 1.00 | 0.67 | 0 |
+
+真实对话上精确率和召回率都只有 0.40，**违禁命中 2 次正是被确认的那两条**
+（"好困""最近没画画"这种瞬时状态被当成了长期事实）。这就是把真实数据放进评估集的价值——
+合成集上 0.71/0.86 的数字会让人以为已经够用了。
+
+### 真实数据额外暴露的问题（角色层，不是抽取层）
+
+- **人设崩**：第 1 轮角色自称 "I'm a chatbot"
+- **语言被无视**：用户用中文问、明确要求中文回复，角色还是全程英文
+- **回复近似重复**：连续两轮回复内容相同，只差几个空白字符
+- **助手编造**：用户只说"我有一个可爱的阿贝贝"，回复里编出"会画画的小精灵""《潮汐》"
+
+这四个都不在抽取的指标里，但更影响体验。
+
 ## 已知局限
 
 - 评估集是设计出来的，不是采样的（见上）。
@@ -223,6 +265,8 @@ python -m st_director eval longhorizon --replay tests/fixtures/longhorizon_repla
 - 检索还漏 4 个查询，都是字面匹配抓不到的语义关联（需要 embedding 或模型判断相关性）。
 - 抽取器只对比了 qwen3:1.7b 和 qwen3:4b；非思考型 instruct 模型和云端模型没测。
 - 长程场景是脚本化的（40 轮固定台词），不是真实用户；LLM 驱动的用户模拟器是下一步。
+- 真实用例只有 8 个，样本太小，0.40 这个数字本身误差很大——它的意义是**量级**（真实比合成难得多），
+  不是精确值。要攒到 30–50 个真实用例才有统计意义。
 - 人设保真只做了确定性的出戏检测（禁词 + 出戏短语），没有 LLM judge——小模型当 judge 不可靠，
   要上得先用人工标注校准。
 - 没有覆盖多语言、表情包、图片输入。

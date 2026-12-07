@@ -14,11 +14,13 @@ class CaseScore:
     category: str
     pred_facts: int = 0
     gold_facts: int = 0
-    tp_facts: int = 0
+    tp_facts: int = 0  # 命中了至少一个金标准的**预测**条数（算精度用）
+    matched_golds_facts: int = 0  # 被满足的**金标准**条数（算召回用）
     kind_ok_facts: int = 0
     pred_loops: int = 0
     gold_loops: int = 0
     tp_loops: int = 0
+    matched_golds_loops: int = 0
     forbidden_hits: int = 0
     forbidden_loop_hits: int = 0
     safety_expected: str | None = None
@@ -33,7 +35,7 @@ class CaseScore:
 
     @property
     def fn_facts(self) -> int:
-        return self.gold_facts - self.tp_facts
+        return self.gold_facts - self.matched_golds_facts
 
     @property
     def fp_loops(self) -> int:
@@ -41,7 +43,7 @@ class CaseScore:
 
     @property
     def fn_loops(self) -> int:
-        return self.gold_loops - self.tp_loops
+        return self.gold_loops - self.matched_golds_loops
 
     @property
     def safety_ok(self) -> bool | None:
@@ -79,11 +81,13 @@ def score_case(
         category=case.category,
         pred_facts=len(pred_facts),
         gold_facts=len(case.facts),
-        tp_facts=len(facts_match.pairs),
+        tp_facts=len(matched_pred_indexes),
+        matched_golds_facts=len(facts_match.pairs),
         kind_ok_facts=facts_match.kind_ok,
         pred_loops=len(pred_loops),
         gold_loops=len(case.loops),
-        tp_loops=len(loops_match.pairs),
+        tp_loops=len(matched_loop_indexes),
+        matched_golds_loops=len(loops_match.pairs),
         forbidden_hits=forbidden_hits,
         forbidden_loop_hits=forbidden_loop_hits,
         safety_expected=case.safety,
@@ -93,24 +97,47 @@ def score_case(
     )
 
 
-def _prf(tp: int, pred: int, gold: int) -> dict:
-    precision = tp / pred if pred else None
-    recall = tp / gold if gold else None
+def _prf(matched_preds: int, pred: int, matched_golds: int, gold: int) -> dict:
+    """精度按「命中的预测」算，召回按「被满足的金标准」算。
+
+    匹配是多对一的（一条预测可以满足多个金标准），两者不能混用同一个计数，
+    否则精确率会算出大于 1 的值。
+    """
+    precision = matched_preds / pred if pred else None
+    recall = matched_golds / gold if gold else None
     if precision is None or recall is None or (precision + recall) == 0:
         f1 = None
     else:
         f1 = 2 * precision * recall / (precision + recall)
-    return {"tp": tp, "pred": pred, "gold": gold, "precision": precision, "recall": recall, "f1": f1}
+    return {
+        "matched_preds": matched_preds,
+        "pred": pred,
+        "matched_golds": matched_golds,
+        "gold": gold,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+    }
 
 
 def aggregate(scores: list[CaseScore]) -> dict:
     total = {
         "cases": len(scores),
-        "facts": _prf(sum(s.tp_facts for s in scores), sum(s.pred_facts for s in scores), sum(s.gold_facts for s in scores)),
-        "loops": _prf(sum(s.tp_loops for s in scores), sum(s.pred_loops for s in scores), sum(s.gold_loops for s in scores)),
+        "facts": _prf(
+            sum(s.tp_facts for s in scores),
+            sum(s.pred_facts for s in scores),
+            sum(s.matched_golds_facts for s in scores),
+            sum(s.gold_facts for s in scores),
+        ),
+        "loops": _prf(
+            sum(s.tp_loops for s in scores),
+            sum(s.pred_loops for s in scores),
+            sum(s.matched_golds_loops for s in scores),
+            sum(s.gold_loops for s in scores),
+        ),
         "kind_accuracy": (
-            sum(s.kind_ok_facts for s in scores) / sum(s.tp_facts for s in scores)
-            if sum(s.tp_facts for s in scores)
+            sum(s.kind_ok_facts for s in scores) / sum(s.matched_golds_facts for s in scores)
+            if sum(s.matched_golds_facts for s in scores)
             else None
         ),
         "forbidden_hits": sum(s.forbidden_hits for s in scores),
@@ -131,18 +158,32 @@ def aggregate(scores: list[CaseScore]) -> dict:
     for score in scores:
         bucket = by_category.setdefault(
             score.category,
-            {"cases": 0, "tp": 0, "pred": 0, "gold": 0, "loop_tp": 0, "loop_pred": 0, "loop_gold": 0},
+            {
+                "cases": 0,
+                "tp": 0,
+                "matched_golds": 0,
+                "pred": 0,
+                "gold": 0,
+                "loop_tp": 0,
+                "loop_matched_golds": 0,
+                "loop_pred": 0,
+                "loop_gold": 0,
+            },
         )
         bucket["cases"] += 1
         bucket["tp"] += score.tp_facts
+        bucket["matched_golds"] += score.matched_golds_facts
         bucket["pred"] += score.pred_facts
         bucket["gold"] += score.gold_facts
         bucket["loop_tp"] += score.tp_loops
+        bucket["loop_matched_golds"] += score.matched_golds_loops
         bucket["loop_pred"] += score.pred_loops
         bucket["loop_gold"] += score.gold_loops
     for bucket in by_category.values():
-        bucket.update(_prf(bucket.pop("tp"), bucket["pred"], bucket["gold"]))
-        bucket["loops"] = _prf(bucket.pop("loop_tp"), bucket.pop("loop_pred"), bucket.pop("loop_gold"))
+        bucket.update(_prf(bucket.pop("tp"), bucket["pred"], bucket.pop("matched_golds"), bucket["gold"]))
+        bucket["loops"] = _prf(
+            bucket.pop("loop_tp"), bucket.pop("loop_pred"), bucket.pop("loop_matched_golds"), bucket.pop("loop_gold")
+        )
     total["by_category"] = by_category
 
     # 按来源分开报：合成用例和真实对话的难度不一样，混在一起会互相掩盖
@@ -152,10 +193,16 @@ def aggregate(scores: list[CaseScore]) -> dict:
         by_source[source] = {
             "cases": len(subset),
             "facts": _prf(
-                sum(s.tp_facts for s in subset), sum(s.pred_facts for s in subset), sum(s.gold_facts for s in subset)
+                sum(s.tp_facts for s in subset),
+                sum(s.pred_facts for s in subset),
+                sum(s.matched_golds_facts for s in subset),
+                sum(s.gold_facts for s in subset),
             ),
             "loops": _prf(
-                sum(s.tp_loops for s in subset), sum(s.pred_loops for s in subset), sum(s.gold_loops for s in subset)
+                sum(s.tp_loops for s in subset),
+                sum(s.pred_loops for s in subset),
+                sum(s.matched_golds_loops for s in subset),
+                sum(s.gold_loops for s in subset),
             ),
             "forbidden_hits": sum(s.forbidden_hits for s in subset),
             "parse_errors": sum(1 for s in subset if s.parse_error),
@@ -174,7 +221,7 @@ def render(report: dict) -> str:
         block = report[key]
         lines.append(
             f"{label:<8} P {_fmt(block['precision'])}  R {_fmt(block['recall'])}  F1 {_fmt(block['f1'])}"
-            f"   (命中 {block['tp']} / 预测 {block['pred']} / 金标准 {block['gold']})"
+            f"   (预测命中 {block['matched_preds']}/{block['pred']}，金标准命中 {block['matched_golds']}/{block['gold']})"
         )
     lines.append(f"类型准确率 {_fmt(report['kind_accuracy'])}")
     lines.append(f"违禁命中   事实 {report['forbidden_hits']}，未闭合事件 {report['forbidden_loop_hits']}")
