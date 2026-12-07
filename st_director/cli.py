@@ -9,6 +9,8 @@ import sys
 from . import __version__
 from .config import load_config
 from .diagnose import explain_record
+from .doctor import render as render_doctor
+from .doctor import run_doctor
 from .memory import runner as memory_runner
 from .server import run
 
@@ -25,6 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("serve", help="启动代理（默认）")
     commands.add_parser("check", help="打印解析后的配置并退出，不启动服务")
+
+    commands.add_parser("doctor", help="自检：上游通不通、模型在不在、上下文多大、有没有踩坑")
 
     explain = commands.add_parser("explain", help="解释一条轨迹记录：为什么不成功、该怎么处理")
     explain.add_argument("turn_id", nargs="?", default="", help="turn_id 或其前几位；留空则看最后一条")
@@ -97,6 +101,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         print(json.dumps(config.summary(), ensure_ascii=False, indent=2))
         return 0
+    if args.command == "doctor":
+        checks = run_doctor(config)
+        print(render_doctor(checks))
+        return 1 if any(c.level == "fail" for c in checks) else 0
     if args.command == "explain":
         return _cmd_explain(config, args.turn_id)
     if args.command == "memory":

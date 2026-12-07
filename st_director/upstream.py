@@ -29,7 +29,7 @@ def chat_completions_url(config: Config) -> str:
     return base if base.endswith(CHAT_PATH) else base + CHAT_PATH
 
 
-def open_upstream(config: Config, body: dict):
+def open_upstream(config: Config, body: dict, *, timeout: float | None = None):
     """发起上游请求，返回 (response, status)。
 
     urllib 对非 2xx 会抛 HTTPError，但 HTTPError 本身就是可读的响应对象，
@@ -49,7 +49,9 @@ def open_upstream(config: Config, body: dict):
         chat_completions_url(config), data=data, headers=headers, method="POST"
     )
     try:
-        resp = urllib.request.urlopen(request, timeout=config.upstream_timeout_s)
+        resp = urllib.request.urlopen(
+            request, timeout=config.upstream_timeout_s if timeout is None else timeout
+        )
         return resp, resp.status
     except urllib.error.HTTPError as err:
         return err, err.code

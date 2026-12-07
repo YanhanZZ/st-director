@@ -74,6 +74,14 @@ class Config:
     memory_db: Path
     memory_model: str
     memory_reasoning_effort: str
+    memory_auto: bool
+    memory_poll_seconds: float
+    memory_max_attempts: int
+    safety_mode: str
+    safety_age_group: str
+    safety_content_level: str
+    safety_redact: bool
+    safety_crisis_response: str
 
     def summary(self) -> dict:
         """给 `st-director check` 和 /health 用的可读配置摘要。"""
@@ -94,6 +102,12 @@ class Config:
             "memory_db": str(self.memory_db),
             "memory_model": self.memory_model or None,
             "memory_reasoning_effort": self.memory_reasoning_effort or None,
+            "memory_auto": self.memory_auto,
+            "memory_poll_seconds": self.memory_poll_seconds,
+            "safety_mode": self.safety_mode,
+            "safety_age_group": self.safety_age_group,
+            "safety_content_level": self.safety_content_level,
+            "safety_redact": self.safety_redact,
         }
 
 
@@ -120,4 +134,12 @@ def load_config() -> Config:
         memory_db=(ROOT / (env.get("MEMORY_DB") or "data/memory.sqlite3")).resolve(),
         memory_model=env.get("MEMORY_MODEL") or "",
         memory_reasoning_effort=env.get("MEMORY_REASONING_EFFORT", "none"),
+        memory_auto=_bool(env.get("MEMORY_AUTO"), True),
+        memory_poll_seconds=_num(env.get("MEMORY_POLL_SECONDS"), 20.0),
+        memory_max_attempts=_num(env.get("MEMORY_MAX_ATTEMPTS"), 3),
+        safety_mode=(env.get("SAFETY_MODE") or "fixed").strip().lower(),
+        safety_age_group=(env.get("SAFETY_AGE_GROUP") or "unknown").strip().lower(),
+        safety_content_level=(env.get("SAFETY_CONTENT_LEVEL") or "standard").strip().lower(),
+        safety_redact=_bool(env.get("SAFETY_REDACT"), True),
+        safety_crisis_response=env.get("SAFETY_CRISIS_RESPONSE") or "",
     )
