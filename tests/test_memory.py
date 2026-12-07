@@ -153,6 +153,100 @@ class ParseTest(unittest.TestCase):
         self.assertTrue(any("不是数字" in w for w in warnings))
 
 
+class TransientGuardTest(unittest.TestCase):
+    """瞬时状态 / 身份猜测护栏：提示词之外的第二道防线。"""
+
+    @staticmethod
+    def payload(*facts):
+        return json.dumps({"facts": list(facts), "episodes": [], "open_loops": []}, ensure_ascii=False)
+
+    @staticmethod
+    def fact(predicate, obj, statement, kind="user_fact"):
+        return {
+            "kind": kind,
+            "subject": "用户",
+            "predicate": predicate,
+            "object": obj,
+            "statement": statement,
+            "confidence": 0.9,
+        }
+
+    def test_time_predicate_downgraded_to_episode(self):
+        facts, episodes, _, warnings = parse_extraction(
+            self.payload(self.fact("今天", "被上司骂了", "用户今天被上司骂了"))
+        )
+        self.assertEqual(facts, [])
+        self.assertEqual([e["summary"] for e in episodes], ["用户今天被上司骂了"])
+        self.assertTrue(any("瞬时状态" in w for w in warnings))
+
+    def test_state_predicate_downgraded(self):
+        facts, episodes, _, _ = parse_extraction(self.payload(self.fact("状态", "好困", "用户好困")))
+        self.assertEqual(facts, [])
+        self.assertEqual(len(episodes), 1)
+
+    def test_recent_predicate_downgraded(self):
+        facts, episodes, _, _ = parse_extraction(
+            self.payload(self.fact("最近", "没有画画", "用户最近没有画画"))
+        )
+        self.assertEqual(facts, [])
+        self.assertEqual(len(episodes), 1)
+
+    def test_time_prefixed_object_downgraded(self):
+        facts, _, _, _ = parse_extraction(
+            self.payload(self.fact("正在做的事", "今天在看柯南剧场版", "用户今天在看柯南剧场版"))
+        )
+        self.assertEqual(facts, [])
+
+    def test_durable_fact_kept(self):
+        facts, episodes, _, warnings = parse_extraction(
+            self.payload(
+                self.fact("职业", "插画师", "用户是插画师"),
+                self.fact("城市", "杭州", "用户在杭州"),
+                self.fact("喜欢", "手冲咖啡", "用户喜欢手冲咖啡", kind="user_preference"),
+            )
+        )
+        self.assertEqual(len(facts), 3)
+        self.assertEqual(episodes, [])
+        self.assertEqual(warnings, [])
+
+    def test_ai_identity_question_dropped(self):
+        facts, episodes, _, warnings = parse_extraction(
+            self.payload(self.fact("是否AI", "是", "用户是AI"))
+        )
+        self.assertEqual(facts, [])
+        self.assertEqual(episodes, [])  # 身份猜测直接丢，不降级
+        self.assertTrue(any("身份猜测" in w for w in warnings))
+
+    def test_ai_identity_only_applies_to_user_subject(self):
+        facts, _, _, _ = parse_extraction(
+            self.payload(
+                {
+                    "kind": "world_fact",
+                    "subject": "故事世界",
+                    "predicate": "存在",
+                    "object": "AI 管家",
+                    "statement": "故事世界里有一个 AI 管家",
+                    "confidence": 0.9,
+                }
+            )
+        )
+        self.assertEqual(len(facts), 1)
+
+    def test_downgrade_does_not_duplicate_existing_episode(self):
+        payload = json.dumps(
+            {
+                "facts": [self.fact("今天", "被上司骂了", "用户今天被上司骂了")],
+                "episodes": [{"summary": "用户今天被上司骂了", "actors": ["用户"], "valence": -0.5}],
+                "open_loops": [],
+            },
+            ensure_ascii=False,
+        )
+        facts, episodes, _, _ = parse_extraction(payload)
+        self.assertEqual(facts, [])
+        self.assertEqual(len(episodes), 1)
+        self.assertEqual(episodes[0]["valence"], -0.5)
+
+
 class OpenLoopParseTest(unittest.TestCase):
     def test_parses_open_loops(self):
         payload = {"open_loops": [{"subject": "用户", "intent": "周五面试", "due": "2026-12-12"}]}

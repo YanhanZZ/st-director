@@ -98,6 +98,35 @@ launchctl setenv OLLAMA_CONTEXT_LENGTH 16384
 
 **3. 非视觉模型会直接拒绝图片**。qwen3:1.7b 收到多模态 `content` 数组返回 400。要用图片得换视觉模型。
 
+## 角色卡和预设：别用自动创建的空卡
+
+ST 里第一次聊天会**自动创建一个空角色卡**（`default_Assistant.png`：`description` / `personality` /
+`first_mes` 全是 0 字符），预设默认是英文的 `Default`。这两个加起来的结果是：
+角色自称 "I'm a chatbot"、用户用中文也回英文、还会编造用户没说过的事。
+症状和根因见 `docs/eval.md`「真实数据额外暴露的问题」。
+
+一条命令生成中文陪伴角色卡 + 预设（可重复执行，不动 `settings.json`）：
+
+```bash
+python tools/make_st_persona.py --st-root /Users/yanhan/SillyTavern
+```
+
+然后在 ST 里：
+
+1. 角色列表选 **「林夏」**（头像可能和原来一样，名字和设定是新写的）
+2. API 连接 → **预设**选 **「中文陪伴」**（温度 0.7、`presence_penalty` 0.6、`max_tokens` 2048 都在预设里）
+3. 模型选 **qwen3:4b**（`.env` 的 `MODEL_IDS` 里两个都有；抽取器固定用 1.7b，见 `MEMORY_MODEL`）
+
+模型怎么选（实测）：
+
+| | 速度 | 人设 | 问题 |
+|---|---|---|---|
+| qwen3:1.7b | ~10s/轮 | 会否认自己是 AI，但内容浅、容易复读 | 陪伴体验差 |
+| **qwen3:4b** | ~40s/轮（思考占大头） | 中文稳定、不复读、否认 AI | 偶尔编造用户的宠物/家人，靠角色卡的防编造规则压 |
+
+4b 是思考模型，`max_tokens` 低于 2048 会把 token 全用在思考上、正文为空；ST 会把思考过程显示成可折叠块。
+不要用 `reasoning_effort: none` 去关思考——Ollama 会把推理过程直接写进正文。
+
 ## 排查
 
 先看两个地方：`curl http://127.0.0.1:8787/health`（代理是否活着、配置对不对）、

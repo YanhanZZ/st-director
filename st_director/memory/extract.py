@@ -15,6 +15,8 @@ from ..config import Config
 from ..upstream import open_upstream, resolve_model
 from .store import ALLOWED_KINDS, normalize
 
+PROMPT_VERSION = "v2+guard"
+
 INSTRUCTION = """你是记忆抽取器。从下面这一轮对话中，抽取**明确说出来**的新增事实。不要推测。
 
 只输出 JSON，不要任何解释。格式：
@@ -53,6 +55,40 @@ valence 是 -1 到 1 的情绪倾向，判断不了就填 0。
 4. open_loops 只在用户**明确说了将来要做某事**时才填（「周五面试」「明天看牙医」）。
    用户没提将来的事，就必须是 []。喜欢什么、做什么工作、住在哪，都不是 open_loop。
 5. 真的什么都没说才输出 {"facts":[],"episodes":[],"open_loops":[]}。"""
+
+# ---------- 确定性护栏（提示词之外的第二道防线） ----------
+# 小模型不会严格遵守「瞬时状态不进 facts」，所以解析完再过一遍规则。
+# 判据要保守：宁可漏掉一条边界情况，也不要把长期事实误杀。
+
+# 谓词是时间词或状态词 → 这条事实会过期
+TRANSIENT_PREDICATES = {
+    "今天", "昨天", "前天", "刚才", "刚刚", "现在", "此刻", "目前", "当下", "最近", "近期",
+    "这周", "本周", "上周", "今晚", "今天早上", "这几天", "这阵子", "临时",
+    "状态", "心情", "情绪", "身体状态", "精神状态", "当下状态",
+}
+# object 以这些词开头 → 同样是「今天/最近怎么样」
+TRANSIENT_OBJECT_PREFIXES = (
+    "今天", "昨天", "刚才", "刚刚", "现在", "此刻", "目前", "最近", "近期", "这周", "本周",
+    "今晚", "这几天", "这阵子",
+)
+# 用户对助手的身份猜测（「你是 AI 吗」）不是用户的事实
+AI_IDENTITY_MARKERS = (
+    "ai", "人工智能", "机器人", "语言模型", "大模型", "聊天机器人", "chatbot", "llm", "gpt", "qwen",
+)
+
+
+def _is_transient(predicate: str, obj: str) -> bool:
+    if predicate in TRANSIENT_PREDICATES:
+        return True
+    return any(obj.startswith(prefix) for prefix in TRANSIENT_OBJECT_PREFIXES)
+
+
+def _is_ai_identity(subject: str, predicate: str, obj: str) -> bool:
+    if subject != "用户":
+        return False
+    blob = f"{predicate}{obj}".lower()
+    return any(marker in blob for marker in AI_IDENTITY_MARKERS)
+
 
 MAX_FIELD_CHARS = 200
 MAX_SUMMARY_CHARS = 300
@@ -239,6 +275,7 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], lis
 
     warnings: list[str] = []
     facts: list[dict] = []
+    downgraded: list[dict] = []
     for index, raw in enumerate(payload.get("facts") or []):
         if not isinstance(raw, dict):
             warnings.append(f"facts[{index}] 不是对象")
@@ -253,19 +290,27 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], lis
         if not (subject and predicate and obj):
             warnings.append(f"facts[{index}] 缺 subject / predicate / object")
             continue
-        facts.append(
-            {
-                "kind": kind,
-                "subject": clip(subject, MAX_FIELD_CHARS),
-                "predicate": clip(predicate, MAX_FIELD_CHARS),
-                "object": clip(obj, MAX_FIELD_CHARS),
-                "statement": clip(
-                    normalize(raw.get("statement")) or f"{subject}{predicate}{obj}",
-                    MAX_SUMMARY_CHARS,
-                ),
-                "confidence": _clamp(raw.get("confidence"), 0.0, 1.0, 0.5, warnings, f"facts[{index}].confidence"),
-            }
-        )
+        fact = {
+            "kind": kind,
+            "subject": clip(subject, MAX_FIELD_CHARS),
+            "predicate": clip(predicate, MAX_FIELD_CHARS),
+            "object": clip(obj, MAX_FIELD_CHARS),
+            "statement": clip(
+                normalize(raw.get("statement")) or f"{subject}{predicate}{obj}",
+                MAX_SUMMARY_CHARS,
+            ),
+            "confidence": _clamp(raw.get("confidence"), 0.0, 1.0, 0.5, warnings, f"facts[{index}].confidence"),
+        }
+        if _is_ai_identity(fact["subject"], fact["predicate"], fact["object"]):
+            warnings.append(f"facts[{index}] 是对助手的身份猜测，不是用户事实，已丢弃：{fact['statement']}")
+            continue
+        if _is_transient(fact["predicate"], fact["object"]):
+            warnings.append(f"facts[{index}] 是瞬时状态，降级为 episode：{fact['statement']}")
+            downgraded.append(
+                {"summary": fact["statement"], "actors": [fact["subject"]], "valence": 0.0}
+            )
+            continue
+        facts.append(fact)
 
     episodes: list[dict] = []
     for index, raw in enumerate(payload.get("episodes") or []):
@@ -284,6 +329,12 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], lis
                 "valence": _clamp(raw.get("valence"), -1.0, 1.0, 0.0, warnings, f"episodes[{index}].valence"),
             }
         )
+
+    seen = {ep["summary"] for ep in episodes}
+    for ep in downgraded:
+        if ep["summary"] not in seen:
+            episodes.append(ep)
+            seen.add(ep["summary"])
 
     loops: list[dict] = []
     for index, raw in enumerate(payload.get("open_loops") or []):
