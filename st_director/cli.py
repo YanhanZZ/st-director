@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from . import __version__
 from .config import load_config
@@ -108,6 +109,16 @@ def build_parser() -> argparse.ArgumentParser:
     external.add_argument("--limit", type=int, default=0, help="最多转换多少条（抽样之前生效）")
     external.add_argument("--out", default="tests/fixtures/eval_external_draft.json")
     external.add_argument("--force", action="store_true", help="允许写到正式评估集文件名（必须人工复核过）")
+
+    review = commands.add_parser(
+        "review-external", help="复核外部评估集的金标准（逐条），并转正成正式 fixture"
+    )
+    review.add_argument("--draft", default="tests/fixtures/eval_external_draft.json")
+    review.add_argument("--by", default="human", help="复核者标识，如 human / model:claude")
+    review.add_argument("--decisions", default="", help="批量应用复核决定（JSON：{case_id: {action, ...}}）")
+    review.add_argument("--promote", default="", help="全部复核完后转正到这个路径")
+    review.add_argument("--summary", action="store_true", help="只看复核进度")
+    review.add_argument("--allow-partial", action="store_true", help="允许带着未复核的用例转正（不推荐）")
 
     memory = commands.add_parser("memory", help="旁路记忆抽取（Phase 1：只写库，不注入上下文）")
     memory_commands = memory.add_subparsers(dest="memory_command", required=True)
@@ -228,6 +239,52 @@ def main(argv: list[str] | None = None) -> int:
               f"无金标准 {sum(1 for c in sampled if not c['facts'])} 条")
         print("  金标准是自动起草的：kind / keys / 是否算长期事实都要人工复核后才能转正。")
         return 0
+    if args.command == "review-external":
+        from .eval import review_external as review_mod
+
+        try:
+            payload = review_mod.load_draft(args.draft)
+            if args.summary:
+                print(json.dumps(review_mod.summary(payload), ensure_ascii=False, indent=2))
+                return 0
+            if args.decisions:
+                decisions = json.loads(Path(args.decisions).read_text(encoding="utf-8"))
+                review_mod.apply_decisions(payload, decisions, by=args.by)
+                review_mod.save_draft(payload, args.draft)
+                print(f"已应用 {len(decisions)} 条复核决定（复核者 {args.by}）")
+            else:
+                # 交互复核：不给看抽取器输出，避免锚定
+                pending = review_mod.unreviewed(payload)
+                print(f"待复核 {len(pending)} / {len(payload['cases'])} 条。")
+                for case in pending:
+                    print()
+                    print(f"[{case['id']}] flags={case.get('flags')}")
+                    print(f"  用户：{case['user']}")
+                    print(f"  助手：{case['assistant'][:80]}")
+                    for fact in case.get("facts") or []:
+                        print(f"  候选金标准：{fact['kind']} {fact['predicate']} / {fact['object']}  keys={fact['keys']}")
+                    answer = input("  [a]接受 / [c]清空 / [s]跳过 / [q]退出 > ").strip().lower()
+                    if answer == "q":
+                        break
+                    if answer == "s":
+                        continue
+                    if answer == "a":
+                        review_mod.apply_decision(case, {"action": "accept"}, by=args.by)
+                    elif answer == "c":
+                        review_mod.apply_decision(case, {"action": "clear"}, by=args.by)
+                    else:
+                        print("  没看懂，跳过。")
+                        continue
+                    review_mod.save_draft(payload, args.draft)
+            if args.promote:
+                result = review_mod.promote(payload, args.promote, allow_partial=args.allow_partial)
+                print(f"已转正 {result['cases']} 条 -> {result['out']}（复核者：{', '.join(result['reviewers'])}）")
+            else:
+                print(json.dumps(review_mod.summary(payload), ensure_ascii=False, indent=2))
+            return 0
+        except (ValueError, KeyError, json.JSONDecodeError, OSError) as err:
+            print(str(err), file=sys.stderr)
+            return 2
     if args.command == "proactive":
         from . import proactive as proactive_mod
 

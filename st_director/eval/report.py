@@ -15,17 +15,17 @@ EXTERNAL_FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / 
 
 
 def load_all_cases(dataset=None) -> list:
-    """默认评三桶：合成 + 真实 + 外部（后两者要文件存在才算）。
+    """默认评两桶：合成 + 真实（真实要文件存在才算）。
 
-    显式给了 --dataset 就**只评那个文件**：外部数据集是本地赛道，混进合成 / 真实
-    会把指标口径弄脏，也没法和仓库里的基线比。
+    显式给了 --dataset 就**只评那个文件**。外部数据集（external）**不会**被自动算进来——
+    它是本地赛道（数据不进仓库），一旦本机存在就自动混进 `eval all`，
+    指标口径和仓库里的基线就都对不上了。要评它就显式 `--dataset <外部 fixture>`。
     """
     if dataset:
         return load_cases(dataset)
     cases = load_cases(None)
-    for fixture in (REAL_FIXTURE, EXTERNAL_FIXTURE):
-        if Path(fixture).is_file():
-            cases += load_cases(fixture)
+    if Path(REAL_FIXTURE).is_file():
+        cases += load_cases(REAL_FIXTURE)
     return cases
 from .extraction import run_extraction, run_replay
 from .metrics import aggregate, render
