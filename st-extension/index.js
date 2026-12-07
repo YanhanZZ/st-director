@@ -1,0 +1,295 @@
+// st-director 记忆面板：查看 / 纠正长期记忆，并把用户反馈上报给代理。
+//
+// 依赖 SillyTavern 的扩展机制（AGPL-3.0，见同目录 LICENSE）。
+// 装法：把这个目录复制到 <SillyTavern>/public/scripts/extensions/third-party/st-director/
+
+import { getContext, extension_settings } from '../../../extensions.js';
+import { eventSource, event_types, saveSettingsDebounced } from '../../../../script.js';
+
+const DEFAULT_SETTINGS = {
+    enabled: true,
+    proxyUrl: 'http://127.0.0.1:8787',
+    apiKey: '',
+    reportSwipes: true,
+    reportEdits: true,
+    reportDeletes: true,
+};
+
+function settings() {
+    if (!extension_settings.st_director) {
+        extension_settings.st_director = { ...DEFAULT_SETTINGS };
+    }
+    return extension_settings.st_director;
+}
+
+function el(tag, props = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props)) {
+        if (key === 'class') node.className = value;
+        else if (key === 'text') node.textContent = value;
+        else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+        else node.setAttribute(key, value);
+    }
+    for (const child of [].concat(children)) {
+        node.append(child);
+    }
+    return node;
+}
+
+async function api(path, options = {}) {
+    const cfg = settings();
+    const headers = { 'Content-Type': 'application/json' };
+    if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+    const response = await fetch(`${cfg.proxyUrl.replace(/\/+$/, '')}${path}`, { ...options, headers });
+    if (!response.ok) throw new Error(`${path} -> HTTP ${response.status}`);
+    return response.json();
+}
+
+// ---------- 反馈上报 ----------
+
+async function report(action, messageId, extra = {}) {
+    const cfg = settings();
+    if (!cfg.enabled) return;
+    const chat = getContext().chat || [];
+    const message = chat[messageId];
+    const payload = {
+        action,
+        assistant_text: message && !message.is_user ? (message.mes || '') : '',
+        source: 'st-extension',
+        ...extra,
+    };
+    try {
+        await api('/feedback', { method: 'POST', body: JSON.stringify(payload) });
+    } catch (error) {
+        console.warn('[st-director] 反馈上报失败：', error);
+    }
+}
+
+function onSwiped(messageId) {
+    if (!settings().reportSwipes) return;
+    const message = (getContext().chat || [])[messageId];
+    if (!message || message.is_user) return;
+    report('swipe', messageId, {
+        swipe_index: message.swipe_id ?? 0,
+        swipe_count: Array.isArray(message.swipes) ? message.swipes.length : 1,
+    });
+}
+
+function onEdited(messageId) {
+    if (!settings().reportEdits) return;
+    const message = (getContext().chat || [])[messageId];
+    if (!message || message.is_user) return;
+    report('edit', messageId);
+}
+
+function onDeleted(messageId) {
+    if (!settings().reportDeletes) return;
+    // 删除后拿不到正文，所以这条反馈关联不到具体轮次，但「用户删了一条」本身有价值
+    report('delete', messageId, { note: `message_id=${messageId}` });
+}
+
+// ---------- 面板 ----------
+
+function panelRoot() {
+    return document.getElementById('std_panel');
+}
+
+function setStatus(text, isError = false) {
+    const node = document.getElementById('std_status');
+    if (!node) return;
+    node.textContent = text;
+    node.className = isError ? 'std-error' : 'std-status';
+}
+
+async function refresh() {
+    try {
+        setStatus('加载中…');
+        const [stats, facts, loops, conflicts] = await Promise.all([
+            api('/memory/stats'),
+            api('/memory/facts?limit=100'),
+            api('/memory/open-loops?status=open'),
+            api('/memory/conflicts?limit=20'),
+        ]);
+        setStatus(`事实 ${stats.facts}（已否认 ${stats.facts_retracted}）· 未闭合 ${stats.open_loops_open} · 冲突 ${stats.conflicts_unresolved}`);
+        renderFacts(facts.facts || []);
+        renderLoops(loops.open_loops || []);
+        renderConflicts(conflicts.conflicts || []);
+    } catch (error) {
+        setStatus(`连不上代理：${error.message}`, true);
+    }
+}
+
+function renderFacts(facts) {
+    const box = document.getElementById('std_facts');
+    if (!box) return;
+    box.replaceChildren();
+    if (!facts.length) {
+        box.append(el('div', { class: 'std-empty', text: '还没有记忆。聊几句后 worker 会自动抽取。' }));
+        return;
+    }
+    for (const fact of facts) {
+        const retracted = fact.status === 'retracted';
+        const item = el('div', { class: retracted ? 'std-item retracted' : 'std-item' }, [
+            el('div', { text: fact.statement }),
+            el('div', {
+                class: 'std-item-meta',
+                text: `${fact.kind} · 置信度 ${Number(fact.confidence).toFixed(2)} · ${String(fact.turn_ts).slice(0, 16).replace('T', ' ')}`,
+            }),
+        ]);
+        if (!retracted) {
+            item.append(
+                el('div', { class: 'std-item-actions' }, [
+                    el('button', {
+                        class: 'menu_button',
+                        text: '改',
+                        onclick: async () => {
+                            const next = prompt('改成什么？', fact.statement);
+                            if (!next) return;
+                            await api(`/memory/facts/${fact.id}/edit`, {
+                                method: 'POST',
+                                body: JSON.stringify({ statement: next }),
+                            });
+                            refresh();
+                        },
+                    }),
+                    el('button', {
+                        class: 'menu_button',
+                        text: '这不是真的',
+                        onclick: async () => {
+                            await api(`/memory/facts/${fact.id}/retract`, {
+                                method: 'POST',
+                                body: JSON.stringify({ note: '用户在面板里否认' }),
+                            });
+                            refresh();
+                        },
+                    }),
+                ]),
+            );
+        }
+        box.append(item);
+    }
+}
+
+function renderLoops(loops) {
+    const box = document.getElementById('std_loops');
+    if (!box) return;
+    box.replaceChildren();
+    if (!loops.length) {
+        box.append(el('div', { class: 'std-empty', text: '没有待跟进的事。' }));
+        return;
+    }
+    for (const loop of loops) {
+        box.append(
+            el('div', { class: 'std-item' }, [
+                el('div', { text: `${loop.subject}：${loop.intent}` }),
+                el('div', { class: 'std-item-meta', text: loop.due ? `日期 ${loop.due}` : '没有具体日期' }),
+                el('div', { class: 'std-item-actions' }, [
+                    el('button', {
+                        class: 'menu_button',
+                        text: '已完成',
+                        onclick: async () => {
+                            await api(`/memory/open-loops/${loop.id}/close`, {
+                                method: 'POST',
+                                body: JSON.stringify({ status: 'done' }),
+                            });
+                            refresh();
+                        },
+                    }),
+                    el('button', {
+                        class: 'menu_button',
+                        text: '不用管了',
+                        onclick: async () => {
+                            await api(`/memory/open-loops/${loop.id}/close`, {
+                                method: 'POST',
+                                body: JSON.stringify({ status: 'dropped' }),
+                            });
+                            refresh();
+                        },
+                    }),
+                ]),
+            ]),
+        );
+    }
+}
+
+function renderConflicts(conflicts) {
+    const box = document.getElementById('std_conflicts');
+    if (!box) return;
+    box.replaceChildren();
+    if (!conflicts.length) {
+        box.append(el('div', { class: 'std-empty', text: '没有待裁决的冲突。' }));
+        return;
+    }
+    for (const conflict of conflicts) {
+        box.append(
+            el('div', { class: 'std-item' }, [
+                el('div', { text: `A：${conflict.a_statement}` }),
+                el('div', { text: `B：${conflict.b_statement}` }),
+                el('div', { class: 'std-item-meta', text: conflict.reason }),
+            ]),
+        );
+    }
+}
+
+function buildPanel() {
+    const cfg = settings();
+    const root = el('div', { class: 'std-panel' });
+
+    root.append(
+        el('div', { class: 'std-row' }, [
+            el('input', { type: 'text', id: 'std_proxy_url', value: cfg.proxyUrl, placeholder: '代理地址' }),
+            el('button', {
+                class: 'menu_button',
+                text: '保存',
+                onclick: () => {
+                    cfg.proxyUrl = document.getElementById('std_proxy_url').value.trim() || DEFAULT_SETTINGS.proxyUrl;
+                    saveSettingsDebounced();
+                    refresh();
+                },
+            }),
+            el('button', { class: 'menu_button', text: '刷新', onclick: refresh }),
+        ]),
+        el('div', { id: 'std_status', class: 'std-status', text: '点「刷新」加载记忆' }),
+    );
+
+    for (const [id, title] of [
+        ['std_loops', '还没完成的事'],
+        ['std_facts', '长期记忆'],
+        ['std_conflicts', '待裁决的冲突'],
+    ]) {
+        root.append(el('div', { class: 'std-section-title', text: title }), el('div', { id }));
+    }
+
+    for (const [key, label] of [
+        ['reportSwipes', '上报重答（swipe）'],
+        ['reportEdits', '上报编辑'],
+        ['reportDeletes', '上报删除'],
+    ]) {
+        const box = el('label', { class: 'std-row' });
+        const input = el('input', { type: 'checkbox' });
+        input.checked = Boolean(cfg[key]);
+        input.addEventListener('change', () => {
+            cfg[key] = input.checked;
+            saveSettingsDebounced();
+        });
+        box.append(input, el('span', { text: label }));
+        root.append(box);
+    }
+
+    return root;
+}
+
+export async function init() {
+    const container = document.getElementById('extensions_settings');
+    if (container && !panelRoot()) {
+        const wrapper = el('div', { id: 'std_panel' });
+        wrapper.append(buildPanel());
+        container.append(wrapper);
+    }
+
+    eventSource.on(event_types.MESSAGE_SWIPED, onSwiped);
+    eventSource.on(event_types.MESSAGE_EDITED, onEdited);
+    eventSource.on(event_types.MESSAGE_DELETED, onDeleted);
+
+    console.log('[st-director] 记忆面板已加载');
+}

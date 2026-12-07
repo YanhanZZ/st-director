@@ -56,6 +56,50 @@ MEMORY_REASONING_EFFORT=none
 
 触发安全事件的轮次不会进记忆库（见 [safety.md](safety.md)）。
 
+## 检索与注入（Phase 2）
+
+`director.before_request` 在转发前把选中的记忆作为一条 system 消息追加到请求末尾
+（安全边界指令在它之后），并把注入摘要写进轨迹日志的 `director.notes`（后面算「记忆命中率」要用）。
+
+四个排序信号：
+
+| 信号 | 实现 | 配置 |
+|---|---|---|
+| **未闭合事件优先** | `open_loops` 里 `status=open` 的永远排最前 | `MEMORY_OPEN_LOOPS` |
+| 语义相关 | 字符二元组 Jaccard（零依赖、中文友好） | 换 embedding 只需替换 `relevance()` |
+| 时间衰减 | `0.5 ** (天数 / 半衰期)` | `MEMORY_HALF_LIFE_DAYS` |
+| 情感显著度 | 事实用 `confidence`，事件用 `\|valence\|` | — |
+
+**核心档案**（最近 N 条 `user_fact` / `user_preference`）无条件注入：陪伴场景里
+「它记得我是谁」比「它记得我上次说了什么」更基础。
+
+预算 `MEMORY_INJECT_MAX_CHARS`（默认 600）：超出时从分数最低的行开始砍，未闭合事件最后才动。
+
+| 配置 | 默认 |
+|---|---|
+| `MEMORY_INJECT` | `true` |
+| `MEMORY_INJECT_MAX_CHARS` | `600` |
+| `MEMORY_CORE_FACTS` | `3` |
+| `MEMORY_TOP_K` | `5` |
+| `MEMORY_OPEN_LOOPS` | `3` |
+| `MEMORY_HALF_LIFE_DAYS` | `30` |
+| `MEMORY_MIN_SCORE` | `0.15` |
+
+### 记忆面板接口
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/memory/stats` | 统计 |
+| GET | `/memory/facts?kind=&limit=&include_retracted=` | 事实列表 |
+| POST | `/memory/facts/<id>/retract` | 用户否认，之后不再注入 |
+| POST | `/memory/facts/<id>/edit` | 用户改写（不动 provenance） |
+| GET | `/memory/open-loops?status=open` | 待跟进的事 |
+| POST | `/memory/open-loops/<id>/close` | 标记 `done` / `dropped` |
+| GET | `/memory/conflicts` | 待裁决冲突 |
+| POST | `/feedback` | 上报 swipe / 编辑 / 删除 |
+
+接口走同一套 CORS 和 `PROXY_API_KEY` 鉴权。ST 扩展见仓库的 `st-extension/`。
+
 ## 数据模型
 
 | 表 | 内容 |

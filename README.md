@@ -51,18 +51,20 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 跑自带测试（不需要外网、不需要 key）：
 
 ```bash
-/Users/yanhan/anaconda3/bin/python -m unittest tests.test_smoke tests.test_memory tests.test_diagnose tests.test_doctor tests.test_safety -v
+/Users/yanhan/anaconda3/bin/python -m unittest discover -s tests -t . -v
 ```
 
-142 项，全部不联网（需要本地端口的用假上游）。CI 在每次 push 和 PR 时用 Python 3.11 / 3.12 跑一遍
+189 项，全部不联网（需要本地端口的用假上游）。CI 在每次 push 和 PR 时用 Python 3.11 / 3.12 跑一遍
 （`.github/workflows/ci.yml`，零依赖所以不需要 `pip install`）：
 
-- `test_smoke`（25）：非流式 / SSE / `tool_calls` 分片拼接 / 鉴权 / CORS / 上游错误透传 /
+- `test_smoke`（27）：非流式 / SSE / `tool_calls` 分片拼接 / 鉴权 / CORS / 上游错误透传 /
   客户端中断 / 安全边界端到端 / 日志完整性
 - `test_memory`（46）：提示词解析、容错、记忆库去重与冲突、幂等、过滤规则、游标、worker 重试
 - `test_diagnose`（18）：错误分类与记录解释
 - `test_doctor`（29）：各项自检的判定
 - `test_safety`（24）：检测器（含反例）、注入顺序、合成响应、脱敏、记忆库跳过
+- `test_retrieve`（23）：四个排序信号、核心档案、否认后不再注入、预算裁剪
+- `test_director`（9）：注入时机、失败不阻塞对话、日志摘要
 
 ## 接口
 
@@ -114,7 +116,8 @@ st_director/director.py   Director 钩子（before_request / after_response）�
 st_director/diagnose.py   把上游错误和异常响应翻译成可操作的提示
 st_director/doctor.py     自检：上游、模型、上下文长度、思考模型、落盘、策略
 st_director/safety.py     安全边界：危机检测、年龄门槛、内容边界
-st_director/memory/       Phase 1 旁路记忆抽取（store / extract / runner / worker）
+st_director/memory/       记忆：抽取（extract）、库（store）、检索注入（retrieve）、后台 worker、反馈
+st-extension/             SillyTavern 扩展：记忆面板 + 反馈上报（AGPL-3.0）
 st_director/logger.py     JSONL 轨迹日志
 st_director/config.py     环境变量 + .env
 st_director/cli.py        命令行入口
@@ -154,6 +157,22 @@ python -m st_director explain         # 看最后一条记录为什么不成功
 python -m st_director safety          # 看当前策略
 python -m st_director safety test     # 12 个样例自测，含「累死了」「想死你了」等反例
 ```
+
+## 记忆：抽取 → 检索 → 注入 → 纠错
+
+```
+轨迹日志 ──worker──> 记忆库 ──retrieve──> 注入请求 ──> 上游
+                        ↑                              │
+                        └──── 纠错面板 / 反馈上报 ←─────┘
+```
+
+- **抽取**：worker 在对话空闲时把每轮抽成事实、事件、未闭合事件
+- **检索注入**：`before_request` 按「未闭合事件优先 + 情感显著度 + 时间衰减 + 语义相关」挑记忆，
+  以一条 system 消息注入（带字符预算）
+- **纠错**：ST 扩展面板里可以改写或否认记忆，否认后不再注入
+- **反馈**：swipe / 编辑 / 删除上报到 `logs/feedback-*.jsonl`，按助手正文 sha1 关联到具体轮次
+
+详见 [docs/memory.md](docs/memory.md)，扩展见 [st-extension/](st-extension/)。
 
 ## 记忆抽取（Phase 1）
 

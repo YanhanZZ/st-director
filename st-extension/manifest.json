@@ -1,0 +1,14 @@
+{
+    "display_name": "st-director 记忆面板",
+    "loading_order": 10,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "YanhanZZ",
+    "version": "0.1.0",
+    "homePage": "https://github.com/YanhanZZ/st-director",
+    "hooks": {
+        "activate": "init"
+    }
+}

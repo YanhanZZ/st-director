@@ -15,11 +15,13 @@ import time
 import urllib.error
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import diagnose, director, safety
 from .config import Config
 from .logger import new_turn_id, write_turn
+from .memory import feedback as feedback_log
+from .memory.store import MemoryStore
 from .memory.worker import run_worker
 from .upstream import open_upstream, resolve_model
 
@@ -294,6 +296,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self._check_auth():
             return
+        if path.startswith("/memory/"):
+            self._handle_memory_get(path, parse_qs(urlsplit(self.path).query))
+            return
         if path == "/models":
             self._send_json(
                 200,
@@ -324,7 +329,89 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/chat/completions":
             self._handle_chat(body)
             return
+        if path.startswith("/memory/") or path == "/feedback":
+            self._handle_memory_post(path, body)
+            return
         self._oai_error(404, f"Unknown route: POST {self.path}", "invalid_request_error", "not_found")
+
+    # ---------- 记忆面板 / 反馈接口 ----------
+
+    def _handle_memory_get(self, path: str, query: dict) -> None:
+        def first(key: str, default: str = "") -> str:
+            values = query.get(key)
+            return values[0] if values else default
+
+        try:
+            limit = int(first("limit", "100"))
+        except ValueError:
+            limit = 100
+        with MemoryStore(self.config.memory_db) as store:
+            if path == "/memory/facts":
+                include_retracted = first("include_retracted", "1") != "0"
+                self._send_json(
+                    200,
+                    {"facts": store.list_facts(first("kind"), limit, include_retracted)},
+                )
+            elif path == "/memory/open-loops":
+                self._send_json(200, {"open_loops": store.list_open_loops(first("status", "open"), limit)})
+            elif path == "/memory/conflicts":
+                self._send_json(200, {"conflicts": store.list_conflicts(True, limit)})
+            elif path == "/memory/stats":
+                self._send_json(200, store.stats())
+            else:
+                self._oai_error(404, f"Unknown route: GET {self.path}", "invalid_request_error", "not_found")
+
+    def _handle_memory_post(self, path: str, body: dict) -> None:
+        if path == "/feedback":
+            self._handle_feedback(body)
+            return
+
+        parts = [p for p in path.split("/") if p]  # ['memory', 'facts', '12', 'retract']
+        with MemoryStore(self.config.memory_db) as store:
+            if len(parts) == 4 and parts[1] == "facts" and parts[3] in ("retract", "edit"):
+                try:
+                    fact_id = int(parts[2])
+                except ValueError:
+                    self._oai_error(400, "fact id 必须是数字", "invalid_request_error")
+                    return
+                if parts[3] == "retract":
+                    ok = store.retract_fact(fact_id, str(body.get("note") or ""))
+                else:
+                    ok = store.edit_fact(fact_id, body if isinstance(body, dict) else {})
+                self._send_json(200, {"ok": ok, "id": fact_id})
+                return
+            if len(parts) == 4 and parts[1] == "open-loops" and parts[3] == "close":
+                try:
+                    loop_id = int(parts[2])
+                except ValueError:
+                    self._oai_error(400, "loop id 必须是数字", "invalid_request_error")
+                    return
+                ok = store.close_open_loop(
+                    loop_id, str(body.get("status") or "done"), str(body.get("note") or "")
+                )
+                self._send_json(200, {"ok": ok, "id": loop_id})
+                return
+        self._oai_error(404, f"Unknown route: POST {self.path}", "invalid_request_error", "not_found")
+
+    def _handle_feedback(self, body: dict) -> None:
+        action = str(body.get("action") or "").strip()
+        if not action:
+            self._oai_error(400, "feedback 需要 action 字段", "invalid_request_error")
+            return
+        assistant_text = str(body.get("assistant_text") or "")
+        record = feedback_log.find_turn(self.config.log_dir, assistant_text) if assistant_text else None
+        entry = {
+            "action": action,
+            "turn_id": record.get("turn_id") if record else None,
+            "matched": record is not None,
+            "assistant_sha1": feedback_log.content_sha1(assistant_text) if assistant_text else None,
+            "swipe_index": body.get("swipe_index"),
+            "swipe_count": body.get("swipe_count"),
+            "note": body.get("note"),
+            "source": str(body.get("source") or "st-extension"),
+        }
+        path = feedback_log.append_feedback(self.config, entry)
+        self._send_json(200, {"ok": True, "turn_id": entry["turn_id"], "matched": entry["matched"], "file": path.name})
 
     def _health(self) -> dict:
         return {

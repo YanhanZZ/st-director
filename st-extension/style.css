@@ -1,0 +1,62 @@
+.std-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 13px;
+}
+
+.std-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.std-row > input[type="text"] {
+    flex: 1;
+}
+
+.std-status {
+    opacity: 0.8;
+    font-size: 12px;
+}
+
+.std-section-title {
+    margin: 6px 0 2px;
+    font-weight: bold;
+    opacity: 0.9;
+}
+
+.std-item {
+    border: 1px solid rgba(128, 128, 128, 0.35);
+    border-radius: 6px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.std-item.retracted {
+    opacity: 0.5;
+    text-decoration: line-through;
+}
+
+.std-item-meta {
+    font-size: 11px;
+    opacity: 0.7;
+}
+
+.std-item-actions {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.std-empty {
+    opacity: 0.6;
+    font-size: 12px;
+}
+
+.std-error {
+    color: #e57373;
+    font-size: 12px;
+}

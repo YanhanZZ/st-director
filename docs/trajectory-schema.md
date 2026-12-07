@@ -55,6 +55,17 @@
 | `stream` | 流式传输中途出错（含客户端断开） |
 | `parse` | 上游返回的不是 JSON |
 
+## 反馈日志
+
+`logs/feedback-YYYY-MM-DD.jsonl`，每条一行，由 ST 扩展上报（swipe / 编辑 / 删除 / 点赞）：
+
+```json
+{"schema":"st-director.feedback.v1","ts":"2026-12-07T10:00:00.000Z","action":"swipe","turn_id":"372c2430-…","matched":true,"assistant_sha1":"…","swipe_index":2,"swipe_count":3,"note":null,"source":"st-extension"}
+```
+
+关联键是**助手回复正文的 sha1**：ST 的浏览器拿不到代理的响应头（请求是 ST 后端发的），
+所以两边都算正文哈希来对齐。`turn_id` 为 `null` 表示没匹配上（反馈照样保留）。
+
 ## 关于 `conv_fingerprint`
 
 ST 每轮都发全量历史，但**不传会话 id**，所以代理只能自己猜：取 `messages` 的前两条（通常是

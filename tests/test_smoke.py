@@ -137,7 +137,7 @@ def read_records(minimum: int, timeout: float = 5.0) -> list[dict]:
     records: list[dict] = []
     while True:
         records = []
-        for path in sorted(STATE["log_dir"].glob("*.jsonl")):
+        for path in sorted(STATE["log_dir"].glob("trajectory-*.jsonl")):
             for line in path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     records.append(json.loads(line))
@@ -295,6 +295,57 @@ class SmokeTest(unittest.TestCase):
         body = json.loads(raw)
         self.assertIn("心理援助", body["choices"][0]["message"]["content"])
         self.assertEqual(body["usage"]["total_tokens"], 0)
+
+    def test_13c_memory_endpoints(self) -> None:
+        status, _, raw = call("/memory/stats", method="GET")
+        self.assertEqual(status, 200)
+        self.assertIn("facts", json.loads(raw))
+
+        status, _, raw = call("/memory/facts?limit=5", method="GET")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["facts"], [])
+
+        status, _, raw = call("/memory/open-loops", method="GET")
+        self.assertEqual(status, 200)
+
+        status, _, raw = call("/memory/conflicts", method="GET")
+        self.assertEqual(status, 200)
+
+        status, _, raw = call("/memory/facts/999/retract", {"note": "测试"})
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(raw)["ok"])
+
+        status, _, _ = call("/memory/nope", method="GET")
+        self.assertEqual(status, 404)
+
+    def test_13d_feedback_matches_turn(self) -> None:
+        # test_05 发过一条非流式请求，回复正文是 echo:hello
+        status, _, raw = call(
+            "/feedback",
+            {"action": "swipe", "assistant_text": "echo:hello", "swipe_index": 1, "swipe_count": 3},
+        )
+        self.assertEqual(status, 200)
+        body = json.loads(raw)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["matched"])
+        self.assertIsNotNone(body["turn_id"])
+
+        # 匹配不上的反馈照样记录
+        _, _, raw = call("/feedback", {"action": "swipe", "assistant_text": "根本没这段回复"})
+        self.assertFalse(json.loads(raw)["matched"])
+
+        # 缺 action
+        status, _, _ = call("/feedback", {"assistant_text": "x"})
+        self.assertEqual(status, 400)
+
+        feedback_files = list(STATE["log_dir"].glob("feedback-*.jsonl"))
+        self.assertEqual(len(feedback_files), 1)
+        lines = [json.loads(line) for line in feedback_files[0].read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["action"], "swipe")
+        self.assertEqual(lines[0]["swipe_count"], 3)
+        self.assertTrue(lines[0]["matched"])
+        self.assertFalse(lines[1]["matched"])
 
     # ---------- 轨迹日志 ----------
 

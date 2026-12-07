@@ -1,0 +1,46 @@
+# st-director 记忆面板（SillyTavern 扩展）
+
+让用户在 SillyTavern 里**看见并纠正**长期记忆，同时把用户反馈（重答 / 编辑 / 删除）上报给代理。
+
+> 这个目录是插进 SillyTavern 的扩展，按 **AGPL-3.0** 许可（和 ST 一致，见同目录 `LICENSE`）。
+> 仓库其余部分是 MIT。两者许可不同，所以分开放。
+
+## 装法
+
+```bash
+./st-extension/install.sh /path/to/SillyTavern
+# 或者手动复制：
+cp -r st-extension /path/to/SillyTavern/public/scripts/extensions/third-party/st-director
+```
+
+然后刷新 ST 页面，在「扩展」设置里找 **st-director 记忆面板**。
+
+## 面板能做什么
+
+| 区块 | 操作 |
+|---|---|
+| 还没完成的事 | 标记「已完成」/「不用管了」 |
+| 长期记忆 | 改写、否认（「这不是真的」→ 之后不再注入） |
+| 待裁决的冲突 | 只展示 A/B 两条，裁决留给后续 |
+| 开关 | 是否上报重答（swipe）/ 编辑 / 删除 |
+
+面板顶部的状态行显示 `事实 N（已否认 M）· 未闭合 K · 冲突 J`。
+
+## 反馈是怎么关联到具体轮次的
+
+ST 的浏览器拿不到我们代理的响应头（请求是 ST 后端发的），所以用**助手回复正文的 sha1** 当关联键：
+扩展把当前助手消息的正文发到 `POST /feedback`，代理在最近的轨迹记录里找 `response.content` 哈希一致的那一轮。
+
+已知局限：**删除**事件发生时消息已经没了，拿不到正文，所以这类反馈 `turn_id` 是 `null`，
+只保留「用户删了一条」这个事实。
+
+## 我没法替你验证的部分
+
+写这个扩展的环境里没有浏览器，所以**面板的 UI 交互没有实机验证过**——只做了三件事：
+
+- `node --check` 确认 JS 语法（按 ES module 解析）
+- 对照 ST 源码核对了相对导入路径（`../../../extensions.js`、`../../../../script.js`）
+- 用 curl 逐个调过它会用到的接口（`/memory/stats`、`/memory/facts`、`/memory/open-loops`、
+  `/memory/conflicts`、`/memory/facts/<id>/retract`、`/memory/open-loops/<id>/close`、`/feedback`）
+
+装上之后如果面板没出现或报导入错误，把浏览器控制台的报错发我。
