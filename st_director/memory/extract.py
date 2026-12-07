@@ -21,28 +21,37 @@ INSTRUCTION = """你是记忆抽取器。从下面这一轮对话中，抽取**�
 {"facts":[{"kind":"user_fact","subject":"用户","predicate":"职业","object":"插画师","statement":"用户是插画师","confidence":0.9}],"episodes":[{"summary":"用户说今天面试很顺利","actors":["用户"],"valence":0.6}],"open_loops":[{"subject":"用户","intent":"周五面试","due":"2026-12-12"}]}
 
 kind 只能是这五个之一：
-- user_fact：用户真实世界的事实（职业、年龄、所在城市、家人、计划、正在做的事）
+- user_fact：用户真实世界的事实（职业、年龄、所在城市、家人、计划、做过的事）
 - user_preference：用户的偏好、习惯、讨厌的东西
-- promise：答应要做的事（subject 写谁答应，predicate 写「答应」，object 写做什么）
+- promise：答应要做的事
 - in_fiction：角色扮演剧情里的设定或事件（不是用户真实世界）
 - world_fact：故事世界里的客观设定
 
+怎么选 kind：职业 / 年龄 / 城市 / 家人 / 做过的事 → user_fact；喜欢 / 讨厌 / 习惯 → user_preference；
+「我们设定…」「我是骑士」「你叫…」这类剧情设定 → in_fiction。
+
 valence 是 -1 到 1 的情绪倾向，判断不了就填 0。
 
-例子：
+例子 1（用户说了将来的事）：
 对话：
-用户：我今天加班到十点，终于把报告交了。
+用户：我今天加班到十点，终于把报告交了，周五还要面试。
 助手：辛苦了，早点休息。
 输出：
-{"facts":[{"kind":"user_fact","subject":"用户","predicate":"今天","object":"加班到十点并交了报告","statement":"用户今天加班到十点，交了报告","confidence":0.9}],"episodes":[{"summary":"用户加班到十点后交了报告","actors":["用户"],"valence":-0.3}]}
+{"facts":[{"kind":"user_fact","subject":"用户","predicate":"今天","object":"加班到十点并交了报告","statement":"用户今天加班到十点，交了报告","confidence":0.9}],"episodes":[{"summary":"用户加班到十点后交了报告","actors":["用户"],"valence":-0.3}],"open_loops":[{"subject":"用户","intent":"周五面试","due":null}]}
+
+例子 2（没有将来的事，open_loops 必须是空数组）：
+对话：
+用户：我喜欢喝手冲咖啡。
+助手：手冲咖啡很香。
+输出：
+{"facts":[{"kind":"user_preference","subject":"用户","predicate":"喜欢","object":"手冲咖啡","statement":"用户喜欢手冲咖啡","confidence":0.9}],"episodes":[],"open_loops":[]}
 
 规则：
 1. 事实只能来自**用户说的话**。助手回复只用来理解上下文，不能当作事实来源；助手自己编的内容不算。
-2. 只要用户说了关于自己的事（正在做什么、喜欢什么、去过哪里、有什么计划、和谁在一起），
-   就必须至少抽一条 user_fact 或 user_preference。
+2. 只要用户说了关于自己的事（正在做什么、喜欢什么、去过哪里、有什么计划、和谁在一起），就必须至少抽一条 user_fact 或 user_preference。
 3. 用户对助手的**要求或偏好**（例如「用中文回答」「说慢一点」「别用 emoji」）算 user_preference。
-4. open_loops 只记**将来要发生或需要跟进**的事（面试、考试、截止日期、答应别人的事）；
-   已经过去的不算。due 用 YYYY-MM-DD，说不清就填 null。
+4. open_loops 只在用户**明确说了将来要做某事**时才填（「周五面试」「明天看牙医」）。
+   用户没提将来的事，就必须是 []。喜欢什么、做什么工作、住在哪，都不是 open_loop。
 5. 真的什么都没说才输出 {"facts":[],"episodes":[],"open_loops":[]}。"""
 
 MAX_FIELD_CHARS = 200

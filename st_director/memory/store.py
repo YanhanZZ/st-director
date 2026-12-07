@@ -287,12 +287,38 @@ class MemoryStore:
 
     # ---------- 用户纠错 ----------
 
+    def _resolve_conflicts_for(self, fact_id: int) -> None:
+        """这条事实变了之后，重新判断它涉及的冲突还成不成立。
+
+        两条都还在、且仍然不一致才算冲突：用户否认了其中一条，或者把它改得和另一条一致，
+        冲突就自动收敛——这就是目前唯一的自动裁决规则。剩下的（谁更新、谁更可信）
+        故意不猜，因为分不清「用户改口」和「这个属性本来就允许多个值」。
+        """
+        rows = self.conn.execute(
+            "SELECT id, fact_a, fact_b FROM conflicts WHERE (fact_a=? OR fact_b=?) AND resolved=0",
+            (fact_id, fact_id),
+        ).fetchall()
+        for row in rows:
+            a = self.conn.execute("SELECT * FROM facts WHERE id=?", (row["fact_a"],)).fetchone()
+            b = self.conn.execute("SELECT * FROM facts WHERE id=?", (row["fact_b"],)).fetchone()
+            still = (
+                a is not None
+                and b is not None
+                and a["status"] == "active"
+                and b["status"] == "active"
+                and (a["kind"], a["subject"], a["predicate"], a["object"])
+                != (b["kind"], b["subject"], b["predicate"], b["object"])
+            )
+            if not still:
+                self.conn.execute("UPDATE conflicts SET resolved=1 WHERE id=?", (row["id"],))
+
     def retract_fact(self, fact_id: int, note: str = "") -> bool:
         """用户否认一条事实：标记为 retracted，之后不再注入。"""
         cursor = self.conn.execute(
             "UPDATE facts SET status='retracted', note=? WHERE id=? AND status='active'",
             (note or None, fact_id),
         )
+        self._resolve_conflicts_for(fact_id)
         self.conn.commit()
         return cursor.rowcount > 0
 
@@ -304,10 +330,34 @@ class MemoryStore:
             return False
         if "kind" in updates and updates["kind"] not in ALLOWED_KINDS:
             return False
+        for column in ("subject", "predicate", "object", "statement"):
+            if column in updates:
+                updates[column] = normalize(updates[column])
         assignments = ", ".join(f"{column}=?" for column in updates)
         cursor = self.conn.execute(
             f"UPDATE facts SET {assignments} WHERE id=?", (*updates.values(), fact_id)
         )
+        if cursor.rowcount:
+            # 改写后如果和另一条活跃事实完全一样了，把另一条合并掉，
+            # 否则面板里会出现两条一模一样的记忆
+            row = self.conn.execute(
+                "SELECT kind, subject, predicate, object FROM facts WHERE id=?", (fact_id,)
+            ).fetchone()
+            if row:
+                duplicates = self.conn.execute(
+                    """
+                    SELECT id FROM facts
+                    WHERE kind=? AND subject=? AND predicate=? AND object=? AND id != ? AND status='active'
+                    """,
+                    (row["kind"], row["subject"], row["predicate"], row["object"], fact_id),
+                ).fetchall()
+                for duplicate in duplicates:
+                    self.conn.execute(
+                        "UPDATE facts SET status='retracted', note=? WHERE id=?",
+                        (f"与 #{fact_id} 重复（用户改写后合并）", duplicate["id"]),
+                    )
+                    self._resolve_conflicts_for(duplicate["id"])
+            self._resolve_conflicts_for(fact_id)
         self.conn.commit()
         return cursor.rowcount > 0
 

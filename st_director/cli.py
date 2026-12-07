@@ -11,6 +11,7 @@ from .config import load_config
 from .diagnose import explain_record
 from .doctor import render as render_doctor
 from .doctor import run_doctor
+from .eval.report import cmd_eval
 from .memory import runner as memory_runner
 from .safety import cmd_show as safety_show
 from .safety import cmd_test as safety_test
@@ -39,6 +40,17 @@ def build_parser() -> argparse.ArgumentParser:
     safety_commands = safety.add_subparsers(dest="safety_command")
     safety_commands.add_parser("show", help="显示当前策略（默认）")
     safety_commands.add_parser("test", help="用内置样例自测检测器，含口头夸张等反例")
+
+    evaluate = commands.add_parser("eval", help="评估闭环：抽取 / 检索 / 冲突")
+    evaluate.add_argument(
+        "what", nargs="?", default="all", choices=["all", "extract", "retrieval", "conflicts"]
+    )
+    evaluate.add_argument("--replay", default="", help="用录下来的模型输出重算，不调用模型（CI 用）")
+    evaluate.add_argument("--dataset", default="", help="评估集路径（默认 tests/fixtures/eval_turns.json）")
+    evaluate.add_argument("--json", dest="json_path", default="", help="把完整结果写成 JSON")
+    evaluate.add_argument("--record", default="", help="把这次模型原始输出录成回放文件")
+    evaluate.add_argument("--check-baseline", default="", help="和基线比对，不一致则退出码 1")
+    evaluate.add_argument("--update-baseline", default="", help="把这次结果写成新基线")
 
     memory = commands.add_parser("memory", help="旁路记忆抽取（Phase 1：只写库，不注入上下文）")
     memory_commands = memory.add_subparsers(dest="memory_command", required=True)
@@ -117,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
         return safety_test(config, args) if args.safety_command == "test" else safety_show(config, args)
     if args.command == "explain":
         return _cmd_explain(config, args.turn_id)
+    if args.command == "eval":
+        return cmd_eval(config, args)
     if args.command == "memory":
         handlers = {
             "extract": memory_runner.cmd_extract,

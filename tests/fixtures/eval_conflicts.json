@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "note": "冲突评估：标记是否正确，以及用户否认 / 改写之后是否正确收敛。",
+  "cases": [
+    {
+      "id": "conf_01",
+      "desc": "同属性不同取值应标记冲突",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员", "statement": "用户是程序员"}],
+      "expect_conflicts": 1,
+      "action": {"type": "retract", "target": "seed", "index": 0},
+      "expect_unresolved_after": 0,
+      "expect_active_after": ["程序员"]
+    },
+    {
+      "id": "conf_02",
+      "desc": "kind 不同不算冲突",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "喜欢", "object": "咖啡", "statement": "用户喜欢咖啡"}],
+      "add": [{"kind": "user_preference", "subject": "用户", "predicate": "喜欢", "object": "咖啡", "statement": "用户喜欢咖啡"}],
+      "expect_conflicts": 0,
+      "expect_unresolved_after": 0
+    },
+    {
+      "id": "conf_03",
+      "desc": "完全相同算重复，不算冲突",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "expect_conflicts": 0,
+      "expect_duplicates": 1,
+      "expect_unresolved_after": 0
+    },
+    {
+      "id": "conf_04",
+      "desc": "改写成一致后冲突消失",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员", "statement": "用户是程序员"}],
+      "expect_conflicts": 1,
+      "action": {"type": "edit", "target": "add", "index": 0, "changes": {"object": "插画师", "statement": "用户是插画师"}},
+      "expect_unresolved_after": 0,
+      "expect_active_after": ["插画师"]
+    },
+    {
+      "id": "conf_05",
+      "desc": "否认新来的那条，旧的那条保留",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员", "statement": "用户是程序员"}],
+      "expect_conflicts": 1,
+      "action": {"type": "retract", "target": "add", "index": 0},
+      "expect_unresolved_after": 0,
+      "expect_active_after": ["插画师"]
+    },
+    {
+      "id": "conf_06",
+      "desc": "三条互相冲突应标记三对",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [
+        {"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员", "statement": "用户是程序员"},
+        {"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "设计师", "statement": "用户是设计师"}
+      ],
+      "expect_conflicts": 3,
+      "expect_unresolved_after": 3
+    },
+    {
+      "id": "conf_07",
+      "desc": "不同 subject 不算冲突",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户的朋友", "predicate": "职业", "object": "程序员", "statement": "用户的朋友是程序员"}],
+      "expect_conflicts": 0,
+      "expect_unresolved_after": 0
+    }
+  ]
+}

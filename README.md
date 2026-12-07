@@ -54,7 +54,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 /Users/yanhan/anaconda3/bin/python -m unittest discover -s tests -t . -v
 ```
 
-189 项，全部不联网（需要本地端口的用假上游）。CI 在每次 push 和 PR 时用 Python 3.11 / 3.12 跑一遍
+223 项，全部不联网（需要本地端口的用假上游）。CI 在每次 push 和 PR 时用 Python 3.11 / 3.12 跑一遍
 （`.github/workflows/ci.yml`，零依赖所以不需要 `pip install`）：
 
 - `test_smoke`（27）：非流式 / SSE / `tool_calls` 分片拼接 / 鉴权 / CORS / 上游错误透传 /
@@ -65,6 +65,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 - `test_safety`（24）：检测器（含反例）、注入顺序、合成响应、脱敏、记忆库跳过
 - `test_retrieve`（23）：四个排序信号、核心档案、否认后不再注入、预算裁剪
 - `test_director`（9）：注入时机、失败不阻塞对话、日志摘要
+- `test_eval`（34）：数据集完整性、关键词匹配、指标计算、回放、检索、冲突、基线比对
 
 ## 接口
 
@@ -117,6 +118,8 @@ st_director/diagnose.py   把上游错误和异常响应翻译成可操作的提
 st_director/doctor.py     自检：上游、模型、上下文长度、思考模型、落盘、策略
 st_director/safety.py     安全边界：危机检测、年龄门槛、内容边界
 st_director/memory/       记忆：抽取（extract）、库（store）、检索注入（retrieve）、后台 worker、反馈
+st_director/eval/         评估闭环：数据集、匹配、指标、三块评估、回放与基线
+tests/fixtures/           评估集（61 例）、回放、基线、检索与冲突用例
 st-extension/             SillyTavern 扩展：记忆面板 + 反馈上报（AGPL-3.0）
 st_director/logger.py     JSONL 轨迹日志
 st_director/config.py     环境变量 + .env
@@ -157,6 +160,21 @@ python -m st_director explain         # 看最后一条记录为什么不成功
 python -m st_director safety          # 看当前策略
 python -m st_director safety test     # 12 个样例自测，含「累死了」「想死你了」等反例
 ```
+
+## 评估闭环
+
+```bash
+python -m st_director eval all                    # 真模型（会调用上游）
+python -m st_director eval all --replay tests/fixtures/eval_replay.json \
+    --check-baseline tests/fixtures/eval_baseline.json   # 离线回放 + 基线比对，CI 用
+```
+
+61 个手工用例 × 13 类，含"助手编造不该抽""口头夸张不该抽"等负例。三块指标：抽取 P/R/F1、
+检索命中率、冲突标记与收敛正确率。回放机制让 CI 不需要模型和 key 也能守住评分逻辑和数据集。
+
+这套评估在开发中直接改变了设计：它暴露了抽取器到处编造未闭合事件（46 条 vs 6 条），
+据此改提示词后降到 5 条；也暴露了精确率和召回率在 1.7B 模型上的陡峭权衡。
+详见 [docs/eval.md](docs/eval.md)。
 
 ## 记忆：抽取 → 检索 → 注入 → 纠错
 

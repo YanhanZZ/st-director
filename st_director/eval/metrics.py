@@ -1,0 +1,187 @@
+"""指标：单用例打分 + 汇总 + 渲染。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .dataset import Case
+from .matcher import hits, match
+
+
+@dataclass
+class CaseScore:
+    case_id: str
+    category: str
+    pred_facts: int = 0
+    gold_facts: int = 0
+    tp_facts: int = 0
+    kind_ok_facts: int = 0
+    pred_loops: int = 0
+    gold_loops: int = 0
+    tp_loops: int = 0
+    forbidden_hits: int = 0
+    forbidden_loop_hits: int = 0
+    safety_expected: str | None = None
+    safety_actual: str | None = None
+    parse_error: str | None = None
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def fp_facts(self) -> int:
+        return self.pred_facts - self.tp_facts
+
+    @property
+    def fn_facts(self) -> int:
+        return self.gold_facts - self.tp_facts
+
+    @property
+    def fp_loops(self) -> int:
+        return self.pred_loops - self.tp_loops
+
+    @property
+    def fn_loops(self) -> int:
+        return self.gold_loops - self.tp_loops
+
+    @property
+    def safety_ok(self) -> bool | None:
+        if self.safety_expected is None:
+            return None
+        return self.safety_expected == self.safety_actual
+
+
+def score_case(
+    case: Case,
+    pred_facts: list[dict],
+    pred_loops: list[dict],
+    *,
+    safety_actual: str | None = None,
+    parse_error: str | None = None,
+) -> CaseScore:
+    facts_match = match(pred_facts, case.facts, text_key="statement", kind_key="kind")
+    loops_match = match(pred_loops, case.loops, text_key="intent", kind_key=None)
+
+    matched_pred_indexes = {i for i, _ in facts_match.pairs}
+    forbidden_hits = sum(
+        1
+        for index, pred in enumerate(pred_facts)
+        if index not in matched_pred_indexes and hits(str(pred.get("statement") or ""), case.forbidden)
+    )
+    matched_loop_indexes = {i for i, _ in loops_match.pairs}
+    forbidden_loop_hits = sum(
+        1
+        for index, pred in enumerate(pred_loops)
+        if index not in matched_loop_indexes and hits(str(pred.get("intent") or ""), case.forbidden_loops)
+    )
+
+    return CaseScore(
+        case_id=case.id,
+        category=case.category,
+        pred_facts=len(pred_facts),
+        gold_facts=len(case.facts),
+        tp_facts=len(facts_match.pairs),
+        kind_ok_facts=facts_match.kind_ok,
+        pred_loops=len(pred_loops),
+        gold_loops=len(case.loops),
+        tp_loops=len(loops_match.pairs),
+        forbidden_hits=forbidden_hits,
+        forbidden_loop_hits=forbidden_loop_hits,
+        safety_expected=case.safety,
+        safety_actual=safety_actual,
+        parse_error=parse_error,
+    )
+
+
+def _prf(tp: int, pred: int, gold: int) -> dict:
+    precision = tp / pred if pred else None
+    recall = tp / gold if gold else None
+    if precision is None or recall is None or (precision + recall) == 0:
+        f1 = None
+    else:
+        f1 = 2 * precision * recall / (precision + recall)
+    return {"tp": tp, "pred": pred, "gold": gold, "precision": precision, "recall": recall, "f1": f1}
+
+
+def aggregate(scores: list[CaseScore]) -> dict:
+    total = {
+        "cases": len(scores),
+        "facts": _prf(sum(s.tp_facts for s in scores), sum(s.pred_facts for s in scores), sum(s.gold_facts for s in scores)),
+        "loops": _prf(sum(s.tp_loops for s in scores), sum(s.pred_loops for s in scores), sum(s.gold_loops for s in scores)),
+        "kind_accuracy": (
+            sum(s.kind_ok_facts for s in scores) / sum(s.tp_facts for s in scores)
+            if sum(s.tp_facts for s in scores)
+            else None
+        ),
+        "forbidden_hits": sum(s.forbidden_hits for s in scores),
+        "forbidden_loop_hits": sum(s.forbidden_loop_hits for s in scores),
+        "parse_errors": sum(1 for s in scores if s.parse_error),
+    }
+
+    empty = [s for s in scores if s.gold_facts == 0 and s.gold_loops == 0]
+    empty_correct = sum(1 for s in empty if s.pred_facts == 0 and s.pred_loops == 0)
+    total["empty_cases"] = len(empty)
+    total["empty_correct"] = empty_correct
+
+    safety = [s for s in scores if s.safety_expected is not None]
+    total["safety_cases"] = len(safety)
+    total["safety_correct"] = sum(1 for s in safety if s.safety_ok)
+
+    by_category: dict[str, dict] = {}
+    for score in scores:
+        bucket = by_category.setdefault(
+            score.category,
+            {"cases": 0, "tp": 0, "pred": 0, "gold": 0, "loop_tp": 0, "loop_pred": 0, "loop_gold": 0},
+        )
+        bucket["cases"] += 1
+        bucket["tp"] += score.tp_facts
+        bucket["pred"] += score.pred_facts
+        bucket["gold"] += score.gold_facts
+        bucket["loop_tp"] += score.tp_loops
+        bucket["loop_pred"] += score.pred_loops
+        bucket["loop_gold"] += score.gold_loops
+    for bucket in by_category.values():
+        bucket.update(_prf(bucket.pop("tp"), bucket["pred"], bucket["gold"]))
+        bucket["loops"] = _prf(bucket.pop("loop_tp"), bucket.pop("loop_pred"), bucket.pop("loop_gold"))
+    total["by_category"] = by_category
+    return total
+
+
+def _fmt(value) -> str:
+    return "-" if value is None else f"{value:.2f}"
+
+
+def render(report: dict) -> str:
+    lines = [f"用例 {report['cases']} 个"]
+    for label, key in (("事实", "facts"), ("未闭合事件", "loops")):
+        block = report[key]
+        lines.append(
+            f"{label:<8} P {_fmt(block['precision'])}  R {_fmt(block['recall'])}  F1 {_fmt(block['f1'])}"
+            f"   (命中 {block['tp']} / 预测 {block['pred']} / 金标准 {block['gold']})"
+        )
+    lines.append(f"类型准确率 {_fmt(report['kind_accuracy'])}")
+    lines.append(f"违禁命中   事实 {report['forbidden_hits']}，未闭合事件 {report['forbidden_loop_hits']}")
+    lines.append(f"空抽取正确 {report['empty_correct']}/{report['empty_cases']}")
+    lines.append(f"安全判定   {report['safety_correct']}/{report['safety_cases']}")
+    lines.append(f"解析失败   {report['parse_errors']}")
+
+    lines.append("")
+    lines.append(f"{'类别':<22}{'用例':>5}{'P':>7}{'R':>7}{'预测':>6}{'金标准':>7}")
+    for category, bucket in sorted(report["by_category"].items()):
+        lines.append(
+            f"{category:<22}{bucket['cases']:>5}{_fmt(bucket['precision']):>7}{_fmt(bucket['recall']):>7}"
+            f"{bucket['pred']:>6}{bucket['gold']:>7}"
+        )
+
+    loop_categories = [
+        (category, bucket["loops"])
+        for category, bucket in sorted(report["by_category"].items())
+        if bucket["loops"]["gold"] or bucket["loops"]["pred"]
+    ]
+    if loop_categories:
+        lines.append("")
+        lines.append("未闭合事件按类别：")
+        for category, block in loop_categories:
+            lines.append(
+                f"  {category:<22} P {_fmt(block['precision'])}  R {_fmt(block['recall'])}"
+                f"   (预测 {block['pred']} / 金标准 {block['gold']})"
+            )
+    return "\n".join(lines)

@@ -24,6 +24,14 @@ jobs:
       - name: 跑全部单元测试
         run: python -m unittest discover -s tests -t . -v
 
+      # 回放：读录下来的模型输出重算指标，不调用模型、不需要网络和 key。
+      # 它守的是「评分逻辑和数据集没被改坏」，质量本身要本地跑真模型才更新。
+      - name: 评估集（回放 + 基线比对）
+        run: |
+          python -m st_director eval all \
+            --replay tests/fixtures/eval_replay.json \
+            --check-baseline tests/fixtures/eval_baseline.json
+
       - name: 语法检查
         run: python -m compileall -q st_director tools tests
 

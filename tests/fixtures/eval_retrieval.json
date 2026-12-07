@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "note": "检索评估：固定 now 和记忆内容，指标完全确定。expect 里的关键词必须出现在最终注入文本里。",
+  "now": "2026-12-07T00:00:00Z",
+  "params": {"core_facts": 3, "top_k": 5, "open_loops": 3, "half_life_days": 30.0, "min_score": 0.15, "max_chars": 600},
+  "memory": {
+    "facts": [
+      {"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师", "confidence": 0.9, "days_ago": 30},
+      {"kind": "user_preference", "subject": "用户", "predicate": "喜欢", "object": "手冲咖啡", "statement": "用户喜欢手冲咖啡", "confidence": 0.9, "days_ago": 3},
+      {"kind": "user_fact", "subject": "用户", "predicate": "所在城市", "object": "杭州", "statement": "用户住在杭州", "confidence": 0.9, "days_ago": 60},
+      {"kind": "user_preference", "subject": "用户", "predicate": "讨厌", "object": "香菜", "statement": "用户讨厌香菜", "confidence": 0.8, "days_ago": 10},
+      {"kind": "in_fiction", "subject": "角色", "predicate": "名字", "object": "林夏", "statement": "角色名字是林夏", "confidence": 0.8, "days_ago": 1}
+    ],
+    "episodes": [
+      {"summary": "用户说面试很紧张", "valence": -0.8, "days_ago": 2},
+      {"summary": "用户说今天加班到十点", "valence": -0.4, "days_ago": 5},
+      {"summary": "用户说周末去爬山了", "valence": 0.6, "days_ago": 7}
+    ],
+    "open_loops": [
+      {"subject": "用户", "intent": "周五面试", "due": "2026-12-12", "days_ago": 2},
+      {"subject": "用户", "intent": "下周三交报告", "due": "2026-12-10", "days_ago": 1}
+    ]
+  },
+  "queries": [
+    {"id": "q01", "query": "我周五面试好紧张啊", "expect": ["面试", "紧张"]},
+    {"id": "q02", "query": "今天想喝点咖啡", "expect": ["咖啡"]},
+    {"id": "q03", "query": "你还记得我是做什么的吗", "expect": ["插画师"]},
+    {"id": "q04", "query": "今天加班好累", "expect": ["加班"]},
+    {"id": "q05", "query": "周末去哪玩", "expect": ["爬山"]},
+    {"id": "q06", "query": "我讨厌吃什么来着", "expect": ["香菜"]},
+    {"id": "q07", "query": "你叫什么名字", "expect": ["林夏"]}
+  ]
+}

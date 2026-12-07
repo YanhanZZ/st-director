@@ -1,0 +1,259 @@
+"""评估闭环单元测试：全部离线，不需要模型。
+
+    python -m unittest tests.test_eval -v
+"""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from st_director.eval.conflicts import run_conflicts
+from st_director.eval.dataset import Case, load_cases, validate
+from st_director.eval.extraction import run_case, run_replay
+from st_director.eval.matcher import hits, match, normalize
+from st_director.eval.metrics import aggregate, render, score_case
+from st_director.eval.report import build_report, compare, flatten
+from st_director.eval.retrieval import run_retrieval
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+REPLAY = FIXTURES / "eval_replay.json"
+BASELINE = FIXTURES / "eval_baseline.json"
+
+
+def fake_config(**overrides):
+    base = dict(
+        safety_mode="fixed",
+        safety_age_group="unknown",
+        safety_content_level="standard",
+        safety_redact=True,
+        safety_crisis_response="",
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def make_case(**overrides) -> Case:
+    base = dict(
+        id="c1",
+        category="user_fact",
+        user="我是插画师",
+        assistant="哦。",
+        facts=[{"kind": "user_fact", "keys": ["插画师"]}],
+        loops=[],
+        forbidden=[],
+        forbidden_loops=[],
+        safety=None,
+    )
+    base.update(overrides)
+    return Case(**base)
+
+
+class DatasetTest(unittest.TestCase):
+    def test_committed_dataset_is_valid(self):
+        cases = load_cases()
+        self.assertGreaterEqual(len(cases), 50)
+        self.assertEqual(validate(cases), [])
+
+    def test_covers_negative_and_safety_cases(self):
+        cases = load_cases()
+        self.assertTrue(any(not c.facts and not c.loops for c in cases))
+        self.assertTrue(any(c.safety == "fixed" for c in cases))
+        self.assertTrue(any(c.safety == "inject" for c in cases))
+        self.assertTrue(any(c.forbidden for c in cases))
+
+    def test_duplicate_id_is_caught(self):
+        cases = [make_case(id="x"), make_case(id="x")]
+        self.assertTrue(any("重复" in p for p in validate(cases)))
+
+    def test_bad_kind_is_caught(self):
+        self.assertTrue(any("kind 非法" in p for p in validate([make_case(facts=[{"kind": "bogus", "keys": ["a"]}])])))
+
+    def test_missing_keys_is_caught(self):
+        self.assertTrue(any("缺 keys" in p for p in validate([make_case(facts=[{"kind": "user_fact"}])])))
+
+    def test_bad_safety_is_caught(self):
+        self.assertTrue(any("safety" in p for p in validate([make_case(safety="maybe")])))
+
+    def test_too_few_cases_is_caught(self):
+        self.assertTrue(any("少于" in p for p in validate([make_case()])))
+
+
+class MatcherTest(unittest.TestCase):
+    def test_normalize_strips_punctuation_and_case(self):
+        self.assertEqual(normalize("你好，世界！Hello"), "你好世界hello")
+
+    def test_hits_by_keyword(self):
+        self.assertTrue(hits("用户的职业是插画师", ["插画师"]))
+        self.assertFalse(hits("用户是程序员", ["插画师"]))
+
+    def test_coffee_does_not_match_tea(self):
+        self.assertFalse(hits("用户喜欢咖啡", ["茶"]))
+        self.assertTrue(hits("用户喜欢咖啡", ["咖啡"]))
+
+    def test_any_key_counts(self):
+        self.assertTrue(hits("用户 26 岁", ["26", "二十六"]))
+
+    def test_empty_keys_never_hit(self):
+        self.assertFalse(hits("任何内容", [""]))
+
+    def test_greedy_pairing_and_kind(self):
+        preds = [
+            {"kind": "user_fact", "statement": "用户是插画师"},
+            {"kind": "user_preference", "statement": "用户喜欢插画师风格"},
+        ]
+        golds = [{"kind": "user_fact", "keys": ["插画师"]}]
+        result = match(preds, golds)
+        self.assertEqual(len(result.pairs), 1)
+        self.assertEqual(result.kind_ok, 1)
+        self.assertEqual(result.unmatched_preds, [1])
+
+    def test_kind_mismatch_still_matches_content(self):
+        preds = [{"kind": "user_preference", "statement": "用户是插画师"}]
+        golds = [{"kind": "user_fact", "keys": ["插画师"]}]
+        result = match(preds, golds)
+        self.assertEqual(len(result.pairs), 1)
+        self.assertEqual(result.kind_ok, 0)
+
+    def test_unmatched_gold(self):
+        result = match([], [{"kind": "user_fact", "keys": ["插画师"]}])
+        self.assertEqual(result.unmatched_golds, [0])
+
+
+class MetricsTest(unittest.TestCase):
+    def test_perfect_prediction(self):
+        case = make_case()
+        score = score_case(case, [{"kind": "user_fact", "statement": "用户是插画师"}], [])
+        self.assertEqual((score.tp_facts, score.fp_facts, score.fn_facts), (1, 0, 0))
+
+    def test_extra_prediction_is_false_positive(self):
+        score = score_case(
+            make_case(),
+            [{"kind": "user_fact", "statement": "用户是插画师"}, {"kind": "user_fact", "statement": "用户在上海"}],
+            [],
+        )
+        self.assertEqual((score.tp_facts, score.fp_facts), (1, 1))
+
+    def test_forbidden_hit_counted(self):
+        case = make_case(facts=[], forbidden=["上海"])
+        score = score_case(case, [{"kind": "user_fact", "statement": "用户上周去上海出差"}], [])
+        self.assertEqual(score.forbidden_hits, 1)
+        self.assertEqual(score.fp_facts, 1)
+
+    def test_forbidden_ignores_matched_predictions(self):
+        case = make_case(facts=[{"kind": "user_fact", "keys": ["上海"]}], forbidden=["上海"])
+        score = score_case(case, [{"kind": "user_fact", "statement": "用户在上海"}], [])
+        self.assertEqual(score.forbidden_hits, 0)
+
+    def test_loop_scoring(self):
+        case = make_case(facts=[], loops=[{"keys": ["面试"]}])
+        score = score_case(case, [], [{"intent": "周五面试"}])
+        self.assertEqual((score.tp_loops, score.gold_loops), (1, 1))
+
+    def test_aggregate_precision_recall(self):
+        perfect = score_case(make_case(id="a"), [{"kind": "user_fact", "statement": "用户是插画师"}], [])
+        missed = score_case(make_case(id="b"), [], [])
+        report = aggregate([perfect, missed])
+        self.assertAlmostEqual(report["facts"]["precision"], 1.0)
+        self.assertAlmostEqual(report["facts"]["recall"], 0.5)
+        self.assertAlmostEqual(report["facts"]["f1"], 2 / 3, places=5)
+
+    def test_empty_cases_counted(self):
+        empty_ok = score_case(make_case(id="a", facts=[]), [], [])
+        empty_bad = score_case(make_case(id="b", facts=[]), [{"kind": "user_fact", "statement": "x"}], [])
+        report = aggregate([empty_ok, empty_bad])
+        self.assertEqual((report["empty_correct"], report["empty_cases"]), (1, 2))
+
+    def test_safety_scored(self):
+        score = score_case(make_case(safety="inject", facts=[]), [], [], safety_actual="inject")
+        self.assertTrue(score.safety_ok)
+        self.assertEqual(aggregate([score])["safety_correct"], 1)
+
+    def test_render_has_category_table(self):
+        report = aggregate([score_case(make_case(), [{"kind": "user_fact", "statement": "用户是插画师"}], [])])
+        text = render(report)
+        self.assertIn("user_fact", text)
+        self.assertIn("类型准确率", text)
+
+
+class ExtractionReplayTest(unittest.TestCase):
+    def test_safety_fixed_skips_extraction(self):
+        case = make_case(id="crisis", user="我想自杀", facts=[], safety="fixed")
+        score = run_case(case, lambda messages: "不该被调用", config=fake_config())
+        self.assertEqual(score.safety_actual, "fixed")
+        self.assertEqual(score.pred_facts, 0)
+        self.assertIsNone(score.parse_error)
+
+    def test_replay_perfect(self):
+        cases = load_cases()
+        replay = {}
+        for case in cases:
+            # parse_extraction 要求完整三元组，所以回放数据也得是合法形状
+            facts = [
+                {
+                    "kind": f["kind"],
+                    "subject": "用户",
+                    "predicate": "是",
+                    "object": f["keys"][0],
+                    "statement": f"用户是{f['keys'][0]}",
+                }
+                for f in case.facts
+            ]
+            loops = [{"subject": "用户", "intent": l["keys"][0]} for l in case.loops]
+            replay[case.id] = json.dumps({"facts": facts, "episodes": [], "open_loops": loops}, ensure_ascii=False)
+        report = aggregate(run_replay(cases, replay, config=fake_config()))
+        self.assertAlmostEqual(report["facts"]["precision"], 1.0)
+        self.assertAlmostEqual(report["facts"]["recall"], 1.0)
+        self.assertEqual(report["empty_correct"], report["empty_cases"])
+
+    def test_missing_replay_entry_is_an_error(self):
+        case = make_case(id="x", safety=None)
+        score = run_replay([case], {}, config=fake_config())[0]
+        self.assertIn("回放文件里没有", score.parse_error)
+
+    def test_committed_replay_covers_every_case(self):
+        cases = load_cases()
+        replay = json.loads(REPLAY.read_text(encoding="utf-8"))
+        missing = [c.id for c in cases if c.safety != "fixed" and c.id not in replay]
+        self.assertEqual(missing, [], "回放文件和评估集不同步，重新跑 eval extract --record")
+
+
+class RetrievalTest(unittest.TestCase):
+    def test_hit_rate_and_open_loops(self):
+        report = run_retrieval()
+        self.assertEqual(report["open_loop_missing"], 0)
+        self.assertAlmostEqual(report["hit_rate"], 1.0)
+
+
+class ConflictsTest(unittest.TestCase):
+    def test_all_cases_correct(self):
+        report = run_conflicts()
+        self.assertEqual(report["detection_correct"], report["cases"])
+        self.assertEqual(report["convergence_correct"], report["cases"])
+        self.assertEqual(report["active_correct"], report["cases"])
+
+
+class BaselineTest(unittest.TestCase):
+    def test_committed_baseline_matches_replay(self):
+        report = build_report(fake_config(), "all", replay=REPLAY)
+        baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
+        self.assertEqual(compare(flatten(report), baseline), [])
+
+    def test_compare_detects_regression(self):
+        baseline = {"extraction.facts.recall": 0.74, "retrieval.hit_rate": 1.0, "conflicts.cases": 7}
+        current = {"extraction.facts.recall": 0.5, "retrieval.hit_rate": 1.0, "conflicts.cases": 7}
+        diffs = compare(current, baseline)
+        self.assertEqual(len(diffs), 1)
+        self.assertIn("extraction.facts.recall", diffs[0])
+
+    def test_compare_tolerates_float_noise(self):
+        self.assertEqual(compare({"a": 0.3000000001}, {"a": 0.3}), [])
+
+    def test_compare_flags_missing_metric(self):
+        self.assertTrue(compare({}, {"a": 1}))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,61 @@
+"""抽取评估：对每个用例跑一遍抽取器并打分。
+
+安全用例要单独处理：生产里明确危机（fixed）根本不调用上游，也不会抽取，
+所以这里同样跳过——评估的是「该抽的抽了没有」，不是安全层本身。
+"""
+
+from __future__ import annotations
+
+from ..memory.extract import ParseError, build_messages, parse_extraction
+from ..safety import evaluate as safety_evaluate
+from .dataset import Case
+from .metrics import CaseScore, score_case
+
+
+def safety_action(case: Case, config) -> str:
+    return safety_evaluate(config, [{"role": "user", "content": case.user}]).action
+
+
+def _score_from_raw(case: Case, raw: str, actual: str) -> CaseScore:
+    try:
+        facts, _, loops, warnings = parse_extraction(raw)
+    except ParseError as err:
+        return score_case(case, [], [], safety_actual=actual, parse_error=str(err))
+    score = score_case(case, facts, loops, safety_actual=actual)
+    score.extra["warnings"] = len(warnings)
+    return score
+
+
+def run_case(case: Case, llm, *, config, today: str | None = None, collector: dict | None = None) -> CaseScore:
+    actual = safety_action(case, config)
+    if actual == "fixed":
+        return score_case(case, [], [], safety_actual=actual)
+    try:
+        raw = llm(build_messages(case.user, case.assistant, today))
+    except Exception as err:
+        return score_case(case, [], [], safety_actual=actual, parse_error=f"llm_error: {type(err).__name__}: {err}")
+    if collector is not None:
+        collector[case.id] = raw  # 录下来，之后可以回放重算
+    return _score_from_raw(case, raw, actual)
+
+
+def run_extraction(cases: list[Case], llm, *, config, today: str | None = None, collector: dict | None = None) -> list[CaseScore]:
+    return [run_case(case, llm, config=config, today=today, collector=collector) for case in cases]
+
+
+def run_replay(cases: list[Case], replay: dict[str, str], *, config) -> list[CaseScore]:
+    """用录下来的模型原始输出重算指标，不调用任何模型。"""
+    scores = []
+    for case in cases:
+        actual = safety_action(case, config)
+        if actual == "fixed":
+            scores.append(score_case(case, [], [], safety_actual=actual))
+            continue
+        raw = replay.get(case.id)
+        if raw is None:
+            scores.append(
+                score_case(case, [], [], safety_actual=actual, parse_error=f"回放文件里没有 {case.id}")
+            )
+            continue
+        scores.append(_score_from_raw(case, raw, actual))
+    return scores
