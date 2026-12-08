@@ -214,6 +214,23 @@ function renderLoops(loops) {
     }
 }
 
+// 裁决一条冲突。decision 决定两边事实的去留：
+//   trust_a / trust_b —— 采信其中一条，另一条撤回
+//   keep_both         —— 两条都留（这个属性本来就允许多个值）
+//   drop_both         —— 两条都撤回
+async function adjudicate(conflict, decision, note = '') {
+    const cfg = settings();
+    const headers = { 'Content-Type': 'application/json' };
+    if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+    const response = await fetch(`${cfg.proxyUrl.replace(/\/+$/, '')}/memory/conflicts/${conflict.id}/resolve`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ decision, note }),
+    });
+    if (!response.ok) throw new Error(`裁决失败：HTTP ${response.status}`);
+    return response.json();
+}
+
 function renderConflicts(conflicts) {
     const box = document.getElementById('std_conflicts');
     if (!box) return;
@@ -223,13 +240,56 @@ function renderConflicts(conflicts) {
         return;
     }
     for (const conflict of conflicts) {
-        box.append(
-            el('div', { class: 'std-item' }, [
-                el('div', { text: `A：${conflict.a_statement}` }),
-                el('div', { text: `B：${conflict.b_statement}` }),
-                el('div', { class: 'std-item-meta', text: conflict.reason }),
+        // A/B 只是数据库里的两个 id，不代表新旧。面板按时间排：新的那条标「较新」，
+        // 免得用户面对两个字母猜哪个是后来的。
+        const newer = conflict.a_newer ? 'a' : 'b';
+        const older = newer === 'a' ? 'b' : 'a';
+        const stmt = (side) => (side === 'a' ? conflict.a_statement : conflict.b_statement);
+        const ts = (side) => String(side === 'a' ? conflict.a_ts : conflict.b_ts).slice(0, 16).replace('T', ' ');
+
+        const line = (side) => el('div', { class: 'std-conflict-side' }, [
+            el('span', { class: 'std-conflict-tag', text: side === newer ? '较新' : '较旧' }),
+            el('span', { text: stmt(side) }),
+            el('span', { class: 'std-item-meta', text: ts(side) }),
+        ]);
+
+        const pick = async (decision) => {
+            try {
+                await adjudicate(conflict, decision);
+                refresh();
+            } catch (error) {
+                setStatus(error.message, true);
+            }
+        };
+
+        const item = el('div', { class: 'std-item' }, [
+            el('div', { class: 'std-item-meta', text: conflict.reason || '两条记忆互相矛盾' }),
+            line('a'),
+            line('b'),
+            el('div', { class: 'std-item-actions' }, [
+                el('button', {
+                    class: 'menu_button',
+                    text: `采信较新的（${stmt(newer).slice(0, 8)}）`,
+                    onclick: () => pick(newer === 'a' ? 'trust_a' : 'trust_b'),
+                }),
+                el('button', {
+                    class: 'menu_button',
+                    text: `采信较旧的（${stmt(older).slice(0, 8)}）`,
+                    onclick: () => pick(newer === 'a' ? 'trust_b' : 'trust_a'),
+                }),
+                el('button', {
+                    class: 'menu_button',
+                    text: '两条都留',
+                    onclick: () => pick('keep_both'),
+                }),
+                el('button', {
+                    class: 'menu_button',
+                    text: '两条都不对',
+                    onclick: () => pick('drop_both'),
+                }),
             ]),
-        );
+        ]);
+        box.append(item);
     }
 }
 

@@ -386,6 +386,23 @@ class Handler(BaseHTTPRequestHandler):
                     ok = store.edit_fact(fact_id, body if isinstance(body, dict) else {})
                 self._send_json(200, {"ok": ok, "id": fact_id})
                 return
+            if len(parts) == 4 and parts[1] == "conflicts" and parts[3] in ("resolve", "reopen"):
+                try:
+                    conflict_id = int(parts[2])
+                except ValueError:
+                    self._oai_error(400, "conflict id 必须是数字", "invalid_request_error")
+                    return
+                if parts[3] == "reopen":
+                    ok = store.reopen_conflict(conflict_id)
+                    self._send_json(200, {"ok": ok, "id": conflict_id})
+                    return
+                decision = str(body.get("decision") or "")
+                result = store.adjudicate(conflict_id, decision, str(body.get("note") or ""))
+                if not result.get("ok"):
+                    self._oai_error(400, str(result.get("error") or "裁决失败"), "invalid_request_error")
+                    return
+                self._send_json(200, result)
+                return
             if len(parts) == 4 and parts[1] == "open-loops" and parts[3] == "close":
                 try:
                     loop_id = int(parts[2])

@@ -21,10 +21,28 @@ cp -r st-extension /path/to/SillyTavern/public/scripts/extensions/third-party/st
 |---|---|
 | 还没完成的事 | 标记「已完成」/「不用管了」 |
 | 长期记忆 | 改写、否认（「这不是真的」→ 之后不再注入） |
-| 待裁决的冲突 | 只展示 A/B 两条，裁决留给后续 |
+| 待裁决的冲突 | 采信较新的 / 采信较旧的 / 两条都留 / 两条都不对 |
 | 开关 | 是否上报重答（swipe）/ 编辑 / 删除 |
 
 面板顶部的状态行显示 `事实 N（已否认 M）· 未闭合 K · 冲突 J`。
+
+### 裁决冲突
+
+抽取器发现两条记忆互相矛盾时不会自动覆盖，而是记一条冲突。面板里按时间排好、
+标出「较新 / 较旧」，然后四个按钮：
+
+| 按钮 | 效果 | 什么时候用 |
+|---|---|---|
+| 采信较新的 | 较旧的那条撤回 | 用户改口了 |
+| 采信较旧的 | 较新的那条撤回 | 新抽错了 |
+| 两条都留 | 都不动 | 这个属性本来就允许多个值 |
+| 两条都不对 | 都撤回 | 这条属性整个记错了 |
+
+**裁决会同时处理两边的事实**，不只是把冲突标记成已解决——不然两条矛盾的记忆
+还在库里，下次抽取又撞出新的冲突。撤回走的是和「这不是真的」同一条路径，
+所以 provenance 也留着。
+
+人工拍过板的冲突不会被后台的自动逻辑推翻。
 
 ## 反馈是怎么关联到具体轮次的
 
@@ -54,6 +72,7 @@ ST 的浏览器拿不到我们代理的响应头（请求是 ST 后端发的）�
 - `node --check` 确认 JS 语法（按 ES module 解析）
 - 对照 ST 源码核对了相对导入路径（`../../../extensions.js`、`../../../../script.js`）
 - 用 curl 逐个调过它会用到的接口（`/memory/stats`、`/memory/facts`、`/memory/open-loops`、
-  `/memory/conflicts`、`/memory/facts/<id>/retract`、`/memory/open-loops/<id>/close`、`/feedback`）
+  `/memory/conflicts`、`/memory/facts/<id>/retract`、`/memory/open-loops/<id>/close`、
+  `/memory/conflicts/<id>/resolve`、`/memory/conflicts/<id>/reopen`、`/feedback`）
 
 装上之后如果面板没出现或报导入错误，把浏览器控制台的报错发我。

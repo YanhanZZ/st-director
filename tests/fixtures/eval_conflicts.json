@@ -89,6 +89,50 @@
       ],
       "expect_unresolved_mid": 0,
       "expect_unresolved_after": 1
+    },
+    {
+      "id": "conf_10",
+      "desc": "采信较新的一条：旧的撤回，冲突收敛",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员", "statement": "用户是程序员"}],
+      "expect_conflicts": 1,
+      "action": {"type": "adjudicate", "id": 1, "decision": "trust_b", "note": "用户说改行了"},
+      "expect_decision": "trust_b",
+      "expect_unresolved_after": 0,
+      "expect_active_after": ["程序员"]
+    },
+    {
+      "id": "conf_11",
+      "desc": "采信较旧的一条：新的撤回",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员", "statement": "用户是程序员"}],
+      "expect_conflicts": 1,
+      "action": {"type": "adjudicate", "id": 1, "decision": "trust_a", "note": "新抽错了"},
+      "expect_decision": "trust_a",
+      "expect_unresolved_after": 0,
+      "expect_active_after": ["插画师"]
+    },
+    {
+      "id": "conf_12",
+      "desc": "两条都留：属性本来就允许多个值",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员", "statement": "用户是程序员"}],
+      "expect_conflicts": 1,
+      "action": {"type": "adjudicate", "id": 1, "decision": "keep_both", "note": "两个职业都有"},
+      "expect_decision": "keep_both",
+      "expect_unresolved_after": 0,
+      "expect_active_after": ["程序员", "插画师"]
+    },
+    {
+      "id": "conf_13",
+      "desc": "两条都不对：整个属性撤回",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员", "statement": "用户是程序员"}],
+      "expect_conflicts": 1,
+      "action": {"type": "adjudicate", "id": 1, "decision": "drop_both", "note": "这条属性记错了"},
+      "expect_decision": "drop_both",
+      "expect_unresolved_after": 0,
+      "expect_active_after": []
     }
   ]
 }
