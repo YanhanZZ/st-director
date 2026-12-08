@@ -21,6 +21,11 @@ def guard_flags(config) -> dict:
         "example_leak": getattr(config, "memory_guard_example_leak", True),
         "speech_act": getattr(config, "memory_guard_speech_act", True),
         "subject": getattr(config, "memory_guard_subject", True),
+        "predicate_guard": getattr(config, "memory_guard_predicate", True),
+        "due_guard": getattr(config, "memory_guard_due", True),
+        "object_guard": getattr(config, "memory_guard_object", True),
+        "habit_guard": getattr(config, "memory_guard_habit", True),
+        "kind_repair": getattr(config, "memory_guard_kind_repair", True),
     }
 from .store import MemoryStore
 

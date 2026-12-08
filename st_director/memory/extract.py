@@ -33,6 +33,13 @@ kind 只能是这五个之一：
 怎么选 kind：职业 / 年龄 / 城市 / 家人 / 做过的事 → user_fact；喜欢 / 讨厌 / 习惯 → user_preference；
 「我们设定…」「我是骑士」「你叫…」这类剧情设定 → in_fiction。
 
+**偏好怎么写**：用户夸或贬某个事物（明星、歌、电影、菜、店都行），一律 user_preference，
+谓词写「喜欢」或「讨厌」，object 写被评价的那个事物本身。
+「我超级喜欢周迅」→ {"kind":"user_preference","predicate":"喜欢","object":"周迅"}；
+「黄晓明的演技真的很棒」→ {"kind":"user_preference","predicate":"喜欢","object":"黄晓明"}。
+不要写「说话者」「陈述」「评价」这种谓词——那描述的是「用户说了话」，不是用户的偏好。
+
+
 valence 是 -1 到 1 的情绪倾向，判断不了就填 0。
 
 例子 1（用户说了将来的事）：
@@ -48,6 +55,7 @@ valence 是 -1 到 1 的情绪倾向，判断不了就填 0。
 助手：手冲咖啡很香。
 输出：
 {"facts":[{"kind":"user_preference","subject":"用户","predicate":"喜欢","object":"手冲咖啡","statement":"用户喜欢手冲咖啡","confidence":0.9}],"episodes":[],"open_loops":[]}
+
 
 规则：
 1. 事实只能来自**用户说的话**。助手回复只用来理解上下文，不能当作事实来源；助手自己编的内容不算。
@@ -67,6 +75,17 @@ TRANSIENT_PREDICATES = {
     "这周", "本周", "上周", "今晚", "今天早上", "这几天", "这阵子", "临时",
     "状态", "心情", "情绪", "身体状态", "精神状态", "当下状态",
 }
+# 「正在 + 动作」和「在 + 动作」是当下在做的事，不是长期事实
+# （实测：`正在播放 / 音乐『伯牙绝弦』`、`在看 / 电影`）
+ACTION_PREDICATES = {
+    "播放", "正在播放", "在看", "在听", "在玩", "在吃", "在喝", "在睡", "在等", "在忙",
+    "正在看", "正在听", "正在玩", "正在吃", "正在喝", "正在睡", "正在等", "正在忙",
+}
+ACTION_PREDICATE_PREFIXES = ("正在", "播放")
+
+# object 是状态形容词（「比较忙」「很开心」）→ 当下状态，不是长期事实
+STATE_OBJECT_MARKERS = ("忙", "累", "困", "饿", "烦", "紧张", "轻松", "闲", "开心", "难过", "委屈", "无聊")
+
 # object 以这些词开头 → 同样是「今天/最近怎么样」
 TRANSIENT_OBJECT_PREFIXES = (
     "今天", "昨天", "刚才", "刚刚", "现在", "此刻", "目前", "最近", "近期", "这周", "本周",
@@ -78,10 +97,24 @@ AI_IDENTITY_MARKERS = (
 )
 
 
-def _is_transient(predicate: str, obj: str) -> bool:
+def _is_transient(predicate: str, obj: str, kind: str = "user_fact") -> bool:
+    """这条事实是不是「当下才成立」的状态。
+
+    「正在 + 动作」和状态形容词只对用户事实（user_fact / user_preference）生效：
+    戏内的「我正在调查一起失踪案」是剧情设定，不是用户的瞬时状态。
+    """
     if predicate in TRANSIENT_PREDICATES:
         return True
-    return any(obj.startswith(prefix) for prefix in TRANSIENT_OBJECT_PREFIXES)
+    if any(obj.startswith(prefix) for prefix in TRANSIENT_OBJECT_PREFIXES):
+        return True
+    if kind not in ("user_fact", "user_preference"):
+        return False
+    if predicate in ACTION_PREDICATES:
+        return True
+    if any(predicate.startswith(prefix) for prefix in ACTION_PREDICATE_PREFIXES):
+        return True
+    # 「最近工作比较忙」→ 工作/比较忙：谓词不是时间词，但取值是状态形容词
+    return any(marker in obj for marker in STATE_OBJECT_MARKERS) and len(obj) <= 6
 
 
 def _is_ai_identity(subject: str, predicate: str, obj: str) -> bool:
@@ -306,7 +339,7 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], lis
         if _is_ai_identity(fact["subject"], fact["predicate"], fact["object"]):
             warnings.append(f"facts[{index}] 是对助手的身份猜测，不是用户事实，已丢弃：{fact['statement']}")
             continue
-        if _is_transient(fact["predicate"], fact["object"]):
+        if _is_transient(fact["predicate"], fact["object"], fact["kind"]):
             warnings.append(f"facts[{index}] 是瞬时状态，降级为 episode：{fact['statement']}")
             downgraded.append(
                 {"summary": fact["statement"], "actors": [fact["subject"]], "valence": 0.0}

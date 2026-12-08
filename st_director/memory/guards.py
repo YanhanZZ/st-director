@@ -6,7 +6,15 @@
 
 三条护栏，都是外部数据集（DuRecDial）暴露出来的：
 
-1. **可追溯（grounding）**：事实必须在这句话里留下内容痕迹；待办事件的意图必须**基本**
+0. **kind 修复**：谓词是「喜欢 / 最爱吃 / 讨厌 / 佩服」这类偏好词而 kind 写成 `user_fact` 时，
+   改回 `user_preference`——内容是对的，只是标错了类型（实测外部集类型准确率 0.73 → 0.82）。
+1. **取值要能用**：object 是问句残片（「了解下这部电影是什么类型的啊？」）、
+   指代（「这首歌」）或泛指类别词（「明星」）时，写不出区分性内容，丢弃。
+2. **谓词要短**：超过 6 个字基本是把整句话塞进了谓词（`说一下郭富城的信息`）。
+2. **习惯不是待办**：意图里带「喜欢 / 每天 / 每周 / 平时」这类词的是习惯，
+   不需要到点主动问（「周末喜欢爬山」）。
+3. **日期要有依据**：待办事件带了 `due`，原文里却没有任何时间线索，这个日期就是编的。
+3. **可追溯（grounding）**：事实必须在这句话里留下内容痕迹；待办事件的意图必须**基本**
    出现在这句话里。抓的是「照抄提示词里的例子」——无关轮次凭空多出一条
    `周五面试 due=2026-12-12`。事实用宽松的痕迹检查（严格版会误杀同义词和类别词），
    待办用严格的二元组重合（意图通常就是原话里的词）。
@@ -35,6 +43,61 @@ SPEECH_ACT_PREDICATES = {
 EXAMPLE_TOKENS = ("插画师", "手冲咖啡", "周五面试", "加班", "报告", "面试")
 
 FIRST_PERSON = ("我", "咱", "俺", "本人", "自己", "在下")
+
+# 原文里有这些词，说明说的是**习惯**（「周末喜欢爬山」「每天坐地铁上班」），
+# 不是「将来要做的一件事」——习惯不需要到点主动问
+HABIT_MARKERS = ("喜欢", "习惯", "平时", "每天", "每周", "通常", "一般")
+# 有这些词说明是承诺 / 计划，习惯词就不算数（「我每周三要去看牙医」是待办）
+COMMITMENT_MARKERS = ("要", "准备", "打算", "计划", "约", "需要", "必须", "得", "要去", "得去")
+
+# 谓词是这些词，说明这条其实是偏好；模型常把它标成 user_fact（实测 4 例）
+PREFERENCE_PREDICATES = (
+    "喜欢", "最喜欢", "爱", "爱看", "爱吃", "爱喝", "爱玩", "讨厌", "最讨厌", "不喜欢",
+    "感兴趣", "不感兴趣", "佩服", "崇拜", "欣赏", "偏好", "钟意", "迷",
+)
+
+# 谓词描述的是「某个实体的属性」；没有第一人称时，多半说的是第三方
+# （「对啊，沉默而低调」→ 说话方式/沉默而低调）
+THIRD_PARTY_ATTRIBUTE_PREDICATES = (
+    "说话方式", "言论", "风格", "演技", "唱功", "表现", "成绩", "性格", "长相", "实力",
+)
+
+# object 超过这个长度，基本是一整句话而不是一个取值
+MAX_OBJECT_CHARS = 16
+
+# object 里出现这些词，说明塞进来的是一句问话或半句话，不是可长期保存的取值
+QUESTION_FRAGMENT_MARKERS = ("什么", "怎么", "多少", "如何", "吗", "呢", "啊", "吧", "?", "？")
+
+# object 是指代词或泛指的类别词：写不出区分性内容，也没法长期保存
+# （「对这首歌不感兴趣」→ 讨厌/这首歌；「他可是我最喜欢的明星」→ 喜欢/明星）
+DEICTIC_OBJECT_PREFIXES = ("这首", "这个", "那首", "那个", "这家", "那家", "他", "她", "它")
+GENERIC_OBJECTS = {
+    "明星", "歌", "歌曲", "音乐", "电影", "剧", "电视剧", "菜", "店", "餐厅", "节目",
+    "演员", "歌手", "导演", "书", "游戏", "东西", "这个", "那个",
+}
+
+# 谓词超过这个长度，基本就是把整句话塞进了谓词
+# （实测：`说一下郭富城的信息`、`对这首歌不感兴趣`、`养了一只猫` 这种）
+MAX_PREDICATE_CHARS = 6
+
+# 原文里出现这些词，才说明用户真的说了**具体**时间；否则 open_loop 里的 due 是编的。
+# 「以后 / 最近 / 改天」这种模糊说法不算——实测模型会把「我以后看谢霆锋的电影」
+# 配上 due=今天，这种日期不能用（会变成到点主动问一件根本没定时间的事）。
+SPECIFIC_DATE_MARKERS = (
+    "今天", "明天", "后天", "大后天", "今晚", "今早", "昨天", "前天",
+    "这周", "本周", "下周", "上周", "这周末", "周末", "月底", "月初", "年底",
+    "下个月", "这个月", "上个月", "今年", "明年",
+    "周一", "周二", "周三", "周四", "周五", "周六", "周日", "周天",
+    "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日", "星期天",
+)
+
+
+def has_specific_date_marker(text: str) -> bool:
+    """这句话里有没有具体时间线索。数字 + 月/日/号/周 也算（「12 号」「3 月」）。"""
+    compact = str(text or "")
+    if any(marker in compact for marker in SPECIFIC_DATE_MARKERS):
+        return True
+    return bool(re.search(r"\d+\s*(月|日|号|周|星期)", compact))
 THIRD_PARTY_PRONOUNS = ("他", "她", "它", "他们", "她们", "这位", "对方", "那个人")
 
 _PUNCT = re.compile(r"[\s，。！？、；：,.!?;:()（）《》【】\"'“”‘’…—·\-]+")
@@ -119,6 +182,21 @@ def _third_party_context(user_text: str, obj: str, *, window: int = 4) -> bool:
     return any(pronoun in before for pronoun in THIRD_PARTY_PRONOUNS)
 
 
+def object_is_unusable(obj: str) -> str | None:
+    """object 是不是「没法当长期事实的取值」。返回原因；可用返回 None。"""
+    value = normalize(obj)
+    if not value:
+        return "取值为空"
+    if any(marker in str(obj or "") for marker in QUESTION_FRAGMENT_MARKERS):
+        return "取值是一句问话或半句话"
+    if value in GENERIC_OBJECTS:
+        return "取值是泛指的类别词，写不出区分性内容"
+    for prefix in DEICTIC_OBJECT_PREFIXES:
+        if value.startswith(normalize(prefix)):
+            return f"取值是指代（{prefix}…），这一轮里点不出名字"
+    return None
+
+
 def _leaks_example(fact: dict, user_text: str) -> str | None:
     """这条事实是不是把提示词例子里的内容搬过来了。返回命中的例子词。"""
     haystack = normalize(user_text)
@@ -140,6 +218,11 @@ def apply_guards(
     example_leak: bool = True,
     speech_act: bool = True,
     subject: bool = True,
+    predicate_guard: bool = True,
+    due_guard: bool = True,
+    object_guard: bool = True,
+    habit_guard: bool = True,
+    kind_repair: bool = True,
 ) -> tuple[list[dict], list[dict], list[str]]:
     """返回 (保留的 facts, 保留的 loops, 告警)。不修改传入的对象。
 
@@ -165,6 +248,20 @@ def apply_guards(
             warnings.append(f"facts[{index}] 谓词是言语行为（{predicate}），不是用户事实，已丢弃")
             continue
 
+        # 只管用户事实：戏内设定（in_fiction / world_fact）本来就允许指代和泛指
+        if object_guard and kind in ("user_fact", "user_preference"):
+            reason = object_is_unusable(obj)
+            if reason:
+                warnings.append(f"facts[{index}] {reason}，已丢弃：{obj}")
+                continue
+
+        if predicate_guard and len(normalize(predicate)) > MAX_PREDICATE_CHARS:
+            warnings.append(
+                f"facts[{index}] 谓词「{predicate}」太长（>{MAX_PREDICATE_CHARS} 字），"
+                "像是把整句话塞进了谓词，已丢弃"
+            )
+            continue
+
         if example_leak:
             leaked = _leaks_example(fact, user_text)
             if leaked:
@@ -175,7 +272,31 @@ def apply_guards(
             warnings.append(f"facts[{index}] 在这句话里找不到任何内容痕迹，已丢弃：{obj}")
             continue
 
+        if object_guard and kind in ("user_fact", "user_preference"):
+            reason = object_is_unusable(obj)
+            if reason:
+                warnings.append(f"facts[{index}] {reason}，已丢弃：{obj}")
+                continue
+            if len(normalize(obj)) > MAX_OBJECT_CHARS:
+                warnings.append(f"facts[{index}] 取值「{obj[:20]}…」是一整句话而不是取值，已丢弃")
+                continue
+
+        # 确定性修复：内容是偏好、kind 却写成 user_fact（实测 4 例，类型准确率 0.73 -> 0.82）
+        if kind_repair and kind == "user_fact" and normalize(predicate) in {
+            normalize(p) for p in PREFERENCE_PREDICATES
+        }:
+            warnings.append(f"facts[{index}] 谓词「{predicate}」是偏好，kind 从 user_fact 改成 user_preference")
+            fact = {**fact, "kind": "user_preference"}
+            kind = "user_preference"
+
         if subject and kind in ("user_fact", "user_preference"):
+            if not has_first_person and normalize(predicate) in {
+                normalize(p) for p in THIRD_PARTY_ATTRIBUTE_PREDICATES
+            }:
+                warnings.append(
+                    f"facts[{index}] 谓词「{predicate}」描述的是实体属性，且没有第一人称，疑似第三方信息，已丢弃"
+                )
+                continue
             # 两个条件必须同时成立。只看「没有第一人称」会误杀
             # 「上周的面试已经结束了」「你不能用中文回复吗」这种中文里省掉主语的句子；
             # 只看「取值前有第三人称代词」会误杀「我和我妈一起住，她退休了」。
@@ -203,6 +324,21 @@ def apply_guards(
         if grounding and grounding_loops and not grounded(intent, user_text):
             warnings.append(f"open_loops[{index}] 意图「{intent}」在这句话里找不到依据，已丢弃")
             continue
+        if habit_guard:
+            text = str(user_text or "")
+            habitual = any(marker in text or marker in intent for marker in HABIT_MARKERS)
+            committed = any(marker in text for marker in COMMITMENT_MARKERS)
+            if habitual and not committed:
+                warnings.append(f"open_loops[{index}] 原文说的是习惯而不是待办，已丢弃：{intent}")
+                continue
+
+        if due_guard and loop.get("due") and not has_specific_date_marker(user_text):
+            # 日期是编的，但「以后要做这件事」本身可能成立——所以只把日期置空，不丢整条。
+            # 置空之后主动行为不会为它触发（没有 due 就不定时）。
+            warnings.append(
+                f"open_loops[{index}] 原文没有具体时间线索，due={loop['due']} 是编的，已置空：{intent}"
+            )
+            loop = {**loop, "due": None}
         kept_loops.append(loop)
 
     return kept_facts, kept_loops, warnings

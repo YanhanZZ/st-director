@@ -107,6 +107,11 @@ class Config:
     memory_guard_example_leak: bool
     memory_guard_speech_act: bool
     memory_guard_subject: bool
+    memory_guard_predicate: bool
+    memory_guard_due: bool
+    memory_guard_object: bool
+    memory_guard_habit: bool
+    memory_guard_kind_repair: bool
     relationship_enabled: bool
     relationship_inject: bool
     relationship_max_chars: int
@@ -158,6 +163,11 @@ class Config:
             "memory_poll_seconds": self.memory_poll_seconds,
             "memory_guard_grounding": self.memory_guard_grounding,
             "memory_guard_grounding_facts": self.memory_guard_grounding_facts,
+            "memory_guard_predicate": self.memory_guard_predicate,
+            "memory_guard_due": self.memory_guard_due,
+            "memory_guard_object": self.memory_guard_object,
+            "memory_guard_habit": self.memory_guard_habit,
+            "memory_guard_kind_repair": self.memory_guard_kind_repair,
             "memory_guard_grounding_loops": self.memory_guard_grounding_loops,
             "memory_guard_example_leak": self.memory_guard_example_leak,
             "memory_guard_speech_act": self.memory_guard_speech_act,
@@ -224,6 +234,11 @@ def load_config() -> Config:
         memory_guard_example_leak=_bool(env.get("MEMORY_GUARD_EXAMPLE_LEAK"), True),
         memory_guard_speech_act=_bool(env.get("MEMORY_GUARD_SPEECH_ACT"), True),
         memory_guard_subject=_bool(env.get("MEMORY_GUARD_SUBJECT"), True),
+        memory_guard_predicate=_bool(env.get("MEMORY_GUARD_PREDICATE"), True),
+        memory_guard_due=_bool(env.get("MEMORY_GUARD_DUE"), True),
+        memory_guard_object=_bool(env.get("MEMORY_GUARD_OBJECT"), True),
+        memory_guard_habit=_bool(env.get("MEMORY_GUARD_HABIT"), True),
+        memory_guard_kind_repair=_bool(env.get("MEMORY_GUARD_KIND_REPAIR"), True),
         relationship_enabled=_bool(env.get("RELATIONSHIP_ENABLED"), True),
         relationship_inject=_bool(env.get("RELATIONSHIP_INJECT"), True),
         relationship_max_chars=_num(env.get("RELATIONSHIP_MAX_CHARS"), 220),

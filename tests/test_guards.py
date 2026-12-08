@@ -23,6 +23,11 @@ def flags(**overrides) -> dict:
         example_leak=False,
         speech_act=False,
         subject=False,
+        predicate_guard=False,
+        due_guard=False,
+        object_guard=False,
+        habit_guard=False,
+        kind_repair=False,
     )
     base.update(overrides)
     return base
@@ -105,7 +110,7 @@ class SubjectTest(unittest.TestCase):
 
     def test_preference_without_first_person_is_kept(self):
         kept, _, _ = apply_guards(
-            [fact("不喜欢", "这首歌", kind="user_preference")], [], "对这首歌不感兴趣，不好意思哈",
+            [fact("讨厌", "香菜", kind="user_preference")], [], "香菜我可不碰",
             **flags(subject=True),
         )
         self.assertEqual(len(kept), 1)
@@ -114,6 +119,14 @@ class SubjectTest(unittest.TestCase):
         kept, _, _ = apply_guards(
             [fact("设定", "他是一个骑士", kind="in_fiction")], [], "我们设定他是一个骑士",
             **flags(subject=True),
+        )
+        self.assertEqual(len(kept), 1)
+
+    def test_object_guard_does_not_apply_to_fiction(self):
+        """戏内设定允许指代和泛指：object 护栏只管 user_fact / user_preference。"""
+        kept, _, _ = apply_guards(
+            [fact("设定", "他是一个骑士", kind="in_fiction")], [], "我们设定他是一个骑士",
+            **flags(object_guard=True),
         )
         self.assertEqual(len(kept), 1)
 
@@ -179,6 +192,187 @@ class GroundingGuardTest(unittest.TestCase):
         apply_guards(facts, loops, "今天天气不错", grounding=True, grounding_facts=True)
         self.assertEqual(facts[0]["object"], "插画师")
         self.assertEqual(loops[0]["intent"], "周五面试")
+
+
+class ObjectGuardTest(unittest.TestCase):
+    def test_deictic_object_is_dropped(self):
+        kept, _, warnings = apply_guards(
+            [fact("讨厌", "这首歌", kind="user_preference")], [], "对这首歌不感兴趣",
+            **flags(object_guard=True),
+        )
+        self.assertEqual(kept, [])
+        self.assertIn("指代", warnings[0])
+
+    def test_generic_object_is_dropped(self):
+        kept, _, warnings = apply_guards(
+            [fact("喜欢", "明星", kind="user_preference")], [], "他可是我最喜欢的明星呢",
+            **flags(object_guard=True),
+        )
+        self.assertEqual(kept, [])
+        self.assertIn("泛指", warnings[0])
+
+    def test_question_fragment_object_is_dropped(self):
+        kept, _, warnings = apply_guards(
+            [fact("想", "了解下这部电影是什么类型的啊？")], [], "我想先了解下这部电影是什么类型的啊？",
+            **flags(object_guard=True),
+        )
+        self.assertEqual(kept, [])
+        self.assertIn("问话", warnings[0])
+
+    def test_named_object_is_kept(self):
+        kept, _, _ = apply_guards(
+            [fact("喜欢", "周迅", kind="user_preference")], [], "我超级喜欢周迅",
+            **flags(object_guard=True),
+        )
+        self.assertEqual(len(kept), 1)
+
+    def test_can_be_disabled(self):
+        kept, _, _ = apply_guards(
+            [fact("喜欢", "明星", kind="user_preference")], [], "他可是我最喜欢的明星呢",
+            **flags(),
+        )
+        self.assertEqual(len(kept), 1)
+
+
+class PredicateGuardTest(unittest.TestCase):
+    def test_long_predicate_is_dropped(self):
+        kept, _, warnings = apply_guards(
+            [fact("说一下郭富城的信息", "郭富城")], [], "说一下郭富城的信息吧",
+            **flags(predicate_guard=True),
+        )
+        self.assertEqual(kept, [])
+        self.assertIn("太长", warnings[0])
+
+    def test_short_predicate_is_kept(self):
+        kept, _, _ = apply_guards(
+            [fact("喜欢", "手冲咖啡", kind="user_preference")], [], "我喜欢手冲咖啡",
+            **flags(predicate_guard=True),
+        )
+        self.assertEqual(len(kept), 1)
+
+
+class DueGuardTest(unittest.TestCase):
+    def test_fabricated_due_is_nulled_not_dropped(self):
+        _, loops, warnings = apply_guards(
+            [], [loop("看谢霆锋的电影", "2026-12-08")],
+            "这部电影我以后看吧，我现在更想看谢霆锋的电影。",
+            **flags(due_guard=True),
+        )
+        self.assertEqual(len(loops), 1)
+        self.assertIsNone(loops[0]["due"])
+        self.assertIn("编的", warnings[0])
+
+    def test_real_due_is_kept(self):
+        _, loops, _ = apply_guards([], [loop("周五面试", "2026-12-12")], "我周五要面试", **flags(due_guard=True))
+        self.assertEqual(loops[0]["due"], "2026-12-12")
+
+    def test_vague_time_word_is_not_enough(self):
+        """「以后 / 最近」这种模糊说法撑不起一个具体日期。"""
+        _, loops, _ = apply_guards(
+            [], [loop("考试", "2026-12-20")], "我最近在准备一个考试，还没考", **flags(due_guard=True)
+        )
+        self.assertIsNone(loops[0]["due"])
+
+    def test_can_be_disabled(self):
+        _, loops, _ = apply_guards(
+            [], [loop("看谢霆锋的电影", "2026-12-08")], "我现在更想看谢霆锋的电影", **flags()
+        )
+        self.assertEqual(loops[0]["due"], "2026-12-08")
+
+
+class HabitGuardTest(unittest.TestCase):
+    def test_habit_is_not_a_loop(self):
+        _, loops, warnings = apply_guards(
+            [], [loop("周末爬山")], "我周一到周五上班，周末喜欢爬山", **flags(habit_guard=True)
+        )
+        self.assertEqual(loops, [])
+        self.assertIn("习惯", warnings[0])
+
+    def test_commitment_wins_over_habit_word(self):
+        """「每周三要去看牙医」有承诺词，仍然是待办。"""
+        _, loops, _ = apply_guards(
+            [], [loop("看牙医", "2026-12-10")], "我每周三要去看牙医", **flags(habit_guard=True, due_guard=True)
+        )
+        self.assertEqual(len(loops), 1)
+
+    def test_daily_routine_is_not_a_loop(self):
+        _, loops, _ = apply_guards([], [loop("坐地铁")], "我每天坐地铁上班", **flags(habit_guard=True))
+        self.assertEqual(loops, [])
+
+    def test_can_be_disabled(self):
+        _, loops, _ = apply_guards([], [loop("周末爬山")], "周末喜欢爬山", **flags())
+        self.assertEqual(len(loops), 1)
+
+
+class TransientKindTest(unittest.TestCase):
+    def test_action_predicate_only_for_user_kinds(self):
+        from st_director.memory.extract import _is_transient
+
+        self.assertTrue(_is_transient("正在播放", "音乐", "user_fact"))
+        self.assertFalse(_is_transient("正在调查", "失踪案", "in_fiction"))
+
+    def test_state_object_only_for_user_kinds(self):
+        from st_director.memory.extract import _is_transient
+
+        self.assertTrue(_is_transient("工作", "比较忙", "user_fact"))
+        self.assertFalse(_is_transient("剧情", "很紧张", "in_fiction"))
+
+
+class KindRepairTest(unittest.TestCase):
+    def test_preference_predicate_repairs_kind(self):
+        kept, _, warnings = apply_guards(
+            [fact("最喜欢", "家人(Live)")], [], "我最喜欢的歌是家人(Live)", **flags(kind_repair=True)
+        )
+        self.assertEqual(kept[0]["kind"], "user_preference")
+        self.assertIn("user_preference", warnings[0])
+
+    def test_object_is_untouched(self):
+        kept, _, _ = apply_guards(
+            [fact("最喜欢", "家人(Live)")], [], "我最喜欢的歌是家人(Live)", **flags(kind_repair=True)
+        )
+        self.assertEqual(kept[0]["object"], "家人(Live)")
+
+    def test_non_preference_kind_unchanged(self):
+        kept, _, _ = apply_guards([fact("职业", "插画师")], [], "我是插画师", **flags(kind_repair=True))
+        self.assertEqual(kept[0]["kind"], "user_fact")
+
+    def test_can_be_disabled(self):
+        kept, _, _ = apply_guards([fact("最喜欢", "家人(Live)")], [], "我最喜欢的歌是家人(Live)", **flags())
+        self.assertEqual(kept[0]["kind"], "user_fact")
+
+
+class LongObjectTest(unittest.TestCase):
+    def test_sentence_object_is_dropped(self):
+        kept, _, warnings = apply_guards(
+            [fact("言论", "林志颖是梦想照进现实的人，执行力超强！佩服同时崇敬！")],
+            [],
+            "林志颖是梦想照进现实的人，执行力超强！佩服同时崇敬！",
+            **flags(object_guard=True),
+        )
+        self.assertEqual(kept, [])
+        self.assertIn("一整句话", warnings[0])
+
+    def test_short_object_is_kept(self):
+        kept, _, _ = apply_guards(
+            [fact("喜欢", "手冲咖啡", kind="user_preference")], [], "我喜欢手冲咖啡", **flags(object_guard=True)
+        )
+        self.assertEqual(len(kept), 1)
+
+
+class ThirdPartyAttributeTest(unittest.TestCase):
+    def test_attribute_predicate_without_first_person_is_dropped(self):
+        kept, _, warnings = apply_guards(
+            [fact("说话方式", "沉默而低调")], [], "对啊，沉默而低调，浮华散去，最入人心",
+            **flags(subject=True),
+        )
+        self.assertEqual(kept, [])
+        self.assertIn("实体属性", warnings[0])
+
+    def test_kept_when_first_person_present(self):
+        kept, _, _ = apply_guards(
+            [fact("性格", "内向")], [], "我性格比较内向", **flags(subject=True)
+        )
+        self.assertEqual(len(kept), 1)
 
 
 class ExampleLeakTest(unittest.TestCase):
