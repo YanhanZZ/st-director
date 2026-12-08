@@ -260,6 +260,7 @@ def run_extract(
                 include_assistant=getattr(config, "memory_extract_assistant", True),
                 relationship_enabled=getattr(config, "relationship_enabled", True),
                 guards=guard_flags(config),
+                config=config,
             )
             report.results.append(result)
             if verbose:

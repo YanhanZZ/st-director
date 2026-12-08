@@ -155,6 +155,11 @@ class MemoryStore:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        # 向量表在 embedding 模块里定义——它是可选增强，
+        # 不该让 memory 包依赖 embedding 包（反向依赖会绕成环）。
+        from ..embedding import VECTOR_SCHEMA
+
+        self.conn.executescript(VECTOR_SCHEMA)
         self._migrate()
         self.conn.commit()
 

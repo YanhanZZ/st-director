@@ -133,7 +133,7 @@ def before_request(*, body: dict, turn_id: str, config=None) -> dict:
 
     try:
         from .memory.extract import content_to_text
-        from .memory.retrieve import render, select
+        from .memory.retrieve import render, select, vector_scores_for
         from .memory.store import MemoryStore
 
         messages = body.get("messages") or []
@@ -147,9 +147,15 @@ def before_request(*, body: dict, turn_id: str, config=None) -> dict:
 
         relationship_text = ""
         with MemoryStore(config.memory_db) as store:
+            # 向量分数：算查询向量、和记忆向量比一遍。
+            # 模型不可用时返回空 dict——检索照常退回纯字面。
+            vectors = vector_scores_for(store, query, config)
+
             selection = select(
                 store,
                 query,
+                vector_scores=vectors,
+                embedding_weight=getattr(config, "embedding_weight", 0.5),
                 core_facts=config.memory_core_facts,
                 top_k=config.memory_top_k,
                 open_loops=config.memory_open_loops,

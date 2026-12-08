@@ -56,6 +56,10 @@ jobs:
       - name: 意图识别金标准
         run: python -m st_director eval intent --check-baseline tests/fixtures/eval_baseline.json
 
+      # 混合召回：向量是回放的（录好的），不调模型也能守住加权逻辑
+      - name: 混合召回金标准
+        run: python -m st_director eval retrieval_vectors --check-baseline tests/fixtures/eval_baseline.json
+
       - name: 语法检查
         run: python -m compileall -q st_director tools tests
 

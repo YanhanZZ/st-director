@@ -58,8 +58,21 @@ def _seed(store: MemoryStore, memory: dict, now: datetime) -> dict:
     }
 
 
-def evaluate_queries(store: MemoryStore, queries: list[dict], now: datetime, params: dict, loop_intents: list[str]) -> dict:
-    """在一份已经写好的记忆库上跑所有查询并算指标。扫参数时复用同一个库。"""
+def evaluate_queries(
+    store: MemoryStore,
+    queries: list[dict],
+    now: datetime,
+    params: dict,
+    loop_intents: list[str],
+    vector_map: dict | None = None,
+) -> dict:
+    """在一份已经写好的记忆库上跑所有查询并算指标。扫参数时复用同一个库。
+
+    `vector_map` 是录好的向量（CI 里回放，不调模型）：
+    {"query": {("fact", id): 分数, ...}} —— 分数是**已经重标定到字面量纲**的。
+
+    给了它就跑混合召回，不给就是纯字面——两条路径共用同一套打分逻辑。
+    """
     expected_total = 0
     expected_hit = 0
     retrieval_items = 0
@@ -74,6 +87,8 @@ def evaluate_queries(store: MemoryStore, queries: list[dict], now: datetime, par
             store,
             query["query"],
             now=now,
+            vector_scores=(vector_map or {}).get(query["query"]),
+            embedding_weight=params.get("embedding_weight", 0.5),
             core_facts=params.get("core_facts", 3),
             top_k=params.get("top_k", 5),
             open_loops=params.get("open_loops", 3),
@@ -133,6 +148,80 @@ def evaluate_queries(store: MemoryStore, queries: list[dict], now: datetime, par
     }
 
 
+VECTOR_FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "eval_retrieval_vectors.json"
+
+
+def _decode_vectors(raw: dict) -> dict:
+    """解向量。fixture 用 base64(float16) 编码存——体积减半，余弦误差 0.00004。
+
+    也认直接的列表格式（老的 fixture 那样录的）。
+    """
+    import base64
+    import struct
+
+    out: dict[str, list[float]] = {}
+    for key, value in raw.items():
+        if isinstance(value, str):
+            blob = base64.b64decode(value)
+            count = len(blob) // 2
+            out[key] = list(struct.unpack(f"<{count}e", blob))
+        elif isinstance(value, list):
+            out[key] = [float(x) for x in value]
+    return out
+
+
+def build_vector_map(store: MemoryStore, payload: dict, now: datetime, queries: list[dict]) -> dict:
+    """从录好的向量 fixture 构造「查询 -> {(kind, id): 分数}」。
+
+    记忆和查询的向量都在 fixture 里（CI 不调模型）。这里做的是：
+    算余弦 -> 重标定到字面量纲 -> 变成 select() 能用的分数表。
+
+    **记忆 id 要和种子库里的一致**——所以要按 statement 文本反查 id。
+    """
+    vector_payload = payload.get("vectors")
+    if not vector_payload:
+        return {}
+
+    from ..embedding import cosine
+    from ..memory.retrieve import EPISODE_VECTOR_FLOOR, normalize_vector_score
+
+    fact_vectors = _decode_vectors(vector_payload.get("facts") or {})
+    episode_vectors = _decode_vectors(vector_payload.get("episodes") or {})
+    query_vectors = _decode_vectors(vector_payload.get("queries") or {})
+
+    # statement -> id（种子库里按文本反查）
+    fact_ids: dict[str, int] = {}
+    for row in store.list_facts(limit=10000, include_retracted=False):
+        fact_ids.setdefault(row["statement"], row["id"])
+    episode_ids: dict[str, int] = {}
+    for row in store.list_episodes(limit=10000):
+        episode_ids.setdefault(row["summary"], row["id"])
+
+    out: dict[str, dict] = {}
+    for query in queries:
+        text = query["query"]
+        qvec = query_vectors.get(text)
+        if not qvec:
+            continue
+        scores: dict[tuple[str, int], float] = {}
+        for statement, vector in fact_vectors.items():
+            fid = fact_ids.get(statement)
+            if fid is not None:
+                scores[("fact", fid)] = normalize_vector_score(cosine(qvec, vector))
+        for summary, vector in episode_vectors.items():
+            eid = episode_ids.get(summary)
+            if eid is None:
+                continue
+            raw = cosine(qvec, vector)
+            # 事件卡片的门槛：挡住「句式像、内容不像」的
+            if raw < EPISODE_VECTOR_FLOOR:
+                continue
+            scores[("episode", eid)] = normalize_vector_score(raw)
+        if scores:
+            out[text] = scores
+    return out
+
+
 def run_retrieval(path: Path | str | None = None, params: dict | None = None) -> dict:
     payload = json.loads(Path(path or DEFAULT_FIXTURE).read_text(encoding="utf-8"))
     now = datetime.fromisoformat(payload["now"].replace("Z", "+00:00"))
@@ -142,7 +231,15 @@ def run_retrieval(path: Path | str | None = None, params: dict | None = None) ->
         store = MemoryStore(Path(tmp) / "memory.sqlite3")
         try:
             seeded = _seed(store, payload["memory"], now)
-            return evaluate_queries(store, payload["queries"], now, effective, seeded["open_loops"])
+            vector_map = {}
+            if effective.get("use_vectors"):
+                vector_payload = json.loads(VECTOR_FIXTURE.read_text(encoding="utf-8"))
+                vector_map = build_vector_map(store, {"vectors": vector_payload}, now, payload["queries"])
+            report = evaluate_queries(
+                store, payload["queries"], now, effective, seeded["open_loops"], vector_map
+            )
+            report["use_vectors"] = bool(effective.get("use_vectors"))
+            return report
         finally:
             store.close()
 
