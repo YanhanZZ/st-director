@@ -513,6 +513,132 @@ class ConflictResolutionTest(unittest.TestCase):
         self.assertEqual((row["resolved"], row["resolved_by"]), (1, "manual"))
 
 
+class AdjudicationTest(unittest.TestCase):
+    """人工裁决。
+
+    关键点：裁决必须**同时处理两边的事实**。只把冲突标记成已解决是不够的——
+    两条互相矛盾的事实还在库里，下次抽取又会撞出新的冲突。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = MemoryStore(Path(self.tmp.name) / "memory.sqlite3")
+        self.addCleanup(self.store.close)
+        self.store.add_facts(
+            "t1",
+            "2026-12-01T00:00:00.000Z",
+            [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师"}],
+        )
+        self.store.add_facts(
+            "t2",
+            "2026-12-02T00:00:00.000Z",
+            [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员"}],
+        )
+        self.conflict_id = self.store.list_conflicts()[0]["id"]
+
+    def _active(self):
+        return [f["object"] for f in self.store.list_facts(limit=10, include_retracted=False)]
+
+    def _status(self, obj):
+        for fact in self.store.list_facts(limit=10):
+            if fact["object"] == obj:
+                return fact["status"]
+        return None
+
+    def test_trust_a_keeps_a_retracts_b(self):
+        result = self.store.adjudicate(self.conflict_id, "trust_a", "用户说一直是插画师")
+        self.assertTrue(result["ok"])
+        self.assertEqual(self._active(), ["插画师"])
+        self.assertEqual(self._status("程序员"), "retracted")
+
+    def test_trust_b_keeps_b_retracts_a(self):
+        self.store.adjudicate(self.conflict_id, "trust_b", "用户改行了")
+        self.assertEqual(self._active(), ["程序员"])
+        self.assertEqual(self._status("插画师"), "retracted")
+
+    def test_keep_both_keeps_everything(self):
+        self.store.adjudicate(self.conflict_id, "keep_both", "两个职业都有")
+        self.assertEqual(set(self._active()), {"程序员", "插画师"})
+
+    def test_drop_both_retracts_everything(self):
+        self.store.adjudicate(self.conflict_id, "drop_both", "这条属性记错了")
+        self.assertEqual(self._active(), [])
+
+    def test_conflict_marked_resolved_by_manual(self):
+        self.store.adjudicate(self.conflict_id, "trust_b")
+        self.assertEqual(self.store.list_conflicts(), [])
+        row = self.store.conn.execute(
+            "SELECT resolved, resolved_by, decision FROM conflicts WHERE id=?", (self.conflict_id,)
+        ).fetchone()
+        self.assertEqual(row["resolved"], 1)
+        self.assertEqual(row["resolved_by"], "manual")
+        self.assertEqual(row["decision"], "trust_b")
+
+    def test_manual_resolution_survives_later_edit(self):
+        """人工拍过板的冲突，不能被后面的自动逻辑推翻。"""
+        self.store.adjudicate(self.conflict_id, "keep_both")
+        rows = self.store.list_facts(limit=10)
+        target = [r for r in rows if r["object"] == "插画师"][0]
+        self.store.edit_fact(target["id"], {"object": "设计师", "statement": "用户是设计师"})
+        # 两条都还活着、取值不同 —— 自动逻辑会想重新打开，但人工裁决优先
+        self.assertEqual(self.store.list_conflicts(), [])
+        row = self.store.conn.execute(
+            "SELECT resolved, resolved_by FROM conflicts WHERE id=?", (self.conflict_id,)
+        ).fetchone()
+        self.assertEqual((row["resolved"], row["resolved_by"]), (1, "manual"))
+
+    def test_unknown_decision_rejected(self):
+        result = self.store.adjudicate(self.conflict_id, "whatever")
+        self.assertFalse(result["ok"])
+        self.assertIn("未知的裁决动作", result["error"])
+        # 拒绝之后冲突还在
+        self.assertEqual(len(self.store.list_conflicts()), 1)
+
+    def test_missing_conflict_rejected(self):
+        result = self.store.adjudicate(9999, "trust_a")
+        self.assertFalse(result["ok"])
+        self.assertIn("不存在", result["error"])
+
+    def test_reopen_puts_it_back(self):
+        self.store.adjudicate(self.conflict_id, "trust_b")
+        self.assertEqual(self.store.list_conflicts(), [])
+        self.assertTrue(self.store.reopen_conflict(self.conflict_id))
+        self.assertEqual(len(self.store.list_conflicts()), 1)
+
+    def test_reopen_restores_retracted_fact(self):
+        """撤销后两边的事实都要活过来——否则冲突摆回去了却没法重新裁决。"""
+        self.store.adjudicate(self.conflict_id, "trust_b")
+        self.assertEqual(self._active(), ["程序员"])
+        self.store.reopen_conflict(self.conflict_id)
+        self.assertEqual(set(self._active()), {"插画师", "程序员"})
+
+    def test_reopen_clears_decision_trace(self):
+        """重新摆回待处理后，旧的裁决痕迹要清掉。"""
+        self.store.adjudicate(self.conflict_id, "trust_b", "用户说改行了")
+        self.store.reopen_conflict(self.conflict_id)
+        row = self.store.conn.execute(
+            "SELECT resolved, resolved_by, decision, note FROM conflicts WHERE id=?",
+            (self.conflict_id,),
+        ).fetchone()
+        self.assertEqual(row["resolved"], 0)
+        self.assertIsNone(row["resolved_by"])
+        self.assertIsNone(row["decision"])
+        self.assertIsNone(row["note"])
+
+    def test_list_conflicts_carries_decision_info(self):
+        """面板要靠这些字段渲染「采信 A / 采信 B」按钮。"""
+        row = self.store.list_conflicts()[0]
+        for key in (
+            "a_id", "a_statement", "a_ts", "a_newer", "a_status",
+            "b_id", "b_statement", "b_ts", "b_status",
+            "resolved", "resolved_by", "decision", "note",
+        ):
+            self.assertIn(key, row)
+        # a 是旧的（12-01），b 是新的（12-02）
+        self.assertFalse(row["a_newer"])
+
+
 class ExtractTurnTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

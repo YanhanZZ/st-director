@@ -71,7 +71,9 @@ CREATE TABLE IF NOT EXISTS conflicts (
     reason      TEXT NOT NULL,
     created_at  TEXT NOT NULL,
     resolved    INTEGER NOT NULL DEFAULT 0,
-    resolved_by TEXT
+    resolved_by TEXT,
+    decision    TEXT,
+    note        TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conflict_pair ON conflicts (fact_a, fact_b);
 
@@ -164,6 +166,8 @@ class MemoryStore:
             ("facts", "note", "note TEXT"),
             ("open_loops", "note", "note TEXT"),
             ("conflicts", "resolved_by", "resolved_by TEXT"),
+            ("conflicts", "decision", "decision TEXT"),
+            ("conflicts", "note", "note TEXT"),
         ):
             columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if column not in columns:
@@ -563,6 +567,68 @@ class MemoryStore:
     # 旧名字保留：外部和历史测试都按这个名字调
     _resolve_conflicts_for = _sync_conflicts_for
 
+    # 裁决动作：采信哪一边 / 两边都留 / 都不留
+    DECISIONS = ("trust_a", "trust_b", "keep_both", "drop_both")
+
+    def adjudicate(self, conflict_id: int, decision: str, note: str = "") -> dict:
+        """人工裁决一条冲突，并把裁决结果落到事实上。
+
+        关键点：**裁决必须同时处理两边的事实**。只把冲突标记成已解决是不够的——
+        两条互相矛盾的事实还在库里，下次抽取又会撞出新的冲突，用户裁决了个寂寞。
+
+        四种动作：
+
+        | decision   | 效果 |
+        |---|---|
+        | `trust_a`  | 采信 A：撤回 B，A 留着 |
+        | `trust_b`  | 采信 B：撤回 A，B 留着 |
+        | `keep_both`| 两条都留着（属性本来就允许多个值） |
+        | `drop_both`| 两条都撤回（用户说这条属性记错了） |
+
+        撤回走 `retract_fact`，所以 provenance 和面板里的「这不是真的」是同一条路径。
+
+        裁决后冲突标记为 `resolved=1, resolved_by='manual'`——人工拍过板的，
+        后面的自动收敛 / 重新打开逻辑不会推翻它。
+        """
+        if decision not in self.DECISIONS:
+            return {"ok": False, "error": f"未知的裁决动作：{decision}"}
+
+        row = self.conn.execute(
+            "SELECT id, fact_a, fact_b FROM conflicts WHERE id=?", (conflict_id,)
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error": "冲突不存在"}
+
+        a = self.conn.execute("SELECT * FROM facts WHERE id=?", (row["fact_a"],)).fetchone()
+        b = self.conn.execute("SELECT * FROM facts WHERE id=?", (row["fact_b"],)).fetchone()
+        if a is None or b is None:
+            return {"ok": False, "error": "冲突引用的事实已不存在"}
+
+        retracted: list[int] = []
+        kept: list[int] = []
+
+        if decision in ("trust_a", "keep_both"):
+            kept.append(a["id"])
+        if decision in ("trust_b", "keep_both"):
+            kept.append(b["id"])
+        for fact in (a, b):
+            if fact["id"] not in kept and fact["status"] == "active":
+                if self.retract_fact(fact["id"], note or f"冲突 #{conflict_id} 裁决：{decision}"):
+                    retracted.append(fact["id"])
+
+        self.conn.execute(
+            "UPDATE conflicts SET resolved=1, resolved_by='manual', decision=?, note=? WHERE id=?",
+            (decision, note or None, conflict_id),
+        )
+        self.conn.commit()
+        return {
+            "ok": True,
+            "id": conflict_id,
+            "decision": decision,
+            "kept": kept,
+            "retracted": retracted,
+        }
+
     def resolve_conflict(self, conflict_id: int, how: str = "manual", note: str = "") -> bool:
         """人工裁决一条冲突。
 
@@ -579,9 +645,26 @@ class MemoryStore:
         return cursor.rowcount > 0
 
     def reopen_conflict(self, conflict_id: int) -> bool:
-        """把一条已裁决的冲突重新摆回待处理。"""
+        """把一条已裁决的冲突重新摆回待处理。
+
+        同时把两边的事实恢复成 active——否则状态不自洽：冲突摆回去了，
+        但被撤回的那条还撤着，用户重新裁决时「采信较旧的那条」已经没有对象可采信。
+
+        恢复是安全的：这两条事实本来就是同一个属性的两个取值，用户点「撤销」
+        就是想重新判一次。
+        """
+        row = self.conn.execute(
+            "SELECT fact_a, fact_b FROM conflicts WHERE id=?", (conflict_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        self.conn.execute(
+            "UPDATE facts SET status='active', note=NULL WHERE id IN (?, ?) AND status='retracted'",
+            (row["fact_a"], row["fact_b"]),
+        )
         cursor = self.conn.execute(
-            "UPDATE conflicts SET resolved=0, resolved_by=NULL WHERE id=?", (conflict_id,)
+            "UPDATE conflicts SET resolved=0, resolved_by=NULL, decision=NULL, note=NULL WHERE id=?",
+            (conflict_id,),
         )
         self.conn.commit()
         return cursor.rowcount > 0
@@ -679,10 +762,20 @@ class MemoryStore:
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
     def list_conflicts(self, unresolved_only: bool = True, limit: int = 50) -> list[dict]:
+        """列出冲突。
+
+        带出两边事实的完整信息（id / 语句 / 时间 / 状态）和裁决痕迹，
+        面板据此渲染「采信 A / 采信 B / 两条都留」这些按钮。
+        """
         sql = """
-            SELECT c.id, c.reason, c.created_at, c.resolved,
+            SELECT c.id, c.reason, c.created_at, c.resolved, c.resolved_by,
+                   c.decision, c.note,
                    a.id AS a_id, a.statement AS a_statement, a.turn_ts AS a_ts,
-                   b.id AS b_id, b.statement AS b_statement, b.turn_ts AS b_ts
+                   a.status AS a_status, a.kind AS a_kind,
+                   a.subject AS a_subject, a.predicate AS a_predicate, a.object AS a_object,
+                   b.id AS b_id, b.statement AS b_statement, b.turn_ts AS b_ts,
+                   b.status AS b_status, b.kind AS b_kind,
+                   b.subject AS b_subject, b.predicate AS b_predicate, b.object AS b_object
             FROM conflicts c
             JOIN facts a ON a.id = c.fact_a
             JOIN facts b ON b.id = c.fact_b
@@ -690,7 +783,11 @@ class MemoryStore:
         if unresolved_only:
             sql += " WHERE c.resolved = 0"
         sql += " ORDER BY c.id DESC LIMIT ?"
-        return [dict(row) for row in self.conn.execute(sql, (limit,)).fetchall()]
+        rows = [dict(row) for row in self.conn.execute(sql, (limit,)).fetchall()]
+        for row in rows:
+            # 面板按时间排「新的在前」，但 decision 里的 A/B 必须和这里一致
+            row["a_newer"] = row["a_ts"] >= row["b_ts"]
+        return rows
 
     def stats(self) -> dict:
         def count(sql: str, params: tuple = ()) -> int:

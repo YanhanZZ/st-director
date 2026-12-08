@@ -95,10 +95,44 @@ MEMORY_REASONING_EFFORT=none
 | POST | `/memory/facts/<id>/edit` | 用户改写（不动 provenance） |
 | GET | `/memory/open-loops?status=open` | 待跟进的事 |
 | POST | `/memory/open-loops/<id>/close` | 标记 `done` / `dropped` |
-| GET | `/memory/conflicts` | 待裁决冲突 |
+| GET | `/memory/conflicts` | 待裁决冲突（带两边事实的完整信息） |
+| POST | `/memory/conflicts/<id>/resolve` | 人工裁决：`trust_a` / `trust_b` / `keep_both` / `drop_both` |
+| POST | `/memory/conflicts/<id>/reopen` | 把已裁决的冲突放回待处理 |
 | POST | `/feedback` | 上报 swipe / 编辑 / 删除 |
 
 接口走同一套 CORS 和 `PROXY_API_KEY` 鉴权。ST 扩展见仓库的 `st-extension/`。
+
+
+## 冲突裁决
+
+抽取器发现同一个 `kind+subject+predicate` 出现两个不同取值时，**不自动覆盖**，
+而是记一条冲突留给用户裁决。面板里点一下就能判。
+
+**关键点：裁决必须同时处理两边的事实。** 只把冲突标记成「已解决」是不够的——
+两条互相矛盾的事实还在库里，下次抽取又会撞出新的冲突，用户裁决了个寂寞。
+
+四种动作：
+
+| decision | 效果 | 什么时候用 |
+|---|---|---|
+| `trust_a` / `trust_b` | 采信其中一条，另一条撤回 | 用户改口了（"我以前是插画师，现在不是了"） |
+| `keep_both` | 两条都留着 | 这个属性本来就允许多个值（两个职业、两个宠物） |
+| `drop_both` | 两条都撤回 | 这条属性整个记错了 |
+
+撤回走 `retract_fact`，所以 provenance 和面板里的「这不是真的」是同一条路径。
+
+裁决后冲突标记为 `resolved=1, resolved_by='manual'`。**人工拍过板的冲突不会被后面的
+自动逻辑推翻**——`resolved_by` 就是这个标记。自动收敛（`resolved_by='auto'`）只处理
+「用户否认了一条」或「改得和另一条一致」这类不需要判断的情况。
+
+面板里 A / B 只是数据库的两个 id，不代表新旧。面板按时间排并标出「较新 / 较旧」，
+免得用户面对两个字母猜哪个是后来的。
+
+```bash
+curl -X POST http://127.0.0.1:8787/memory/conflicts/1/resolve \
+  -H 'Content-Type: application/json' -d '{"decision":"trust_b","note":"用户说改行了"}'
+```
+
 
 ## 数据模型
 
@@ -106,7 +140,7 @@ MEMORY_REASONING_EFFORT=none
 |---|---|
 | `facts` | 事实三元组：`kind` / `subject` / `predicate` / `object`，外加 `statement`、`confidence`、`turn_id`、`turn_ts`（provenance） |
 | `episodes` | 事件卡片：`summary`、`actors`（JSON）、`valence`（-1..1）、`turn_id` |
-| `conflicts` | 同一 `kind+subject+predicate` 但取值不同的事实对，**不自动覆盖**，留给后续裁决 |
+| `conflicts` | 同一 `kind+subject+predicate` 但取值不同的事实对，**不自动覆盖**，留给后续裁决。另有 `resolved_by`（自动 / 人工）、`decision`、`note` 记录裁决痕迹 |
 | `processed_turns` | 每轮的处理状态、计数、以及截断后的模型原始输出（`raw_output`，排错和以后算奖励用） |
 
 `kind` 只有五个取值：`user_fact`（用户真实世界的事实）、`user_preference`（偏好/习惯）、

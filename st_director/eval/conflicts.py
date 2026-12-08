@@ -40,6 +40,7 @@ def run_conflicts(path: Path | str | None = None) -> dict:
 
                 # action 是一个或一串动作。序列用来表达「改走又改回」这类
                 # 需要多步才看得出对错的路径（早先只支持单步，冲突一旦收敛就回不来了）。
+                decision_used = ""
                 actions = case.get("actions")
                 if actions is None:
                     single = case.get("action") or {}
@@ -89,6 +90,18 @@ def run_conflicts(path: Path | str | None = None) -> dict:
                         pending = store.list_conflicts(unresolved_only=True)
                         if pending:
                             store.resolve_conflict(pending[0]["id"], "manual", "评估")
+                    elif action.get("type") == "adjudicate":
+                        # 人工裁决：动作直接作用在指定的冲突上
+                        decision = action.get("decision") or ""
+                        target = None
+                        for row in store.list_conflicts(unresolved_only=True):
+                            if row["id"] == action.get("id"):
+                                target = row
+                                break
+                        if target is None:
+                            raise ValueError(f"用例要裁决的冲突找不到：{action.get('id')}")
+                        store.adjudicate(target["id"], decision, action.get("note") or "评估")
+                        decision_used = decision
                     if step < len(actions) - 1:
                         mid_unresolved = len(store.list_conflicts(unresolved_only=True))
 
@@ -101,6 +114,7 @@ def run_conflicts(path: Path | str | None = None) -> dict:
         expect_duplicates = case.get("expect_duplicates", 0)
         expect_after = case.get("expect_unresolved_after", expect_conflicts)
         expect_active = case.get("expect_active_after")
+        expect_decision = case.get("expect_decision")
         # 中间状态：多步动作序列里，某一步之后应该有几条未解决冲突。
         # 只看终态会漏判——早先的判定在「属性分叉」那一步就是错的，
         # 但如果后面又改回来，终态反而是对的。
@@ -111,6 +125,8 @@ def run_conflicts(path: Path | str | None = None) -> dict:
         if expect_mid is not None:
             convergence_ok = convergence_ok and mid_unresolved == expect_mid
         active_ok = True
+        if expect_decision is not None:
+            active_ok = active_ok and decision_used == expect_decision
         if expect_active is not None:
             active_ok = len(active) == len(expect_active) and all(
                 hits(statement, [key]) for statement, key in zip(active, expect_active)
@@ -123,6 +139,7 @@ def run_conflicts(path: Path | str | None = None) -> dict:
                 "duplicates": duplicates,
                 "unresolved_after": unresolved,
                 "active_after": active,
+                "decision": decision_used,
                 "detection_ok": detection_ok,
                 "convergence_ok": convergence_ok,
                 "active_ok": active_ok,
