@@ -38,9 +38,21 @@ def _config(tmp: str, **overrides) -> SimpleNamespace:
     return SimpleNamespace(**base)
 
 
+def _wall_local(value: str) -> datetime:
+    """把案例里的时间按「钟点 + 本机时区」解释。
+
+    评估必须和跑测试的机器在哪个时区无关。fixture 里的 `now` 写的是 `10:00+08:00`，
+    而静默时段是按本机时间判断的——在 UTC 机器上 10:00+08:00 是凌晨 2 点（静默），
+    「应该能发」的用例就全被拦了（CI 上就是这么红的）。
+    所以这里统一把钟点拿出来、按本机时区重新解释；所有时间戳都走同一个转换，
+    相对时间差（冷却、几分钟前还在聊天）保持不变。
+    """
+    return datetime.fromisoformat(value).replace(tzinfo=None).astimezone()
+
+
 def _run_case(case: dict) -> dict:
-    now = datetime.fromisoformat(case["now"])
-    today = date.fromisoformat(case["today"]) if case.get("today") else proactive.local(now).date()
+    now = _wall_local(case["now"])
+    today = date.fromisoformat(case["today"]) if case.get("today") else now.date()
     with tempfile.TemporaryDirectory(prefix="st-director-proactive-") as tmp:
         config = _config(tmp, **(case.get("config") or {}))
         store = MemoryStore(config.memory_db)
@@ -54,20 +66,28 @@ def _run_case(case: dict) -> dict:
             for row in case.get("state") or []:
                 store.save_relationship({**store.get_relationship(), **row})
             for message in case.get("existing") or []:
+                created_at = message.get("created_at")
                 message_id = store.add_proactive(
                     loop_id=message.get("loop_id"),
                     kind=message.get("kind", "manual"),
                     intent=message["intent"],
                     due=message.get("due"),
                     directive="x",
-                    created_at=message.get("created_at"),
+                    created_at=_wall_local(created_at).isoformat() if created_at else None,
                 )
                 if message.get("status"):
                     store.set_proactive_status(message_id, message["status"])
             if case.get("activity"):
                 log = config.log_dir / "trajectory.jsonl"
                 log.write_text(
-                    json.dumps({"ts_start": case["activity"], "request": {}, "response": {}}) + "\n",
+                    json.dumps(
+                        {
+                            "ts_start": _wall_local(case["activity"]).isoformat(),
+                            "request": {},
+                            "response": {},
+                        }
+                    )
+                    + "\n",
                     encoding="utf-8",
                 )
 

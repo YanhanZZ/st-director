@@ -449,3 +449,38 @@ class BaselineTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class TimezoneIndependenceTest(unittest.TestCase):
+    """评估不能依赖跑测试的机器在哪个时区。
+
+    CI 是 UTC，本机是 Asia/Shanghai——`eval proactive` 的静默时段按本机时间判断，
+    fixture 里的 `now` 写的是 10:00+08:00，在 UTC 机器上那是凌晨 2 点（静默），
+    「应该能发」的用例会全被拦（CI 上就是这么红的）。
+    """
+
+    def test_proactive_eval_is_timezone_independent(self):
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        script = (
+            "import json,sys;"
+            "sys.path.insert(0, %r);"
+            "from st_director.eval import proactive as P;"
+            "r = P.run();"
+            "print(json.dumps({c['id']: c['ok'] for c in r['details']}))" % str(root)
+        )
+        results = {}
+        for tz in ("UTC", "Asia/Shanghai", "America/New_York"):
+            env = {**os.environ, "TZ": tz}
+            out = subprocess.run(
+                [sys.executable, "-c", script], cwd=str(root), env=env, capture_output=True, text=True
+            )
+            self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+            results[tz] = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(results["UTC"], results["Asia/Shanghai"])
+        self.assertEqual(results["UTC"], results["America/New_York"])
+        self.assertTrue(all(results["UTC"].values()), "所有主动行为用例都应该通过")
+
