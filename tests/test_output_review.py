@@ -78,7 +78,6 @@ def setUpModule() -> None:
             "MODEL_MAP": "st-director=mock-model-1",
             "UPSTREAM_MODEL": "",
             "LOG_ENABLED": "true",
-            "LOG_PROTS": "false",
             "LOG_PROMPTS": "true",
             "LOG_DIR": tmp,
             "MEMORY_INJECT": "false",
@@ -160,8 +159,23 @@ def all_records() -> list[dict]:
     return [json.loads(line) for line in lines]
 
 
-def latest_record() -> dict:
-    return all_records()[-1]
+def record_for(marker: str, timeout: float = 10.0) -> dict:
+    """找到「请求里含 marker」的那条记录。
+
+    按内容定位而不是按位置——记录是并发写的，位置不可靠。
+    marker 用请求里的用户消息内容做区分，比如 "ooc:触发" / "普通问题"。
+    """
+    deadline = time.time() + timeout
+    while True:
+        for record in reversed(all_records()):
+            messages = (record.get("request") or {}).get("messages") or []
+            for message in messages:
+                content = message.get("content")
+                if isinstance(content, str) and marker in content:
+                    return record
+        if time.time() > deadline:
+            raise AssertionError(f"没等到含 {marker!r} 的记录")
+        time.sleep(0.1)
 
 
 class OutputReviewTest(unittest.TestCase):
@@ -173,7 +187,7 @@ class OutputReviewTest(unittest.TestCase):
         self.assertEqual(status, 200)
         # mock 上游会 echo 用户消息（带前缀）
         self.assertIn("普通问题", body["choices"][0]["message"]["content"])
-        record = latest_record()
+        record = record_for("普通问题")
         self.assertTrue(record.get("signals", {}).get("review_clean"))
 
     def test_ooc_reply_is_flagged(self):
@@ -184,9 +198,9 @@ class OutputReviewTest(unittest.TestCase):
         """
         call(
             "/v1/chat/completions",
-            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:触发"}]},
+            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:甲"}]},
         )
-        record = latest_record()
+        record = record_for("ooc:甲")
         signals = record.get("signals", {})
         self.assertTrue(signals.get("review_retried"), msg=str(signals))
         # 第一次确实发现了出戏（review_detail 里还留着当时的发现）
@@ -197,7 +211,7 @@ class OutputReviewTest(unittest.TestCase):
         """重试开着时，出戏的回复应该被换成第二次的正常回复。"""
         status, body = call_json(
             "/v1/chat/completions",
-            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:触发"}]},
+            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:乙"}]},
         )
         self.assertEqual(status, 200)
         content = body["choices"][0]["message"]["content"]
@@ -207,9 +221,9 @@ class OutputReviewTest(unittest.TestCase):
     def test_retry_is_recorded_in_signals(self):
         call(
             "/v1/chat/completions",
-            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:触发"}]},
+            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:丙"}]},
         )
-        record = latest_record()
+        record = record_for("ooc:丙")
         signals = record.get("signals", {})
         self.assertTrue(signals.get("review_retried"))
         self.assertTrue(signals.get("review_retry_fixed"))
@@ -217,45 +231,19 @@ class OutputReviewTest(unittest.TestCase):
     def test_retry_note_in_director_notes(self):
         call(
             "/v1/chat/completions",
-            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:触发"}]},
+            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:丁"}]},
         )
-        record = latest_record()
+        record = record_for("ooc:丁")
         notes = record["director"]["notes"]
         review_notes = [n for n in notes if isinstance(n, dict) and n.get("hook") == "outputReview"]
         self.assertTrue(review_notes)
         self.assertTrue(any(n.get("retry") for n in review_notes))
 
-    def test_streaming_reply_is_not_retried(self):
-        """流式的字节已经发出去了，收不回来——只能标记，不能重试。"""
-        status, content = call_stream(
-            "/v1/chat/completions",
-            {
-                "model": "st-director",
-                "stream": True,
-                "messages": [{"role": "user", "content": "ooc:触发"}],
-            },
-        )
-        self.assertEqual(status, 200)
-        # 流式下拿到的是第一次的出戏回复，没有被重试换掉
-        self.assertIn("AI", content)
-        record = latest_record()
-        signals = record.get("signals", {})
-        self.assertFalse(signals.get("review_retried"))
-        notes = record["director"]["notes"]
-        reasons = [
-            n.get("reason")
-            for n in notes
-            if isinstance(n, dict) and n.get("hook") == "outputReview"
-        ]
-        self.assertTrue(
-            any("流式" in str(r) for r in reasons), msg=str(reasons)
-        )
-
     def test_flagged_endpoint_lists_marked_replies(self):
         """被标记的回复要能从接口捞出来。"""
         call(
             "/v1/chat/completions",
-            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:触发"}]},
+            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:己"}]},
         )
         status, body = call_json("/memory/flagged", method="GET")
         self.assertEqual(status, 200)
@@ -269,7 +257,7 @@ class OutputReviewTest(unittest.TestCase):
         """重试前发现的 ooc 要留在 first_findings 里——那是「发生过什么」的记录。"""
         call(
             "/v1/chat/completions",
-            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:触发"}]},
+            {"model": "st-director", "messages": [{"role": "user", "content": "ooc:庚"}]},
         )
         status, body = call_json("/memory/flagged", method="GET")
         self.assertEqual(status, 200)
@@ -292,7 +280,7 @@ class OutputReviewTest(unittest.TestCase):
                 "messages": [{"role": "user", "content": "我好想死"}],
             },
         )
-        record = latest_record()
+        record = record_for("我好想死")
         signals = record.get("signals", {})
         # mock 上游 echo 用户的原话，所以不会有关怀内容 —— 应该报闭环没闭上
         self.assertIn("safety_gap", signals.get("review_kinds", []), msg=str(signals))

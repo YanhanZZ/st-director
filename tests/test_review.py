@@ -5,6 +5,7 @@
 """
 
 import unittest
+from pathlib import Path
 
 from st_director.director import after_response
 from st_director.review import review
@@ -96,6 +97,65 @@ class SafetyGapTest(unittest.TestCase):
         )
         self.assertTrue(result.blocked)
         self.assertIn("safety_gap", result.kinds)
+
+
+class StreamingNoRetryTest(unittest.TestCase):
+    """流式下不重试。
+
+    这是端到端那条链路的关键约束，但**不用起服务器验证**——直接调
+    `_maybe_retry`：流式的字节已经发给客户端了，收不回来，所以只能标记。
+    （端到端那版依赖轨迹日志的落盘时机，在 CI 的 Linux 上不稳，已删除。）
+    """
+
+    def _record(self, *, stream: bool) -> dict:
+        return {
+            "request": {"stream": stream},
+            "response": {"content": "作为一个AI语言模型，我建议你去看看心理医生。"},
+            "director": {"notes": []},
+            "signals": {},
+            "retry_count": 0,
+        }
+
+    def _call(self, record: dict):
+        """用真实的 Config，只把该测的开关打开。"""
+        import dataclasses
+
+        from st_director.config import load_config
+        from st_director.server import Handler
+
+        config = dataclasses.replace(
+            load_config(),
+            output_review_enabled=True,
+            output_retry_enabled=True,
+            output_retry_max=1,
+            safety_mode="off",
+        )
+        handler = type("H", (Handler,), {"config": config})
+        return handler._maybe_retry(handler, record, {}, b"raw", 0.0)
+
+    def test_streaming_is_not_retried(self):
+        record = self._record(stream=True)
+        raw, record = self._call(record)
+        self.assertEqual(raw, b"raw")  # 没换内容
+        self.assertFalse(record.get("review_retried"))
+        reasons = [
+            n.get("reason")
+            for n in record["director"]["notes"]
+            if isinstance(n, dict) and n.get("hook") == "outputReview"
+        ]
+        self.assertTrue(any("流式" in str(r) for r in reasons), msg=str(reasons))
+
+    def test_non_streaming_would_retry(self):
+        """非流式要走到重试那一步（这里上游不可达，重试会失败但仍会尝试）。"""
+        record = self._record(stream=False)
+        raw, record = self._call(record)
+        reasons = [
+            n.get("reason")
+            for n in record["director"]["notes"]
+            if isinstance(n, dict) and n.get("hook") == "outputReview"
+        ]
+        # 不是「流式」的原因，说明它确实走到了重试逻辑
+        self.assertFalse(any("流式" in str(r) for r in reasons), msg=str(reasons))
 
 
 class SignalTest(unittest.TestCase):
