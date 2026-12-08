@@ -286,7 +286,7 @@ def load_config() -> Config:
         embedding_weight=_num(env.get("EMBEDDING_WEIGHT"), 0.3),
         # 事件卡片（episodes）的向量门槛。它们的句式雷同（「用户说X了」），
         # bge-m3 分不清「句式像、内容不像」的，得卡一道。
-        embedding_episode_floor=_num(env.get("EMBEDDING_EPISODE_FLOOR"), 0.65),
+        embedding_episode_floor=_num(env.get("EMBEDDING_EPISODE_FLOOR"), 0.70),
         # 工具路由：默认开。工具本身由 ST 注册和执行，代理只做分流和审计。
         tool_routing_enabled=_bool(env.get("TOOL_ROUTING_ENABLED"), True),
         output_review_enabled=_bool(env.get("OUTPUT_REVIEW_ENABLED"), True),

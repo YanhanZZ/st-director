@@ -324,6 +324,7 @@ python tools/preflight_st_shape.py --skip long_prompt_40k --json report.json
 - 用户反馈信号（swipe / 编辑 / 删除）已经由 ST 扩展采集到 `logs/feedback-*.jsonl`，
   但**还没有指标消费它们**；而且真实反馈目前只有个位数条。
 - 混合召回已接上（bge-m3）：召回 0.81 → 0.905，噪声 1 → 2，注入只多 4 个字符。
+  **存量记忆要先补向量**（`python -m st_director memory vectors`），否则对老数据等于没开。
   但**向量的区分度有限**——「用户说面试很紧张」和「用户说和老板吵架了」的余弦只差 0.027，
   所以事件卡片要单独设门槛（0.70）。换更大的 embedding 模型可能有更好的效果，没测过。
 - 日志含完整对话内容。`logs/` 已进 `.gitignore`；不想落盘 prompt 就设 `LOG_PROMPTS=false`。
