@@ -90,6 +90,9 @@ def setUpModule() -> None:
             "SAFETY_CONTENT_LEVEL": "standard",
             "SAFETY_REDACT": "true",
             # 审核开、重试也开——重试的默认值是关的，测试里显式打开
+            # 意图识别 + 工具路由：显式打开，别让本机 .env 影响测试结果
+            "INTENT_ENABLED": "true",
+            "TOOL_ROUTING_ENABLED": "true",
             "OUTPUT_REVIEW_ENABLED": "true",
             "OUTPUT_RETRY_ENABLED": "true",
             "OUTPUT_RETRY_MAX": "1",
@@ -176,6 +179,63 @@ def record_for(marker: str, timeout: float = 10.0) -> dict:
         if time.time() > deadline:
             raise AssertionError(f"没等到含 {marker!r} 的记录")
         time.sleep(0.1)
+
+
+class ToolRoutingTest(unittest.TestCase):
+    """工具分流的端到端验证。
+
+    mock 上游会回显请求里的 tools 吗？不会——但轨迹日志里记了转发出去的
+    params，所以能从日志看到「这一轮到底发了哪些工具」。
+    """
+
+    def test_tools_dropped_for_comfort(self):
+        """用户表达轻生时，不该把「查天气」这种工具发给模型。"""
+        call(
+            "/v1/chat/completions",
+            {
+                "model": "st-director",
+                "messages": [{"role": "user", "content": "我好想哭，感觉谁都不在乎我"}],
+                "tools": [
+                    {"type": "function", "function": {"name": "st_get_weather", "parameters": {"type": "object"}}},
+                ],
+            },
+        )
+        record = record_for("我好想哭")
+        params = (record.get("request") or {}).get("params") or {}
+        self.assertNotIn("tools", params, msg=str(params))
+
+    def test_tools_kept_for_question(self):
+        """用户问天气时，工具要留着。"""
+        call(
+            "/v1/chat/completions",
+            {
+                "model": "st-director",
+                "messages": [{"role": "user", "content": "今天天气怎么样？"}],
+                "tools": [
+                    {"type": "function", "function": {"name": "st_get_weather", "parameters": {"type": "object"}}},
+                ],
+            },
+        )
+        record = record_for("今天天气怎么样？")
+        params = (record.get("request") or {}).get("params") or {}
+        names = [t.get("function", {}).get("name") for t in params.get("tools") or []]
+        self.assertIn("st_get_weather", names, msg=str(params))
+
+    def test_route_is_logged(self):
+        call(
+            "/v1/chat/completions",
+            {
+                "model": "st-director",
+                "messages": [{"role": "user", "content": "我好想哭"}],
+                "tools": [
+                    {"type": "function", "function": {"name": "st_get_weather", "parameters": {"type": "object"}}},
+                ],
+            },
+        )
+        record = record_for("我好想哭")
+        routes = [n for n in record["director"]["notes"] if "tool_route" in n]
+        self.assertTrue(routes, msg=str(record["director"]["notes"]))
+        self.assertIn("st_get_weather", routes[0]["tool_route"]["dropped"])
 
 
 class OutputReviewTest(unittest.TestCase):

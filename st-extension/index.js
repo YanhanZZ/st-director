@@ -5,6 +5,7 @@
 
 import { getContext, extension_settings } from '../../../extensions.js';
 import { addOneMessage, eventSource, event_types, saveChat, saveSettingsDebounced } from '../../../../script.js';
+import { ToolManager } from '../../../tool-calling.js';
 
 const DEFAULT_SETTINGS = {
     enabled: true,
@@ -88,6 +89,107 @@ function onDeleted(messageId) {
     if (!settings().reportDeletes) return;
     // 删除后拿不到正文，所以这条反馈关联不到具体轮次，但「用户删了一条」本身有价值
     report('delete', messageId, { note: `message_id=${messageId}` });
+}
+
+// ---------- 工具 ----------
+//
+// 工具的**注册和执行都在 ST 那边**（ToolManager），代理只做分流：
+// 按意图决定这一轮把哪些工具发给模型（st_director/tools.py）。
+// 所以这里只管定义工具，参数里带上 x_st_director_always 标记，
+// 告诉代理「这个工具在陪伴类意图下也该留着」。
+
+const ALWAYS_MARKER = 'x_st_director_always';
+
+async function registerTools() {
+    if (!ToolManager.isToolCallingSupported()) return;
+
+    // 天气：典型的「提问类才需要」的工具。
+    // 用户在倾诉时不开放它——否则角色可能跑去查天气，把用户的情绪带跑偏。
+    ToolManager.registerFunctionTool({
+        name: 'st_get_weather',
+        displayName: '查天气',
+        description: '查询某个城市的当前天气。用户明确问天气时用。',
+        parameters: Object.freeze({
+            $schema: 'http://json-schema.org/draft-04/schema#',
+            type: 'object',
+            properties: {
+                city: {
+                    type: 'string',
+                    description: '城市名，例如「杭州」。不填则用当前对话里提到的城市。',
+                },
+            },
+            required: [],
+        }),
+        action: async (args) => {
+            const city = (args && args.city) || guessCity();
+            if (!city) return '没有确定的城市。可以先问用户想查哪里的天气。';
+            const url = `https://wttr.in/${encodeURIComponent(city)}?format=j1`;
+            try {
+                const response = await fetch(url);
+                if (!response.ok) {
+                    return `查天气失败了（HTTP ${response.status}）。`;
+                }
+                const data = await response.json();
+                const current = data.current_condition && data.current_condition[0];
+                if (!current) return '没查到天气。';
+                const desc = (current.weather_desc || [])[0] || '未知';
+                const temp = current.temp_C ?? '?';
+                const feels = current.FeelsLikeC ?? '?';
+                return `${city} 现在 ${desc}，${temp}°C（体感 ${feels}°C）。`;
+            } catch (error) {
+                return `查天气出错了：${error.message}`;
+            }
+        },
+    });
+
+    // 记住偏好：任何意图下都该留着——用户在倾诉时也可能顺口说「我最近戒咖啡了」。
+    ToolManager.registerFunctionTool({
+        name: 'st_remember',
+        displayName: '记住一件事',
+        description: '把用户说的一件事记下来（偏好、习惯、约定）。',
+        parameters: Object.freeze({
+            $schema: 'http://json-schema.org/draft-04/schema#',
+            type: 'object',
+            properties: {
+                statement: {
+                    type: 'string',
+                    description: '要记住的事，一句话，例如「用户最近不喝手冲咖啡了」。',
+                },
+            },
+            required: ['statement'],
+            [ALWAYS_MARKER]: true,
+        }),
+        action: async (args) => {
+            const statement = args && args.statement;
+            if (!statement) return '没说要记住什么。';
+            try {
+                const cfg = settings();
+                const headers = { 'Content-Type': 'application/json' };
+                if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+                const response = await fetch(`${cfg.proxyUrl.replace(/\/+$/, '')}/memory/facts`, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ kind: 'user_preference', statement }),
+                });
+                if (!response.ok) return `记住失败（HTTP ${response.status}）。`;
+                return `记住了：${statement}`;
+            } catch (error) {
+                return `记住出错了：${error.message}`;
+            }
+        },
+    });
+}
+
+function guessCity() {
+    // 从当前对话里找「住在X」这类线索——没有就问用户。
+    const chat = getContext().chat || [];
+    for (let i = chat.length - 1; i >= 0; i -= 1) {
+        const message = chat[i];
+        if (!message || message.is_user) continue;
+        const match = /(?:住在|在)([\u4e00-\u9fff]{2,6})(?:市|区|县)?/.exec(String(message.mes || ''));
+        if (match) return match[1];
+    }
+    return null;
 }
 
 // ---------- 面板 ----------
@@ -509,6 +611,12 @@ function buildPanel() {
 }
 
 export async function init() {
+    try {
+        await registerTools();
+    } catch (error) {
+        console.warn('[st-director] 工具注册失败：', error);
+    }
+
     const container = document.getElementById('extensions_settings');
     if (container && !panelRoot()) {
         const wrapper = el('div', { id: 'std_panel' });

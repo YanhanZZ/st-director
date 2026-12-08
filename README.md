@@ -21,7 +21,7 @@ SillyTavern ──(OpenAI 兼容)──> st-director ──> 真实模型服务
 | | |
 |---|---|
 | 运行时 | ~8700 行纯标准库（代理 / 记忆 / 护栏 / 评估 / 安全 / 诊断），另有 ~4600 行测试 |
-| 测试 | 533 项，全部离线；CI 每次 push 跑测试 + 六套评估基线 |
+| 测试 | 564 项，全部离线；CI 每次 push 跑测试 + 六套评估基线 |
 | 评估集 | 61 个合成抽取用例 + **8 个真实对话用例** · 18 个检索查询 · 13 个冲突用例 · 10 个关系用例 · 12 个主动行为用例 · **33 个出戏检测用例** · **32 个输出侧审核用例** · **28 个意图识别用例** · 40 轮脚本化长程 · **16 轮 LLM 用户模拟器长程** |
 | 依赖 | 无（Python 3.11+），上游用本机 Ollama |
 
@@ -99,7 +99,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 /Users/yanhan/anaconda3/bin/python -m unittest discover -s tests -t . -v
 ```
 
-533 项，全部不联网（需要本地端口的用假上游）。CI 在每次 push 和 PR 时用 Python 3.11 / 3.12 跑一遍
+564 项，全部不联网（需要本地端口的用假上游）。CI 在每次 push 和 PR 时用 Python 3.11 / 3.12 跑一遍
 （`.github/workflows/ci.yml`，零依赖所以不需要 `pip install`）：
 
 - `test_smoke`（27）：非流式 / SSE / `tool_calls` 分片拼接 / 鉴权 / CORS / 上游错误透传 /

@@ -113,6 +113,21 @@ def before_request(*, body: dict, turn_id: str, config=None) -> dict:
     if intent_note is not None:
         notes.append(intent_note)
 
+    # 工具路由：用刚算出的意图决定这轮发哪些工具。
+    # 放在意图识别之后、记忆注入之前——工具是发给模型的上下文的一部分，
+    # 记忆注入追加在后面，所以顺序是「原消息 → 工具 → 记忆 → 边界」。
+    try:
+        if config is not None and getattr(config, "tool_routing_enabled", False):
+            from .tools import apply_route, route_tools
+
+            intent = intent_note.get("intent") if intent_note else None
+            route = route_tools(body.get("tools"), intent)
+            if route.filtered:
+                body = apply_route(body, route)
+            notes.append({"tool_route": route.as_dict()})
+    except Exception as err:  # 路由出错不能影响对话
+        notes.append({"hook": "toolRouting", "error": str(err)})
+
     if config is None or not getattr(config, "memory_inject", False):
         return {"body": body, "notes": notes}
 
@@ -216,13 +231,33 @@ def after_response(*, request: dict, response: dict | None, notes: list) -> dict
         return {}
 
     content = ""
+    tool_names: list[str] = []
     if isinstance(response, dict):
         content = response.get("content") or ""
+        tool_calls = response.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for call in tool_calls:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function") or {}
+                name = function.get("name") if isinstance(function, dict) else None
+                if name:
+                    tool_names.append(str(name))
     if not isinstance(content, str):
         content = ""
 
+    # 工具调用先记进信号：模型到底调了什么工具，是后面做 RL 奖励信号的原料。
+    # （工具本身由 ST 执行，代理只记不改——见 st_director/tools.py 的分工说明。）
+    tool_signal = {}
+    if tool_names:
+        tool_signal = {
+            "tool_called": True,
+            "tool_names": tool_names,
+            "tool_count": len(tool_names),
+        }
+
     if not content.strip():
-        return {}
+        return tool_signal or {}
 
     try:
         from .review import review as review_output
@@ -241,8 +276,11 @@ def after_response(*, request: dict, response: dict | None, notes: list) -> dict
         return {"review_error": f"{type(err).__name__}: {err}"}
 
     if not result.findings:
-        return {"review_clean": True}
+        signal = {"review_clean": True}
+        signal.update(tool_signal)
+        return signal
 
     signal = result.as_signal()
     signal["review_detail"] = [f.as_dict() for f in result.findings][:5]
+    signal.update(tool_signal)
     return signal
