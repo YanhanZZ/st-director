@@ -140,6 +140,12 @@ def build_parser() -> argparse.ArgumentParser:
     conflicts.add_argument("--limit", type=int, default=50)
 
     memory_commands.add_parser("stats", help="记忆库统计")
+
+    vectors_cmd = memory_commands.add_parser(
+        "vectors", help="给存量记忆补向量（混合召回要用）"
+    )
+    vectors_cmd.add_argument("--model", default="", help="用哪个 embedding 模型（换模型后重算用）")
+    vectors_cmd.add_argument("--dry-run", action="store_true", help="只看会补哪些，不真写")
     return parser
 
 
@@ -173,6 +179,28 @@ def _cmd_explain(config, turn_id: str) -> int:
             print(f"  - {note}")
     else:
         print("诊断：这条记录看起来正常。")
+    return 0
+
+
+def cmd_memory_vectors(config, args) -> int:
+    """给存量记忆补向量。"""
+    from .memory.vectors import backfill_vectors
+
+    result = backfill_vectors(
+        config,
+        model=getattr(args, "model", "") or None,
+        dry_run=getattr(args, "dry_run", False),
+    )
+    if not result.get("ok"):
+        print(f"补向量失败：{result.get('error')}")
+        return 1
+    if result.get("dry_run"):
+        print(f"模型 {result['model']}：会补 {result['pending']} 条，已有 {result['skipped']} 条")
+        for text in result.get("samples") or []:
+            print(f"    {text[:40]}")
+        return 0
+    print(f"模型 {result['model']}：补了 {result['computed']} 条，已有 {result['skipped']} 条")
+    print(f"向量总数 {result['total']}")
     return 0
 
 
@@ -301,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
             "list": memory_runner.cmd_list,
             "conflicts": memory_runner.cmd_conflicts,
             "stats": memory_runner.cmd_stats,
+            "vectors": cmd_memory_vectors,
         }
         return handlers[args.memory_command](config, args)
     return run(config)

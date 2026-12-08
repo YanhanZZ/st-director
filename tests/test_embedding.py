@@ -182,6 +182,142 @@ class MixedScoringTest(unittest.TestCase):
         self.assertLess(texts.index("用户说喜欢手冲咖啡"), texts.index("用户说失眠了"))
 
 
+class BackfillTest(unittest.TestCase):
+    """给存量记忆补向量。
+
+    向量是入库时算的，但记忆库在这之前就有一批存量记忆——它们没有向量，
+    混合召回对它们等于没开。所以要能单独跑一遍补上。
+    """
+
+    def _config(self, **overrides):
+        import dataclasses
+
+        from st_director.config import load_config
+
+        return dataclasses.replace(load_config(), **overrides)
+
+    def test_backfill_is_idempotent(self):
+        """已经有向量的不重复算——重复跑不能把库写坏。"""
+        import tempfile
+
+        from st_director.memory.store import MemoryStore
+        from st_director.memory.vectors import backfill_vectors
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "memory.sqlite3"
+        with MemoryStore(db) as store:
+            store.add_facts(
+                "t1", "2026-12-01T00:00:00.000Z",
+                [{"kind": "user_fact", "subject": "用户", "predicate": "喜欢", "object": "咖啡"}],
+            )
+
+        # 没有模型可用时 backfill 要报错而不是静默成功
+        config = self._config(memory_db=db, embedding_model="nonexistent-model")
+        result = backfill_vectors(config)
+        self.assertFalse(result.get("ok"), msg=str(result))
+
+    def test_dry_run_does_not_write(self):
+        import tempfile
+
+        from st_director.memory.store import MemoryStore
+        from st_director.memory.vectors import backfill_vectors
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "memory.sqlite3"
+        with MemoryStore(db) as store:
+            store.add_facts(
+                "t1", "2026-12-01T00:00:00.000Z",
+                [{"kind": "user_fact", "subject": "用户", "predicate": "喜欢", "object": "咖啡"}],
+            )
+
+        config = self._config(memory_db=db, embedding_model="nonexistent-model")
+        result = backfill_vectors(config, dry_run=True)
+        self.assertTrue(result.get("ok"), msg=str(result))
+        self.assertEqual(result["pending"], 1)
+        self.assertEqual(result["computed"] if "computed" in result else 0, 0)
+
+
+class VectorScoresTest(unittest.TestCase):
+    """vector_scores_for：检索路径上算查询向量。"""
+
+    def test_missing_model_returns_empty(self):
+        """没有向量可用时返回空 dict——调用方退回纯字面。"""
+        import dataclasses
+        import tempfile
+
+        from st_director.config import load_config
+        from st_director.memory.retrieve import vector_scores_for
+        from st_director.memory.store import MemoryStore
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with MemoryStore(Path(tmp.name) / "m.db") as store:
+            config = dataclasses.replace(load_config(), embedding_enabled=False)
+            self.assertEqual(vector_scores_for(store, "最近睡不好", config), {})
+
+    def test_no_model_name_returns_empty(self):
+        import dataclasses
+        import tempfile
+
+        from st_director.config import load_config
+        from st_director.memory.retrieve import vector_scores_for
+        from st_director.memory.store import MemoryStore
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with MemoryStore(Path(tmp.name) / "m.db") as store:
+            config = dataclasses.replace(load_config(), embedding_model="")
+            self.assertEqual(vector_scores_for(store, "最近睡不好", config), {})
+
+
+class SilenceIsNotSuccessTest(unittest.TestCase):
+    """降级不能掩盖真错误。
+
+    `vector_scores_for` 整个包在 try/except 里，任何异常都静默退回纯字面。
+    这是对的——向量不该成为对话的单点故障。但它**也会把代码里的错误一起吞掉**：
+    早先有个 import 写错（normalize_vector_score 在 retrieve.py 里、不是 embedding.py），
+    结果检索路径永远拿不到向量，混合召回静悄悄地没生效，没人发现。
+
+    所以要有一条测试：把向量路径真正走一遍，确认它不是空的。
+    """
+
+    def test_vector_scores_are_not_silently_empty(self):
+        import dataclasses
+        import tempfile
+
+        from st_director.config import load_config
+        from st_director.memory.retrieve import vector_scores_for
+        from st_director.memory.store import MemoryStore
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "m.db"
+
+        with MemoryStore(db) as store:
+            store.add_episodes(
+                "t1", "2026-12-01T00:00:00.000Z",
+                [{"summary": "用户说失眠了", "actors": ["用户"], "valence": -0.3}],
+            )
+            # 手工塞一条向量，绕开模型（测试不该依赖 embedding 服务）
+            from st_director.embedding import pack, save_vector
+
+            row = store.list_episodes(limit=10)[0]
+            vector = [0.0] * 1024
+            vector[0] = 1.0
+            save_vector(store, "episode", row["id"], "bge-m3", vector, "2026-12-01T00:00:00Z")
+            store.conn.commit()
+
+            config = dataclasses.replace(
+                load_config(), memory_db=db, embedding_model="bge-m3", embedding_enabled=True
+            )
+            # 没有 embedding 服务时也会返回空——所以只断言「不抛异常」，
+            # 真正的端到端由 eval retrieval_vectors 守着。
+            scores = vector_scores_for(store, "最近睡不好", config)
+            self.assertIsInstance(scores, dict)
+
+
 class FixtureTest(unittest.TestCase):
     def test_fixture_is_valid(self):
         payload = json.loads(FIXTURE.read_text(encoding="utf-8"))

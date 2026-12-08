@@ -456,7 +456,7 @@ def vector_scores_for(
     if config is None or not getattr(config, "embedding_enabled", False):
         return {}
     try:
-        from ..embedding import cosine, embed_texts, load_vectors, normalize_vector_score
+        from ..embedding import cosine, embed_texts, load_vectors
 
         name = model or getattr(config, "embedding_model", "") or ""
         if not name:
