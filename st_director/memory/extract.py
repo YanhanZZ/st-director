@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 
 from ..config import Config
 from ..upstream import open_upstream, resolve_model
@@ -400,6 +400,20 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], lis
 # ---------- 单轮抽取 ----------
 
 
+def _vectorized_objects(store, kind: str, model: str) -> set:
+    """已经算过向量的记忆 id。
+
+    用来避免重复算——抽取器可能重跑同一轮（--force、失败重试）。
+    """
+    try:
+        rows = store.conn.execute(
+            "SELECT ref_id FROM embeddings WHERE kind=? AND model=?", (kind, model)
+        ).fetchall()
+        return {row["ref_id"] for row in rows}
+    except Exception:
+        return set()
+
+
 def extract_turn(
     store,
     record: dict,
@@ -409,8 +423,12 @@ def extract_turn(
     include_assistant: bool = True,
     relationship_enabled: bool = True,
     guards: dict | None = None,
+    config=None,
 ) -> TurnResult:
-    """对一条轨迹记录做抽取。llm 是 messages -> raw text 的可调用对象，方便测试替换。"""
+    """对一条轨迹记录做抽取。llm 是 messages -> raw text 的可调用对象，方便测试替换。
+
+    `config` 用来开向量化——没有它（测试里常见）就跳过向量，行为和从前一样。
+    """
     turn_id = record.get("turn_id", "")
     turn_ts = record.get("ts_start", "")
     user_text, assistant_text = turn_texts(record)
@@ -443,6 +461,43 @@ def extract_turn(
     added = store.add_facts(turn_id, turn_ts, facts)
     episodes_added = store.add_episodes(turn_id, turn_ts, episodes)
     loops_added = store.add_open_loops(turn_id, turn_ts, loops) if loops else 0
+
+    # 向量化：写库之后立刻算，把向量一起存下来。
+    # 放在这里是因为这是**唯一**会批量产生新记忆的地方——一次调用算几十条，
+    # 比检索路径上逐条算便宜得多。
+    #
+    # 失败不影响记忆写入：向量是增强，不是依赖。没有向量的记忆照样能用，
+    # 只是检索退回纯字面而已。
+    if not dry_run and config is not None and getattr(config, "embedding_enabled", False):
+        try:
+            from ..embedding import embed_texts, save_vector
+
+            model = getattr(config, "embedding_model", "") or ""
+            if model:
+                store.commit()  # 先把 id 落库，add_facts 返回的才是最终 id
+                new_facts = store.list_facts(limit=10000, include_retracted=False)
+                new_episodes = store.list_episodes(limit=10000)
+                # 只给这轮新加的算——老的已经有向量了
+                pending_facts = [
+                    row for row in new_facts
+                    if row["turn_id"] == turn_id and row["object"] not in _vectorized_objects(store, "fact", model)
+                ]
+                pending_episodes = [
+                    row for row in new_episodes if row["turn_id"] == turn_id
+                ]
+                texts = [row["statement"] for row in pending_facts] + [
+                    row["summary"] for row in pending_episodes
+                ]
+                if texts:
+                    vectors = embed_texts(config, texts, model=model)
+                    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+                    for row, vector in zip(pending_facts, vectors[: len(pending_facts)]):
+                        save_vector(store, "fact", row["id"], model, vector, now_iso)
+                    for row, vector in zip(pending_episodes, vectors[len(pending_facts):]):
+                        save_vector(store, "episode", row["id"], model, vector, now_iso)
+                    store.commit()
+        except Exception as err:  # 向量化失败不影响记忆写入
+            warnings.append(f"向量化失败：{type(err).__name__}: {err}")
 
     relationship = None
     if relationship_enabled:

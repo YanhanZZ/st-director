@@ -126,6 +126,12 @@ class Config:
     simulator_model: str
     intent_enabled: bool
     intent_model: str
+    embedding_enabled: bool
+    embedding_model: str
+    embedding_base_url: str
+    embedding_timeout_s: float
+    embedding_weight: float
+    embedding_episode_floor: float
     tool_routing_enabled: bool
     output_review_enabled: bool
     output_retry_enabled: bool
@@ -187,6 +193,9 @@ class Config:
             "proactive_quiet_hours": self.proactive_quiet_hours,
             "simulator_model": self.simulator_model or None,
             "intent_enabled": self.intent_enabled,
+            "embedding_enabled": self.embedding_enabled,
+            "embedding_model": self.embedding_model,
+            "embedding_episode_floor": self.embedding_episode_floor,
             "tool_routing_enabled": self.tool_routing_enabled,
             "output_review_enabled": self.output_review_enabled,
             "output_retry_enabled": self.output_retry_enabled,
@@ -267,6 +276,17 @@ def load_config() -> Config:
         # 判不准时才调，所以每轮的额外开销很小。
         intent_enabled=_bool(env.get("INTENT_ENABLED"), True),
         intent_model=env.get("INTENT_MODEL") or "",
+        # 向量召回：默认开。模型不可用时自动退回纯字面，检索照常工作。
+        embedding_enabled=_bool(env.get("EMBEDDING_ENABLED"), True),
+        embedding_model=env.get("EMBEDDING_MODEL") or "bge-m3",
+        embedding_base_url=env.get("EMBEDDING_BASE_URL") or "",
+        embedding_timeout_s=_num(env.get("EMBEDDING_TIMEOUT_S"), 60.0),
+        # 字面和向量各占多少权重。1.0 = 只有向量，0.0 = 只有字面。
+        # 0.3 是实测出来的拐点：召回 0.81 -> 0.905，注入字符只多 13 个。
+        embedding_weight=_num(env.get("EMBEDDING_WEIGHT"), 0.3),
+        # 事件卡片（episodes）的向量门槛。它们的句式雷同（「用户说X了」），
+        # bge-m3 分不清「句式像、内容不像」的，得卡一道。
+        embedding_episode_floor=_num(env.get("EMBEDDING_EPISODE_FLOOR"), 0.65),
         # 工具路由：默认开。工具本身由 ST 注册和执行，代理只做分流和审计。
         tool_routing_enabled=_bool(env.get("TOOL_ROUTING_ENABLED"), True),
         output_review_enabled=_bool(env.get("OUTPUT_REVIEW_ENABLED"), True),

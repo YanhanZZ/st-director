@@ -60,6 +60,23 @@ def flatten(report: dict) -> dict:
             "cases",
         ):
             flat[f"extraction.{key}"] = extraction[key]
+    vectors = report.get("retrieval_vectors")
+    if vectors:
+        for key in (
+            "queries",
+            "expected_total",
+            "expected_hit",
+            "recall",
+            "precision",
+            "f1",
+            "retrieval_items",
+            "useful_items",
+            "noise_items",
+            "core_items",
+            "open_loop_missing",
+            "avg_chars",
+        ):
+            flat[f"retrieval_vectors.{key}"] = vectors[key]
     retrieval = report.get("retrieval")
     if retrieval:
         for key in (
@@ -187,6 +204,10 @@ def build_report(
         report["extraction"] = aggregate(scores)
     if what in ("all", "retrieval"):
         report["retrieval"] = run_retrieval()
+    if what in ("all", "retrieval_vectors"):
+        # 混合召回单独报：向量路径和纯字面路径是两个不同的配置，
+        # 混在一个数里看不出是哪个退化了。
+        report["retrieval_vectors"] = run_retrieval(params={"use_vectors": True})
     if what in ("all", "conflicts"):
         report["conflicts"] = run_conflicts()
     if what in ("all", "relationship"):
@@ -367,6 +388,10 @@ def cmd_eval(config: Config, args) -> int:
     if "retrieval" in report:
         print("== 检索 ==")
         print(render_retrieval(report["retrieval"]))
+        print()
+    if "retrieval_vectors" in report:
+        print("== 检索（混合召回：字面 + 向量） ==")
+        print(render_retrieval(report["retrieval_vectors"]))
         print()
     if "conflicts" in report:
         print("== 冲突 ==")

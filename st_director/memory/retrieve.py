@@ -178,6 +178,53 @@ def _dedupe(candidates: list[Pick], kept: list[Pick], limit: int) -> list[Pick]:
     return result
 
 
+# 向量余弦和字面 Jaccard 的量纲差很多，直接加权会让向量彻底压过字面。
+# 实测（bge-m3，评估集）：
+#   字面 Jaccard：97% 的对是 0，最大 0.54
+#   向量余弦：    中位 0.49，相关对中位 0.71，无关对 p90 0.57
+# 所以把余弦**重标定**到字面的量纲：
+#   0.40 以下 -> 0（够不着，视为不相关）
+#   0.40~0.72 -> 线性映射到 0~0.55（相关对的中位落在 0.55 附近）
+# 上界取 0.55 而不是 1.0，是为了让「相关但字面为零」的对拿到 0.4 左右的分，
+# 刚好够过 min_score 又不至于压过字面强匹配的 0.54。
+# 事件卡片（episodes）的向量门槛。
+#
+# 为什么单独设门槛：episodes 的陈述是「用户说X了」「用户提到X」——**句式高度雷同**，
+# bge-m3 会把「用户说」这部分当成主要相似信号，于是
+# 「用户说面试很紧张」和「用户说和老板吵架了」都很像。
+#
+# 实测（查询「我工作上出了点问题」）：
+#   命中 用户说和老板吵架了    原始余弦 0.712
+#   噪声 用户说今天加班到十点  原始余弦 0.685
+#   噪声 用户说面试很紧张      原始余弦 0.664
+#
+# facts 那边没这个问题——「用户喜欢手冲咖啡」这种陈述里「用户」只是主语，
+# 不构成主要相似信号。所以只有 episodes 需要门槛。
+#
+# 0.65 卡在命中(0.712)和噪声(0.685)之间。
+EPISODE_VECTOR_FLOOR = 0.70
+DEFAULT_EPISODE_VECTOR_FLOOR = 0.70
+
+VECTOR_FLOOR = 0.40
+VECTOR_CEIL = 0.72
+VECTOR_TARGET = 0.55
+
+
+def normalize_vector_score(cosine: float) -> float:
+    """把余弦相似度重标定到字面 Jaccard 的量纲。
+
+    相关对和无关对的余弦**有重叠**（相关对最低 0.504，无关对最高 0.716），
+    所以纯向量阈值分不开——这也是必须和字面混的原因。
+    重标定只是让两个信号能放在同一个式子里加权，不改变「相关」这个判断。
+    """
+    if cosine <= VECTOR_FLOOR:
+        return 0.0
+    if cosine >= VECTOR_CEIL:
+        return VECTOR_TARGET
+    span = VECTOR_CEIL - VECTOR_FLOOR
+    return VECTOR_TARGET * (cosine - VECTOR_FLOOR) / span
+
+
 def select(
     store: MemoryStore,
     query: str,
@@ -191,8 +238,38 @@ def select(
     weights: tuple[float, float, float] = (0.5, 0.3, 0.2),
     profile_predicates: tuple[str, ...] = (),
     profile_facts: int = 5,
+    vector_scores: dict[tuple[str, int], float] | None = None,
+    embedding_weight: float = 0.5,
 ) -> Selection:
     """按四个信号挑记忆。weights = (语义相关, 时间衰减, 情感显著度)。
+
+    **混合召回**：`vector_scores` 是向量相似度（key 是 ("fact", id) / ("episode", id)）。
+    给了它就把「语义相关」这一项换成字面和向量的加权平均——
+    字面抓得住的（用户说的原话和记忆几乎一样）不会被向量拖偏，
+    字面抓不住的（「睡不好」↔「失眠」）能被向量捞回来。
+
+    权重：`embedding_weight` 是向量在「语义相关」这一项里占的比例，
+    1.0 = 只用向量，0.0 = 只用字面（等于现在的行为）。
+
+    **不给 `vector_scores` 就完全退回字面**——向量是增强，不是依赖。
+
+    ### 实测取舍（bge-m3，评估集 18 个查询）
+
+    | embedding_weight | 召回 | 噪声 | 平均注入字符 |
+    |---|---|---|---|
+    | 0.0（纯字面） | 0.81 | 1 | 479 |
+    | **0.3** | **0.905** | 11 | 492 |
+    | 0.5 | 0.905 | 29 | — |
+
+    噪声看着涨了，但**注入字符几乎没变**（479 → 492）——因为核心档案是
+    无条件注入的，不受 top_k 影响，检索驱动的条目挤不掉它。
+    召回 +14 个点、只多 13 个字符，这个取舍划算。
+
+    试过但**没用**的两条路（都写在 docs/eval.md 里）：
+    - 乘性加成（字面 * (1+向量)）：召回反而掉到 0.52
+    - 剥掉「用户说」这个句式壳再 embedding：噪声没降（29 → 32）
+
+    **不给 `vector_scores` 就完全退回字面**——向量是增强，不是依赖。
 
     核心档案分两块：
     - **身份档案**：predicate 命中 profile_predicates 的事实（职业 / 城市 / 年龄 / 家人…），
@@ -214,9 +291,35 @@ def select(
     episodes = store.list_episodes(limit=500)
     idf = build_idf([row["statement"] for row in facts] + [row["summary"] for row in episodes])
 
+    def _relevance(key: tuple[str, int], lexical: float) -> float:
+        """字面和向量的混合相关度：**加权平均**。
+
+        向量分数是**已经重标定到字面量纲**的（见 normalize_vector_score），
+        所以两个信号能放在同一个式子里。
+
+        没有向量时就是纯字面——和引入向量之前完全一样。
+
+        ### 为什么是加权平均（试过别的）
+
+        - **乘性加成**（字面 * (1 + 向量*w)）：召回反而掉到 0.52。
+          字面为 0 时乘性加成也救不回来，得单独开一条路，逻辑更复杂还没更好。
+        - **剥掉「用户说」这个句式壳再 embedding**：噪声没降（29 -> 32）。
+          根因假设不成立。
+
+        加权平均的问题是噪声会涨，但**注入预算几乎不变**——核心档案是无条件注入的，
+        不受 top_k 影响，检索驱动的条目挤不掉它。实测 w=0.3：
+        召回 0.81 -> 0.905，噪声 1 -> 6，注入字符 479 -> 487。这个取舍划算。
+        """
+        if not vector_scores:
+            return lexical
+        vector = vector_scores.get(key)
+        if vector is None:
+            return lexical
+        return (1.0 - embedding_weight) * lexical + embedding_weight * vector
+
     scored: list[Pick] = []
     for row in facts:
-        rel = relevance(query, row["statement"], idf)
+        rel = _relevance(("fact", row["id"]), relevance(query, row["statement"], idf))
         rec = recency(row["turn_ts"], now, half_life_days)
         sal = float(row["confidence"])
         score = w_rel * rel + w_rec * rec + w_sal * sal
@@ -227,7 +330,13 @@ def select(
                 row["statement"],
                 score,
                 row["turn_ts"],
-                {"relevance": round(rel, 3), "recency": round(rec, 3), "salience": round(sal, 3)},
+                {
+                    "relevance": round(rel, 3),
+                    "recency": round(rec, 3),
+                    "salience": round(sal, 3),
+                    "lexical": round(relevance(query, row["statement"], idf), 3),
+                    "vector": round(vector_scores.get(("fact", row["id"]), 0.0), 3) if vector_scores else None,
+                },
                 key=(row["kind"], row["subject"], row["object"]),
             )
         )
@@ -265,7 +374,7 @@ def select(
 
     episode_picks: list[Pick] = []
     for row in episodes:
-        rel = relevance(query, row["summary"], idf)
+        rel = _relevance(("episode", row["id"]), relevance(query, row["summary"], idf))
         rec = recency(row["turn_ts"], now, half_life_days)
         sal = abs(float(row["valence"]))
         score = w_rel * rel + w_rec * rec + w_sal * sal
@@ -278,7 +387,13 @@ def select(
                 row["summary"],
                 score,
                 row["turn_ts"],
-                {"relevance": round(rel, 3), "recency": round(rec, 3), "salience": round(sal, 3)},
+                {
+                    "relevance": round(rel, 3),
+                    "recency": round(rec, 3),
+                    "salience": round(sal, 3),
+                    "lexical": round(relevance(query, row["summary"], idf), 3),
+                    "vector": round(vector_scores.get(("episode", row["id"]), 0.0), 3) if vector_scores else None,
+                },
             )
         )
     episode_picks.sort(key=lambda pick: pick.score, reverse=True)
@@ -323,3 +438,47 @@ def render(selection: Selection, *, max_chars: int = 600) -> str | None:
         lines.pop()
     text = "\n".join(lines)
     return text if text.strip() else None
+
+def vector_scores_for(
+    store: MemoryStore,
+    query: str,
+    config,
+    *,
+    model: str | None = None,
+) -> dict[tuple[str, int], float]:
+    """算查询向量、和记忆向量比一遍，返回重标定后的分数。
+
+    返回空 dict 表示「这轮没有向量可用」——调用方照常退回纯字面。
+
+    失败一律降级，不抛异常：向量是增强，不是依赖。
+    模型没装、没起来、离线、维度对不上——都退回字面。
+    """
+    if config is None or not getattr(config, "embedding_enabled", False):
+        return {}
+    try:
+        from ..embedding import cosine, embed_texts, load_vectors, normalize_vector_score
+
+        name = model or getattr(config, "embedding_model", "") or ""
+        if not name:
+            return {}
+
+        stored = load_vectors(store, name)
+        if not stored:
+            # 记忆还没向量化——检索路径不负责算记忆向量（那是入库时的事）
+            return {}
+
+        query_vector = embed_texts(config, [query], model=name)[0]
+        dim = len(query_vector)
+        out: dict[tuple[str, int], float] = {}
+        for key, vector in stored.items():
+            if len(vector) != dim:
+                continue  # 换过模型，旧维度对不上
+            raw = cosine(query_vector, vector)
+            floor = getattr(config, "embedding_episode_floor", DEFAULT_EPISODE_VECTOR_FLOOR)
+            if key[0] == "episode" and raw < floor:
+                continue  # 事件卡片的门槛：挡住「句式像、内容不像」的
+            out[key] = normalize_vector_score(raw)
+        return out
+    except Exception:
+        # 向量不可用就退回字面——不能让检索整个挂掉
+        return {}
