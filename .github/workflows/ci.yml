@@ -45,6 +45,10 @@ jobs:
             --replay tests/fixtures/longhorizon_replay.json \
             --check-baseline tests/fixtures/longhorizon_baseline.json
 
+      # 出戏检测：跑金标准上的误报 / 漏报。确定性，不需要模型和网络。
+      - name: 出戏检测金标准
+        run: python -m st_director eval ooc --check-baseline tests/fixtures/eval_baseline.json
+
       - name: 语法检查
         run: python -m compileall -q st_director tools tests
 

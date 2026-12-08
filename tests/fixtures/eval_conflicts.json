@@ -67,6 +67,28 @@
       "add": [{"kind": "user_fact", "subject": "用户的朋友", "predicate": "职业", "object": "程序员", "statement": "用户的朋友是程序员"}],
       "expect_conflicts": 0,
       "expect_unresolved_after": 0
+    },
+    {
+      "id": "conf_08",
+      "desc": "谓词改成别的属性后，冲突应消失（不再是同一属性）",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员", "statement": "用户是程序员"}],
+      "expect_conflicts": 1,
+      "action": {"type": "edit", "target": "add", "index": 0, "changes": {"predicate": "爱好", "statement": "用户的爱好是程序员"}},
+      "expect_unresolved_after": 0
+    },
+    {
+      "id": "conf_09",
+      "desc": "改到别的属性后又改回来，冲突应重新成立",
+      "seed": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+      "add": [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员", "statement": "用户是程序员"}],
+      "expect_conflicts": 1,
+      "actions": [
+        {"type": "edit", "target": "add", "index": 0, "changes": {"predicate": "爱好", "statement": "用户的爱好是程序员"}},
+        {"type": "edit", "target": "add", "index": 0, "changes": {"predicate": "职业", "statement": "用户是程序员"}}
+      ],
+      "expect_unresolved_mid": 0,
+      "expect_unresolved_after": 1
     }
   ]
 }

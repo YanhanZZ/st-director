@@ -70,7 +70,8 @@ CREATE TABLE IF NOT EXISTS conflicts (
     fact_b      INTEGER NOT NULL REFERENCES facts(id),
     reason      TEXT NOT NULL,
     created_at  TEXT NOT NULL,
-    resolved    INTEGER NOT NULL DEFAULT 0
+    resolved    INTEGER NOT NULL DEFAULT 0,
+    resolved_by TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_conflict_pair ON conflicts (fact_a, fact_b);
 
@@ -162,6 +163,7 @@ class MemoryStore:
             ("facts", "status", "status TEXT NOT NULL DEFAULT 'active'"),
             ("facts", "note", "note TEXT"),
             ("open_loops", "note", "note TEXT"),
+            ("conflicts", "resolved_by", "resolved_by TEXT"),
         ):
             columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if column not in columns:
@@ -474,30 +476,115 @@ class MemoryStore:
 
     # ---------- 用户纠错 ----------
 
-    def _resolve_conflicts_for(self, fact_id: int) -> None:
-        """这条事实变了之后，重新判断它涉及的冲突还成不成立。
+    @staticmethod
+    def _still_conflicting(a, b) -> bool:
+        """这两条事实现在还算不算冲突。
 
-        两条都还在、且仍然不一致才算冲突：用户否认了其中一条，或者把它改得和另一条一致，
-        冲突就自动收敛——这就是目前唯一的自动裁决规则。剩下的（谁更新、谁更可信）
-        故意不猜，因为分不清「用户改口」和「这个属性本来就允许多个值」。
+        口径必须和 add_facts 造冲突时**完全一致**：同一 kind + subject + predicate，
+        但取值不同，且两条都还活着。
+
+        早先这里比的是四元组「不相等」，于是谓词一改（职业 -> 工作）就算还冲突——
+        属性已经分叉、根本不是同一个属性了，冲突却赖着不走。
         """
-        rows = self.conn.execute(
-            "SELECT id, fact_a, fact_b FROM conflicts WHERE (fact_a=? OR fact_b=?) AND resolved=0",
+        if a is None or b is None:
+            return False
+        if a["status"] != "active" or b["status"] != "active":
+            return False
+        if (a["kind"], a["subject"], a["predicate"]) != (b["kind"], b["subject"], b["predicate"]):
+            return False
+        return a["object"] != b["object"]
+
+    def _sync_conflicts_for(self, fact_id: int) -> None:
+        """这条事实变了之后，把它参与的冲突重新算一遍：既收敛已经不成立的，也补上新成立的。
+
+        双向的，缺一不可：
+
+        - **收敛**：用户否认了其中一条，或者把它改得和另一条一致（或者改到不同属性上），
+          冲突自动解决。
+        - **重新成立**：谓词改走又改回来，冲突要能重新出现。早先只查 resolved=0 的行，
+          一旦收敛就再也回不来了。
+
+        `resolved_by` 区分自动收敛和人工裁决：人工拍过板的冲突不会被自动逻辑推翻。
+
+        剩下的（谁更新、谁更可信）故意不猜，因为分不清「用户改口」和「这个属性本来就
+        允许多个值」——那是给未来的裁决接口留的位置。
+        """
+        row = self.conn.execute("SELECT * FROM facts WHERE id=?", (fact_id,)).fetchone()
+        if row is None:
+            return
+
+        # 1) 已经在库的冲突：按当前状态重新判断
+        existing = self.conn.execute(
+            "SELECT id, fact_a, fact_b, resolved, resolved_by FROM conflicts "
+            "WHERE fact_a=? OR fact_b=?",
             (fact_id, fact_id),
         ).fetchall()
-        for row in rows:
-            a = self.conn.execute("SELECT * FROM facts WHERE id=?", (row["fact_a"],)).fetchone()
-            b = self.conn.execute("SELECT * FROM facts WHERE id=?", (row["fact_b"],)).fetchone()
-            still = (
-                a is not None
-                and b is not None
-                and a["status"] == "active"
-                and b["status"] == "active"
-                and (a["kind"], a["subject"], a["predicate"], a["object"])
-                != (b["kind"], b["subject"], b["predicate"], b["object"])
-            )
-            if not still:
-                self.conn.execute("UPDATE conflicts SET resolved=1 WHERE id=?", (row["id"],))
+        for conflict in existing:
+            a = self.conn.execute("SELECT * FROM facts WHERE id=?", (conflict["fact_a"],)).fetchone()
+            b = self.conn.execute("SELECT * FROM facts WHERE id=?", (conflict["fact_b"],)).fetchone()
+            if self._still_conflicting(a, b):
+                # 冲突仍然成立：之前被自动收敛过的要重新打开，人工裁决过的保持不动
+                if conflict["resolved"] and conflict["resolved_by"] != "manual":
+                    self.conn.execute(
+                        "UPDATE conflicts SET resolved=0, resolved_by=NULL WHERE id=?",
+                        (conflict["id"],),
+                    )
+            elif not conflict["resolved"]:
+                self.conn.execute(
+                    "UPDATE conflicts SET resolved=1, resolved_by='auto' WHERE id=?",
+                    (conflict["id"],),
+                )
+
+        # 2) 改写属性之后可能撞上别的事实——这种冲突原来根本没被记录过
+        if row["status"] != "active":
+            return
+        others = self.conn.execute(
+            "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? "
+            "AND object != ? AND id != ? AND status='active'",
+            (row["kind"], row["subject"], row["predicate"], row["object"], fact_id),
+        ).fetchall()
+        for other in others:
+            a, b = sorted((fact_id, other["id"]))
+            conflict = self.conn.execute(
+                "SELECT id, resolved, resolved_by FROM conflicts WHERE fact_a=? AND fact_b=?",
+                (a, b),
+            ).fetchone()
+            if conflict is None:
+                self.conn.execute(
+                    "INSERT INTO conflicts (fact_a, fact_b, reason, created_at) VALUES (?,?,?,?)",
+                    (a, b, "同一 kind+subject+predicate，取值不同", now_iso()),
+                )
+            elif conflict["resolved"] and conflict["resolved_by"] != "manual":
+                self.conn.execute(
+                    "UPDATE conflicts SET resolved=0, resolved_by=NULL WHERE id=?",
+                    (conflict["id"],),
+                )
+
+    # 旧名字保留：外部和历史测试都按这个名字调
+    _resolve_conflicts_for = _sync_conflicts_for
+
+    def resolve_conflict(self, conflict_id: int, how: str = "manual", note: str = "") -> bool:
+        """人工裁决一条冲突。
+
+        `how` 取 'manual'（人拍板）或 'auto'（自动判定）。人工裁决过的冲突
+        不会被后续的自动收敛 / 重新打开逻辑推翻——`resolved_by` 就是这个标记。
+        """
+        if how not in ("manual", "auto"):
+            return False
+        cursor = self.conn.execute(
+            "UPDATE conflicts SET resolved=1, resolved_by=? WHERE id=?",
+            (how, conflict_id),
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def reopen_conflict(self, conflict_id: int) -> bool:
+        """把一条已裁决的冲突重新摆回待处理。"""
+        cursor = self.conn.execute(
+            "UPDATE conflicts SET resolved=0, resolved_by=NULL WHERE id=?", (conflict_id,)
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
 
     def retract_fact(self, fact_id: int, note: str = "") -> bool:
         """用户否认一条事实：标记为 retracted，之后不再注入。"""

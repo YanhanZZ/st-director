@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
         choices=[
             "all", "extract", "retrieval", "conflicts", "relationship", "proactive",
-            "longhorizon", "simulate",
+            "ooc", "longhorizon", "simulate",
         ],
     )
     evaluate.add_argument("--turns", type=int, default=0, help="长程评估只跑前 N 轮")

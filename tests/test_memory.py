@@ -426,6 +426,93 @@ class CorrectionTest(unittest.TestCase):
         self.assertTrue(self.store.edit_fact(self.fact_id, {"kind": "user_preference"}))
 
 
+class ConflictResolutionTest(unittest.TestCase):
+    """冲突的自动收敛与重新成立。
+
+    早先的判定把「同一属性异取值」写成了「四元组不相等」，于是谓词一改
+    （职业 -> 工作）冲突还赖着不走；又因为只查 resolved=0 的行，
+    一旦收敛就再也回不来。这里把这些行为钉住。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = MemoryStore(Path(self.tmp.name) / "memory.sqlite3")
+        self.addCleanup(self.store.close)
+
+    def _two_conflicting(self):
+        """两条同属性异取值的事实，返回它们的 id。"""
+        self.store.add_facts(
+            "t1",
+            "2026-12-01T00:00:00.000Z",
+            [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师"}],
+        )
+        self.store.add_facts(
+            "t2",
+            "2026-12-02T00:00:00.000Z",
+            [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "程序员"}],
+        )
+        rows = self.store.list_facts(limit=10)
+        ids = {row["object"]: row["id"] for row in rows}
+        return ids["插画师"], ids["程序员"]
+
+    def test_conflict_is_detected(self):
+        self._two_conflicting()
+        self.assertEqual(len(self.store.list_conflicts()), 1)
+
+    def test_retract_one_side_resolves(self):
+        a, _ = self._two_conflicting()
+        self.store.retract_fact(a, "用户否认")
+        self.assertEqual(len(self.store.list_conflicts()), 0)
+
+    def test_edit_to_same_value_resolves(self):
+        a, _ = self._two_conflicting()
+        self.store.edit_fact(a, {"object": "程序员", "statement": "用户是程序员"})
+        self.assertEqual(len(self.store.list_conflicts()), 0)
+
+    def test_edit_to_different_predicate_resolves(self):
+        """谓词改到别的属性上，就不是同一个属性了，冲突该消失。"""
+        a, _ = self._two_conflicting()
+        self.store.edit_fact(a, {"predicate": "爱好", "statement": "用户的爱好是插画师"})
+        self.assertEqual(len(self.store.list_conflicts()), 0)
+
+    def test_conflict_reopens_when_predicate_comes_back(self):
+        """谓词改走又改回来，冲突要能重新成立——早先只查 resolved=0，回不来了。"""
+        a, _ = self._two_conflicting()
+        self.store.edit_fact(a, {"predicate": "爱好", "statement": "用户的爱好是插画师"})
+        self.assertEqual(len(self.store.list_conflicts()), 0)
+        self.store.edit_fact(a, {"predicate": "职业", "statement": "用户是插画师"})
+        self.assertEqual(len(self.store.list_conflicts()), 1)
+
+    def test_edit_creating_new_conflict_is_recorded(self):
+        """改写属性之后撞上另一条事实，这种冲突原来根本没被记录过。"""
+        a, _ = self._two_conflicting()
+        self.store.edit_fact(a, {"predicate": "爱好", "statement": "用户的爱好是插画师"})
+        self.assertEqual(len(self.store.list_conflicts()), 0)
+        # 「职业」上还有别的取值吗？没有——换句话说，改到「爱好」后应与爱好类的另一条撞上
+        self.store.add_facts(
+            "t3",
+            "2026-12-03T00:00:00.000Z",
+            [{"kind": "user_fact", "subject": "用户", "predicate": "爱好", "object": "手冲咖啡"}],
+        )
+        self.store.edit_fact(a, {"object": "攀岩", "statement": "用户的爱好是攀岩"})
+        self.assertEqual(len(self.store.list_conflicts()), 1)
+
+    def test_manual_resolution_is_not_overridden(self):
+        """人工裁决过的冲突，不该被自动逻辑推翻。"""
+        a, _ = self._two_conflicting()
+        conflict_id = self.store.list_conflicts()[0]["id"]
+        self.store.resolve_conflict(conflict_id, "manual", "两个都留着")
+        self.assertEqual(len(self.store.list_conflicts()), 0)
+        # 再改一次属性，自动逻辑不该把它重新打开
+        self.store.edit_fact(a, {"object": "咖啡师", "statement": "用户是咖啡师"})
+        self.assertEqual(len(self.store.list_conflicts()), 0)
+        row = self.store.conn.execute(
+            "SELECT resolved, resolved_by FROM conflicts WHERE id=?", (conflict_id,)
+        ).fetchone()
+        self.assertEqual((row["resolved"], row["resolved_by"]), (1, "manual"))
+
+
 class ExtractTurnTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
