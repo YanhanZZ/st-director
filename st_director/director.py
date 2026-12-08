@@ -67,13 +67,52 @@ def summarize_request(body: dict) -> dict:
     }
 
 
+def _detect_intent(body: dict, config) -> dict | None:
+    """识别这一轮的意图，只返回结论，不改请求。
+
+    放在 before_request 最前面算：意图决定这轮走哪条路（后面要开工具通路、
+    要不要换注入策略），所以得先知道意图。
+
+    算不出来就返回 None——**意图识别不能挡住对话**。
+    """
+    try:
+        if config is None or not getattr(config, "intent_enabled", False):
+            return None
+
+        from .intent import classify
+        from .memory.extract import content_to_text
+
+        messages = body.get("messages") or []
+        text = ""
+        for message in reversed(messages):
+            if isinstance(message, dict) and message.get("role") == "user":
+                text = content_to_text(message.get("content"))
+                break
+        if not text.strip():
+            return None
+
+        result = classify(config, text)
+        note = result.as_signal()
+        note["intent_reason"] = result.reason
+        return note
+    except Exception as err:  # 意图识别出错不能影响对话
+        return {"intent_error": f"{type(err).__name__}: {err}"}
+
+
 def before_request(*, body: dict, turn_id: str, config=None) -> dict:
     """转发前调用。返回 {"body": ..., "notes": [...]}；body 可以是改写后的请求体。
 
     记忆注入：把检索到的长期记忆作为一条 system 消息追加到请求末尾。
     安全边界指令在它之后由 server 追加，所以顺序是「原消息 → 记忆 → 边界」。
+
+    意图识别：只算不改。结论进 notes（进而进轨迹日志的 signals），
+    供后面的路由用——**不改台词、不改记忆、不动工具通路**。
     """
     notes: list[dict] = []
+    intent_note = _detect_intent(body, config)
+    if intent_note is not None:
+        notes.append(intent_note)
+
     if config is None or not getattr(config, "memory_inject", False):
         return {"body": body, "notes": notes}
 

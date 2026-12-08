@@ -112,12 +112,14 @@ async function refresh() {
             api('/memory/open-loops?status=open'),
             api('/memory/conflicts?limit=20'),
             api('/memory/flagged?limit=20').catch(() => ({ flagged: [] })),
+            api('/memory/intents?limit=15').catch(() => ({ intents: [] })),
         ]);
         setStatus(`事实 ${stats.facts}（已否认 ${stats.facts_retracted}）· 未闭合 ${stats.open_loops_open} · 冲突 ${stats.conflicts_unresolved}`);
         renderFacts(facts.facts || []);
         renderLoops(loops.open_loops || []);
         renderConflicts(conflicts.conflicts || []);
         renderFlagged(flagged.flagged || []);
+        renderIntents(intents.intents || []);
     } catch (error) {
         setStatus(`连不上代理：${error.message}`, true);
     }
@@ -295,6 +297,32 @@ function renderConflicts(conflicts) {
     }
 }
 
+// 最近几轮的意图判定。用于确认分流对不对——判错了用户能一眼看出来。
+function renderIntents(items) {
+    const box = document.getElementById('std_intents');
+    if (!box) return;
+    box.replaceChildren();
+    if (!items.length) {
+        box.append(el('div', { class: 'std-empty', text: '还没有记录到意图判定。' }));
+        return;
+    }
+    const sourceName = { rule: '规则', model: '模型', default: '降级' };
+    for (const item of items) {
+        box.append(
+            el('div', { class: 'std-item' }, [
+                el('div', { class: 'std-conflict-side' }, [
+                    el('span', { class: 'std-conflict-tag', text: item.intent || '?' }),
+                    el('span', { text: item.user_text || '' }),
+                ]),
+                el('div', {
+                    class: 'std-item-meta',
+                    text: `${sourceName[item.source] || item.source || ''} · ${String(item.ts || '').slice(11, 16)}`,
+                }),
+            ]),
+        );
+    }
+}
+
 // 被输出侧审核标记过的回复。出戏 / 内容越界 / 安全闭环没闭上都会落在这里。
 function renderFlagged(items) {
     const box = document.getElementById('std_flagged');
@@ -450,6 +478,7 @@ function buildPanel() {
     );
 
     for (const [id, title] of [
+        ['std_intents', '最近的意图判定'],
         ['std_flagged', '被标记的回复（出戏 / 越界）'],
         ['std_proactive', '主动消息（到点的事）'],
         ['std_loops', '还没完成的事'],

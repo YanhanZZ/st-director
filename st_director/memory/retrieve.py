@@ -65,10 +65,26 @@ def relevance(query: str, text: str, idf: dict[str, float] | None = None) -> flo
 
 
 def _parse_ts(value: str):
+    """解析时间戳，统一成**带时区**的 UTC 时间。
+
+    为什么必须统一：时间戳是拿来做时间衰减的，要和 `datetime.now(timezone.utc)`
+    相减。库里可能混着几种格式——
+    - `2026-12-07T08:10:31.797Z`（带 Z，正常路径）
+    - `2026-12-08T00:00:00`（不带时区，导入角色卡之类会带进来）
+
+    不带时区的那条解析出来是 naive，和 aware 的 now 相减会抛
+    TypeError: can't subtract offset-naive and offset-aware datetimes。
+    这里按 UTC 补上——**没时区信息时按 UTC 处理**比猜本地时间更稳，
+    猜错了会让时间衰减算错，而衰减错了只是排序偏一点。
+    """
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        raw = str(value).replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(raw)
     except (AttributeError, ValueError):
         return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def recency(turn_ts: str, now: datetime, half_life_days: float) -> float:

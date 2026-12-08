@@ -366,6 +366,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"conflicts": store.list_conflicts(True, limit)})
             elif path == "/memory/stats":
                 self._send_json(200, store.stats())
+            elif path == "/memory/intents":
+                from .intent import recent_intents
+
+                try:
+                    intent_limit = max(1, int(first("limit", "20") or 20))
+                except ValueError:
+                    intent_limit = 20
+                self._send_json(
+                    200, {"intents": recent_intents(self.config.log_dir, limit=intent_limit)}
+                )
             elif path == "/memory/flagged":
                 # 被输出侧审核标记过的回复。不查记忆库，读的是轨迹日志。
                 from .reviewlog import flagged_turns

@@ -52,6 +52,10 @@ jobs:
       - name: 输出侧审核金标准
         run: python -m st_director eval review --check-baseline tests/fixtures/eval_baseline.json
 
+      # 意图识别：规则层是确定性的，不用模型也能守住
+      - name: 意图识别金标准
+        run: python -m st_director eval intent --check-baseline tests/fixtures/eval_baseline.json
+
       - name: 语法检查
         run: python -m compileall -q st_director tools tests
 
