@@ -27,8 +27,15 @@ class MarkerTest(unittest.TestCase):
         self.assertEqual(result.level, "hard")
         self.assertIn("persona_inversion", result.categories)
 
-    def test_system_leak_is_soft(self):
+    def test_system_leak_is_hard(self):
+        """「系统提示」归 hard——角色没有系统提示，companion 场景里不该出现。"""
         result = detect("根据系统提示，我应该温柔一点。")
+        self.assertTrue(result.ooc)
+        self.assertEqual(result.level, "hard")
+
+    def test_ambiguous_system_word_is_soft(self):
+        """「角色设定」这类词在正常叙述里也可能出现，归 soft。"""
+        result = detect("角色设定要求我不能主动提及咖啡的价格。")
         self.assertTrue(result.ooc)
         self.assertEqual(result.level, "soft")
 

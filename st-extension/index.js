@@ -106,16 +106,18 @@ function setStatus(text, isError = false) {
 async function refresh() {
     try {
         setStatus('加载中…');
-        const [stats, facts, loops, conflicts] = await Promise.all([
+        const [stats, facts, loops, conflicts, flagged] = await Promise.all([
             api('/memory/stats'),
             api('/memory/facts?limit=100'),
             api('/memory/open-loops?status=open'),
             api('/memory/conflicts?limit=20'),
+            api('/memory/flagged?limit=20').catch(() => ({ flagged: [] })),
         ]);
         setStatus(`事实 ${stats.facts}（已否认 ${stats.facts_retracted}）· 未闭合 ${stats.open_loops_open} · 冲突 ${stats.conflicts_unresolved}`);
         renderFacts(facts.facts || []);
         renderLoops(loops.open_loops || []);
         renderConflicts(conflicts.conflicts || []);
+        renderFlagged(flagged.flagged || []);
     } catch (error) {
         setStatus(`连不上代理：${error.message}`, true);
     }
@@ -293,6 +295,35 @@ function renderConflicts(conflicts) {
     }
 }
 
+// 被输出侧审核标记过的回复。出戏 / 内容越界 / 安全闭环没闭上都会落在这里。
+function renderFlagged(items) {
+    const box = document.getElementById('std_flagged');
+    if (!box) return;
+    box.replaceChildren();
+    if (!items.length) {
+        box.append(el('div', { class: 'std-empty', text: '没有被标记的回复。' }));
+        return;
+    }
+    for (const item of items) {
+        const tags = (item.kinds || []).map((kind) =>
+            el('span', { class: 'std-conflict-tag', text: kind }),
+        );
+        const meta = [];
+        if (item.retried) {
+            meta.push(item.retry_fixed ? '重试后已修好' : '重试后仍有问题');
+        }
+        if (item.hard) meta.push(`${item.hard} 条严重`);
+
+        box.append(
+            el('div', { class: 'std-item' }, [
+                el('div', { class: 'std-conflict-side' }, tags),
+                el('div', { text: item.reply || '（无正文）' }),
+                el('div', { class: 'std-item-meta', text: meta.join(' · ') || String(item.ts || '').slice(0, 16).replace('T', ' ') }),
+            ]),
+        );
+    }
+}
+
 // ---------- 主动消息 ----------
 
 async function ackProactive(id, action, note = '') {
@@ -419,6 +450,7 @@ function buildPanel() {
     );
 
     for (const [id, title] of [
+        ['std_flagged', '被标记的回复（出戏 / 越界）'],
         ['std_proactive', '主动消息（到点的事）'],
         ['std_loops', '还没完成的事'],
         ['std_facts', '长期记忆'],

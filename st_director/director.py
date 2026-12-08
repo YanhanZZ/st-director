@@ -142,9 +142,68 @@ def before_request(*, body: dict, turn_id: str, config=None) -> dict:
     return {"body": body, "notes": notes}
 
 
+def _already_reviewed(notes: list) -> bool:
+    """server 有没有审过这条回复。
+
+    server 在把响应发给客户端之前就会审（可能还重试一次），审核结果写进
+    record["signals"]。after_response 再审一遍会覆盖掉重试后的结论——
+    重试后 response 已经是新的，但 notes 里记的是重试前的判断。
+    """
+    for note in notes or []:
+        if isinstance(note, dict) and note.get("hook") == "outputReview":
+            return True
+    return False
+
+
 def after_response(*, request: dict, response: dict | None, notes: list) -> dict:
     """响应拼装完成后、写日志前调用。
 
     返回值会原样存进 record["signals"] —— 之后的奖励信号都放这里。
+
+    现在做输出侧审核：出戏、内容边界、以及安全闭环（输入侧触发了危机但回复没接住）。
+    **只检测不改台词** —— 导演 / 演员分离，台词归上游模型和角色卡。
+
+    审核结果进 signals，是两件事：
+    - 以后的 RL 奖励信号（出戏率、安全闭环率）
+    - 面板上的「这次回复有问题」标记
+
+    判定用确定性规则（`st_director/review.py`），不调模型：这一层每轮都要跑，
+    而且结果要可复现、能进 CI。
     """
-    return {}
+    # server 已经在 _finalize 之前审过（还可能重试过），信号已经在 record["signals"] 里。
+    # 这里**不要**再审一遍：重试之后 record["response"] 已经是新的，
+    # 而 notes 里记的是重试前的结论，混在一起会互相覆盖。
+    if _already_reviewed(notes):
+        return {}
+
+    content = ""
+    if isinstance(response, dict):
+        content = response.get("content") or ""
+    if not isinstance(content, str):
+        content = ""
+
+    if not content.strip():
+        return {}
+
+    try:
+        from .review import review as review_output
+
+        # 输入侧的安全判定：从 notes 里取（server 在转发前判定过）
+        input_decision = None
+        level = "standard"
+        for note in notes or []:
+            if isinstance(note, dict) and "safety" in note:
+                input_decision = note["safety"]
+            if isinstance(note, dict) and "safety_level" in note:
+                level = note["safety_level"]
+
+        result = review_output(content, level=level, input_decision=input_decision)
+    except Exception as err:  # 审核出错不能影响主链路
+        return {"review_error": f"{type(err).__name__}: {err}"}
+
+    if not result.findings:
+        return {"review_clean": True}
+
+    signal = result.as_signal()
+    signal["review_detail"] = [f.as_dict() for f in result.findings][:5]
+    return signal

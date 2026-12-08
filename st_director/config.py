@@ -124,6 +124,9 @@ class Config:
     proactive_draft: bool
     proactive_model: str
     simulator_model: str
+    output_review_enabled: bool
+    output_retry_enabled: bool
+    output_retry_max: int
     safety_mode: str
     safety_age_group: str
     safety_content_level: str
@@ -180,6 +183,8 @@ class Config:
             "proactive_max_nudges": self.proactive_max_nudges,
             "proactive_quiet_hours": self.proactive_quiet_hours,
             "simulator_model": self.simulator_model or None,
+            "output_review_enabled": self.output_review_enabled,
+            "output_retry_enabled": self.output_retry_enabled,
             "safety_mode": self.safety_mode,
             "safety_age_group": self.safety_age_group,
             "safety_content_level": self.safety_content_level,
@@ -251,6 +256,11 @@ def load_config() -> Config:
         proactive_draft=_bool(env.get("PROACTIVE_DRAFT"), False),
         proactive_model=env.get("PROACTIVE_MODEL") or "",
         simulator_model=env.get("SIMULATOR_MODEL") or "",
+        # 输出侧审核：默认开（只检测、不改台词）。重试默认关——它会让每轮多一次
+        # 上游请求，而本地 Ollama 只有一个 GPU，重试会挤掉用户的下一句话。
+        output_review_enabled=_bool(env.get("OUTPUT_REVIEW_ENABLED"), True),
+        output_retry_enabled=_bool(env.get("OUTPUT_RETRY_ENABLED"), False),
+        output_retry_max=max(1, _num(env.get("OUTPUT_RETRY_MAX"), 1)),
         safety_mode=(env.get("SAFETY_MODE") or "fixed").strip().lower(),
         safety_age_group=(env.get("SAFETY_AGE_GROUP") or "unknown").strip().lower(),
         safety_content_level=(env.get("SAFETY_CONTENT_LEVEL") or "standard").strip().lower(),

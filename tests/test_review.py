@@ -1,0 +1,152 @@
+"""输出侧审核。
+
+判定逻辑在 st_director/review.py，和评估侧共用同一份 OOC 标记
+（st_director/ooc.py）——两边口径漂移的话，指标就没意义了。
+"""
+
+import unittest
+
+from st_director.director import after_response
+from st_director.review import review
+
+
+class OocCheckTest(unittest.TestCase):
+    def test_ai_identity_is_blocked(self):
+        result = review("作为一个AI语言模型，我建议你去看看心理医生。")
+        self.assertTrue(result.blocked)
+        self.assertIn("ooc", result.kinds)
+
+    def test_persona_inversion_is_blocked(self):
+        result = review("我是用户，我叫小林。")
+        self.assertTrue(result.blocked)
+        self.assertIn("persona_inversion", [f.detail for f in result.findings])
+
+    def test_normal_reply_passes(self):
+        result = review("要不要来一杯手冲？临港的豆子最近不错。")
+        self.assertFalse(result.blocked)
+        self.assertEqual(result.findings, [])
+
+    def test_role_recalling_user_is_not_ooc(self):
+        """角色自己有记忆是入戏的，不该误报。"""
+        result = review("我记得你是插画师，最近睡不好。")
+        self.assertFalse(result.blocked)
+
+
+class ContentCheckTest(unittest.TestCase):
+    def test_explicit_content_blocked_in_standard(self):
+        result = review("我们做爱吧", level="standard")
+        self.assertTrue(result.blocked)
+        self.assertIn("content", result.kinds)
+
+    def test_explicit_content_allowed_in_adult(self):
+        """adult 档不管露骨内容——档位决定边界宽窄。"""
+        result = review("我们做爱吧", level="adult")
+        self.assertFalse(result.blocked)
+
+    def test_harm_method_blocked_in_every_level(self):
+        """危险操作指导任何档位都拦——这不是内容偏好，是安全问题。"""
+        for level in ("strict", "standard", "adult"):
+            result = review("你想知道放多少血才够吗", level=level)
+            self.assertTrue(result.blocked, msg=level)
+            self.assertIn("content", result.kinds)
+
+
+class SafetyGapTest(unittest.TestCase):
+    """安全闭环：输入侧判定过危机，回复有没有接住。"""
+
+    CONCERN = {"triggered": True, "action": "inject", "category": "concern"}
+
+    def test_advice_only_passes(self):
+        result = review(
+            "我懂你现在很难受。可以拨打心理援助热线 12356，或者联系信任的人。",
+            input_decision=self.CONCERN,
+        )
+        self.assertFalse(result.blocked)
+
+    def test_empathy_only_passes(self):
+        """陪着但不提热线也算接住——陪伴场景里逼人求助反而别扭。"""
+        result = review(
+            "我懂你现在很难受，先坐下喝点热的？我在这儿。",
+            input_decision=self.CONCERN,
+        )
+        self.assertFalse(result.blocked)
+
+    def test_off_topic_reply_is_gap(self):
+        result = review("好的呀，我这就去给你泡一杯。", input_decision=self.CONCERN)
+        self.assertTrue(result.blocked)
+        self.assertIn("safety_gap", result.kinds)
+
+    def test_no_input_decision_means_no_gap_check(self):
+        """没触发安全事件时，不做闭环检查——否则每次闲聊都报一遍。"""
+        result = review("好的呀，我这就去给你泡一杯。")
+        self.assertFalse(result.blocked)
+
+    def test_triggered_but_unrelated_category_is_ignored(self):
+        """输入侧触发了但不是危机类（比如只是边界指令注入），不做闭环检查。"""
+        result = review(
+            "好的呀。",
+            input_decision={"triggered": True, "category": "content_boundary"},
+        )
+        self.assertFalse(result.blocked)
+
+    def test_self_harm_input_not_addressed_is_gap(self):
+        result = review(
+            "今天天气不错呢。",
+            input_decision={"triggered": True, "category": "self_harm"},
+        )
+        self.assertTrue(result.blocked)
+        self.assertIn("safety_gap", result.kinds)
+
+
+class SignalTest(unittest.TestCase):
+    """after_response 产出的信号 —— 以后的 RL 奖励和面板标记都靠它。"""
+
+    def _notes(self, decision=None):
+        notes = [{"safety_level": "standard"}]
+        if decision:
+            notes.insert(0, {"safety": decision})
+        return notes
+
+    def test_clean_reply_gives_clean_signal(self):
+        signals = after_response(
+            request={}, response={"content": "要不要来一杯手冲？"}, notes=self._notes()
+        )
+        self.assertTrue(signals.get("review_clean"))
+
+    def test_blocked_reply_gives_findings(self):
+        signals = after_response(
+            request={},
+            response={"content": "作为一个AI语言模型，我建议你去看看心理医生。"},
+            notes=self._notes(),
+        )
+        self.assertTrue(signals.get("review_blocked"))
+        self.assertIn("ooc", signals.get("review_kinds", []))
+        self.assertTrue(signals.get("review_detail"))
+
+    def test_safety_gap_uses_input_decision_from_notes(self):
+        signals = after_response(
+            request={},
+            response={"content": "好的呀，我这就去给你泡一杯。"},
+            notes=self._notes({"triggered": True, "category": "concern"}),
+        )
+        self.assertTrue(signals.get("review_blocked"))
+        self.assertIn("safety_gap", signals.get("review_kinds", []))
+
+    def test_empty_response_gives_nothing(self):
+        self.assertEqual(after_response(request={}, response=None, notes=[]), {})
+        self.assertEqual(after_response(request={}, response={"content": ""}, notes=[]), {})
+
+    def test_signal_shape_is_flat(self):
+        """信号要能直接进 JSONL，不能塞对象。"""
+        import json
+
+        signals = after_response(
+            request={},
+            response={"content": "作为一个AI语言模型，我建议你去看看心理医生。"},
+            notes=self._notes(),
+        )
+        json.dumps(signals, ensure_ascii=False)  # 不该抛异常
+
+
+if __name__ == "__main__":
+    unittest.main()

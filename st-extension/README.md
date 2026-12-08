@@ -22,6 +22,7 @@ cp -r st-extension /path/to/SillyTavern/public/scripts/extensions/third-party/st
 | 还没完成的事 | 标记「已完成」/「不用管了」 |
 | 长期记忆 | 改写、否认（「这不是真的」→ 之后不再注入） |
 | 待裁决的冲突 | 采信较新的 / 采信较旧的 / 两条都留 / 两条都不对 |
+| 被标记的回复 | 看输出侧审核标记过的回复（出戏 / 越界 / 安全闭环没闭上） |
 | 开关 | 是否上报重答（swipe）/ 编辑 / 删除 |
 
 面板顶部的状态行显示 `事实 N（已否认 M）· 未闭合 K · 冲突 J`。
@@ -73,6 +74,7 @@ ST 的浏览器拿不到我们代理的响应头（请求是 ST 后端发的）�
 - 对照 ST 源码核对了相对导入路径（`../../../extensions.js`、`../../../../script.js`）
 - 用 curl 逐个调过它会用到的接口（`/memory/stats`、`/memory/facts`、`/memory/open-loops`、
   `/memory/conflicts`、`/memory/facts/<id>/retract`、`/memory/open-loops/<id>/close`、
-  `/memory/conflicts/<id>/resolve`、`/memory/conflicts/<id>/reopen`、`/feedback`）
+  `/memory/conflicts/<id>/resolve`、`/memory/conflicts/<id>/reopen`、
+  `/memory/flagged`、`/feedback`）
 
 装上之后如果面板没出现或报导入错误，把浏览器控制台的报错发我。
