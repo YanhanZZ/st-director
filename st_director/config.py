@@ -126,6 +126,7 @@ class Config:
     simulator_model: str
     intent_enabled: bool
     intent_model: str
+    tool_routing_enabled: bool
     output_review_enabled: bool
     output_retry_enabled: bool
     output_retry_max: int
@@ -186,6 +187,7 @@ class Config:
             "proactive_quiet_hours": self.proactive_quiet_hours,
             "simulator_model": self.simulator_model or None,
             "intent_enabled": self.intent_enabled,
+            "tool_routing_enabled": self.tool_routing_enabled,
             "output_review_enabled": self.output_review_enabled,
             "output_retry_enabled": self.output_retry_enabled,
             "safety_mode": self.safety_mode,
@@ -265,6 +267,8 @@ def load_config() -> Config:
         # 判不准时才调，所以每轮的额外开销很小。
         intent_enabled=_bool(env.get("INTENT_ENABLED"), True),
         intent_model=env.get("INTENT_MODEL") or "",
+        # 工具路由：默认开。工具本身由 ST 注册和执行，代理只做分流和审计。
+        tool_routing_enabled=_bool(env.get("TOOL_ROUTING_ENABLED"), True),
         output_review_enabled=_bool(env.get("OUTPUT_REVIEW_ENABLED"), True),
         output_retry_enabled=_bool(env.get("OUTPUT_RETRY_ENABLED"), False),
         output_retry_max=max(1, _num(env.get("OUTPUT_RETRY_MAX"), 1)),

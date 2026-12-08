@@ -66,11 +66,27 @@ ST 的浏览器拿不到我们代理的响应头（请求是 ST 后端发的）�
 插入聊天失败（ST 版本差异）时退化成「把草稿复制到剪贴板」，不会卡住。
 策略和打扰规则见 [docs/proactive.md](../docs/proactive.md)。
 
+## 工具
+
+扩展注册了两个工具（`ToolManager.registerFunctionTool`）：
+
+| 工具 | 什么时候用 | always 标记 |
+|---|---|---|
+| `st_get_weather` | 用户明确问天气时 | ❌ 只在提问/命令类意图下开放 |
+| `st_remember` | 用户顺口说了件值得记的事 | ✅ 任何意图下都开放 |
+
+**工具的注册和执行都在 ST 那边**，代理只做分流：按意图决定这一轮把哪些工具
+发给模型。`always` 标记的作用是——用户在倾诉时也会顺口说「我最近戒咖啡了」，
+这种话该记下来，所以 `st_remember` 在陪伴类意图下也留着。
+
+分流规则见 [docs/architecture.md](../docs/architecture.md)。
+
 ## 我没法替你验证的部分
 
 写这个扩展的环境里没有浏览器，所以**面板的 UI 交互没有实机验证过**——只做了三件事：
 
 - `node --check` 确认 JS 语法（按 ES module 解析）
+- 工具注册对照 ST 的 `tool-calling.js` 核对了 import 路径和调用签名
 - 对照 ST 源码核对了相对导入路径（`../../../extensions.js`、`../../../../script.js`）
 - 用 curl 逐个调过它会用到的接口（`/memory/stats`、`/memory/facts`、`/memory/open-loops`、
   `/memory/conflicts`、`/memory/facts/<id>/retract`、`/memory/open-loops/<id>/close`、

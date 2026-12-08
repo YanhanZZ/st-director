@@ -565,7 +565,15 @@ class Handler(BaseHTTPRequestHandler):
 
         body = incoming
         notes: list = []
-        if config.director_enabled or config.memory_inject:
+        # before_request 里做三件事：意图识别、工具路由、记忆注入。
+        # 三者各自独立开关——意图识别和工具路由不该依赖记忆注入开不开
+        # （记忆注入默认就是关的，挂在它下面等于这两个功能默认也是关的）。
+        if (
+            config.director_enabled
+            or config.memory_inject
+            or config.intent_enabled
+            or config.tool_routing_enabled
+        ):
             try:
                 result = director.before_request(body=body, turn_id=turn_id, config=config)
                 if result.get("body") is not None:
