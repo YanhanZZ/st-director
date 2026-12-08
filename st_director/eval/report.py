@@ -91,11 +91,39 @@ def flatten(report: dict) -> dict:
         from .proactive import flatten as flatten_proactive
 
         flat.update(flatten_proactive(proactive))
+    ooc = report.get("ooc")
+    if ooc:
+        for key in (
+            "cases",
+            "tp",
+            "fp",
+            "tn",
+            "fn",
+            "precision",
+            "recall",
+            "f1",
+            "hard_cases",
+            "hard_detected",
+            "hard_recall",
+            "soft_cases",
+            "soft_detected",
+            "soft_recall",
+        ):
+            flat[f"ooc.{key}"] = ooc[key]
     return flat
 
 
-def compare(current: dict, baseline: dict) -> list[str]:
-    """返回不一致的指标；空列表表示没退化。"""
+def compare(current: dict, baseline: dict, prefix: str | None = None) -> list[str]:
+    """返回不一致的指标；空列表表示没退化。
+
+    `prefix` 只比对某一段指标（比如只看 `ooc.`）。跑单项评估时用——
+    基线文件里存着全套指标，只跑一项的话其余项都取不到值，
+    直接比对会把「没跑」误报成「退化了」。
+    """
+    if prefix:
+        current = {k: v for k, v in current.items() if k.startswith(prefix)}
+        baseline = {k: v for k, v in baseline.items() if k.startswith(prefix)}
+    diffs = []
     diffs = []
     for key, expected in sorted(baseline.items()):
         actual = current.get(key)
@@ -151,12 +179,18 @@ def build_report(
         from .proactive import run as run_proactive
 
         report["proactive"] = run_proactive()
+    if what in ("all", "ooc"):
+        from .ooc import run_ooc
+
+        report["ooc"] = run_ooc()
     return report
 
 
 LONGHORIZON_SCALARS = (
     "turns",
     "errors",
+    "ooc_hard_turns",
+    "ooc_soft_turns",
     "probes",
     "probe_hits",
     "probe_recall",
@@ -322,6 +356,11 @@ def cmd_eval(config: Config, args) -> int:
 
         print(render_proactive(report["proactive"]))
         print()
+    if "ooc" in report:
+        from .ooc import render_ooc
+
+        print(render_ooc(report["ooc"]))
+        print()
 
     if args.record and collector is not None:
         path = Path(args.record)
@@ -344,11 +383,14 @@ def cmd_eval(config: Config, args) -> int:
 
     if args.check_baseline:
         baseline = json.loads(Path(args.check_baseline).read_text(encoding="utf-8"))
-        diffs = compare(flat, baseline)
+        # 单项评估只比那一段：基线存着全套指标，只跑一项的话其余项取不到值
+        prefix = f"{args.what}." if args.what != "all" else None
+        diffs = compare(flat, baseline, prefix=prefix)
         if diffs:
             print(f"基线比对失败（{len(diffs)} 项不一致）：")
             for diff in diffs:
                 print(f"  {diff}")
             return 1
-        print(f"基线比对通过（{len(baseline)} 项指标一致）")
+        checked = len([k for k in baseline if not prefix or k.startswith(prefix)])
+        print(f"基线比对通过（{checked} 项指标一致）")
     return 0

@@ -10,6 +10,8 @@
   "longhorizon.memory_checks": 18,
   "longhorizon.memory_hits": 17,
   "longhorizon.ooc_count": 0,
+  "longhorizon.ooc_hard_turns": [],
+  "longhorizon.ooc_soft_turns": [],
   "longhorizon.probe_hits": 13,
   "longhorizon.probe_recall": 0.9285714285714286,
   "longhorizon.probes": 14,

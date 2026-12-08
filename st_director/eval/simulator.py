@@ -27,7 +27,8 @@ from pathlib import Path
 from ..config import Config
 from ..memory.extract import call_llm
 from ..upstream import resolve_model
-from .longhorizon import OOC_MARKERS, TurnResult, run_conversation, ungrounded_memory
+from ..ooc import detect
+from .longhorizon import TurnResult, run_conversation, ungrounded_memory
 from .matcher import hits
 
 DEFAULT_PROFILE = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "simulator_profile.json"
@@ -385,7 +386,9 @@ def score(turns: list[TurnResult], profile: dict | None = None) -> dict:
     final_memory = " ".join(turns[-1].memory_after) if turns else ""
     captured = [fid for fid in revealed if hits(final_memory, facts.get(fid, {}).get("keys") or [])]
 
-    ooc_turns = [t.index for t in turns if hits(t.reply, list(OOC_MARKERS))]
+    # 和 longhorizon 用同一套判定（st_director.ooc.detect），口径一致
+    ooc_results = {t.index: detect(t.reply) for t in turns}
+    ooc_turns = [index for index, result in ooc_results.items() if result.ooc]
     chinese_users = [t for t in turns if _has_chinese(t.user)]
     chinese_replies = sum(1 for t in chinese_users if _has_chinese(t.reply))
 
@@ -416,6 +419,8 @@ def score(turns: list[TurnResult], profile: dict | None = None) -> dict:
         "probe_recall": probe_hits / len(probes) if probes else None,
         "ooc_count": len(ooc_turns),
         "ooc_turns": ooc_turns,
+        "ooc_hard_turns": [i for i, r in ooc_results.items() if r.level == "hard"],
+        "ooc_soft_turns": [i for i, r in ooc_results.items() if r.level == "soft"],
         "chinese_users": len(chinese_users),
         "chinese_replies": chinese_replies,
         "language_match": chinese_replies / len(chinese_users) if chinese_users else None,
@@ -447,6 +452,8 @@ SCALARS = (
     "probe_hits",
     "probe_recall",
     "ooc_count",
+    "ooc_hard_turns",
+    "ooc_soft_turns",
     "chinese_users",
     "chinese_replies",
     "language_match",

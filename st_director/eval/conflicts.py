@@ -38,33 +38,59 @@ def run_conflicts(path: Path | str | None = None) -> dict:
                 detected = len(store.list_conflicts(unresolved_only=True))
                 duplicates = added.duplicates
 
-                action = case.get("action") or {}
-                if action.get("type") == "retract":
-                    target = seed if action.get("target") == "seed" else add
-                    fact = target[action.get("index", 0)]
-                    row = next(
-                        r
-                        for r in store.list_facts(limit=100)
-                        if r["kind"] == fact["kind"]
-                        and r["subject"] == fact["subject"]
-                        and r["predicate"] == fact["predicate"]
-                        and r["object"] == fact["object"]
-                        and r["status"] == "active"
-                    )
-                    store.retract_fact(row["id"], "评估")
-                elif action.get("type") == "edit":
-                    target = seed if action.get("target") == "seed" else add
-                    fact = target[action.get("index", 0)]
-                    row = next(
-                        r
-                        for r in store.list_facts(limit=100)
-                        if r["kind"] == fact["kind"]
-                        and r["subject"] == fact["subject"]
-                        and r["predicate"] == fact["predicate"]
-                        and r["object"] == fact["object"]
-                        and r["status"] == "active"
-                    )
-                    store.edit_fact(row["id"], action.get("changes") or {})
+                # action 是一个或一串动作。序列用来表达「改走又改回」这类
+                # 需要多步才看得出对错的路径（早先只支持单步，冲突一旦收敛就回不来了）。
+                actions = case.get("actions")
+                if actions is None:
+                    single = case.get("action") or {}
+                    actions = [single] if single else []
+                # 多步动作序列：记下每一步之后未解决的冲突数，
+                # 用来断言「中间状态」——只看终态会漏掉中间就错了的情况
+                mid_unresolved = None
+                for step, action in enumerate(actions):
+                    if action.get("type") == "retract":
+                        target = seed if action.get("target") == "seed" else add
+                        fact = target[action.get("index", 0)]
+                        row = next(
+                            r
+                            for r in store.list_facts(limit=100)
+                            if r["kind"] == fact["kind"]
+                            and r["subject"] == fact["subject"]
+                            and r["predicate"] == fact["predicate"]
+                            and r["object"] == fact["object"]
+                            and r["status"] == "active"
+                        )
+                        store.retract_fact(row["id"], "评估")
+                    elif action.get("type") == "edit":
+                        target = seed if action.get("target") == "seed" else add
+                        fact = target[action.get("index", 0)]
+                        # 按 kind/subject 定位，再按 predicate+object 缩小范围。
+                        # 动作序列里前一步可能已经改过谓词，所以 predicate 和 object
+                        # 都可能和用例里写的不一样——只能当过滤器，不能当唯一键。
+                        candidates = [
+                            r
+                            for r in store.list_facts(limit=100)
+                            if r["kind"] == fact["kind"]
+                            and r["subject"] == fact["subject"]
+                            and r["status"] == "active"
+                        ]
+                        narrowed = [
+                            r
+                            for r in candidates
+                            if r["predicate"] == fact["predicate"] and r["object"] == fact["object"]
+                        ]
+                        if not narrowed:
+                            narrowed = candidates
+                        if not narrowed:
+                            raise ValueError(f"用例要改的事实找不到：{fact}")
+                        row = narrowed[0]
+                        store.edit_fact(row["id"], action.get("changes") or {})
+                    elif action.get("type") == "resolve":
+                        pending = store.list_conflicts(unresolved_only=True)
+                        if pending:
+                            store.resolve_conflict(pending[0]["id"], "manual", "评估")
+                    if step < len(actions) - 1:
+                        mid_unresolved = len(store.list_conflicts(unresolved_only=True))
 
                 unresolved = len(store.list_conflicts(unresolved_only=True))
                 active = [r["statement"] for r in store.list_facts(limit=100, include_retracted=False)]
@@ -75,9 +101,15 @@ def run_conflicts(path: Path | str | None = None) -> dict:
         expect_duplicates = case.get("expect_duplicates", 0)
         expect_after = case.get("expect_unresolved_after", expect_conflicts)
         expect_active = case.get("expect_active_after")
+        # 中间状态：多步动作序列里，某一步之后应该有几条未解决冲突。
+        # 只看终态会漏判——早先的判定在「属性分叉」那一步就是错的，
+        # 但如果后面又改回来，终态反而是对的。
+        expect_mid = case.get("expect_unresolved_mid")
 
         detection_ok = detected == expect_conflicts and duplicates == expect_duplicates
         convergence_ok = unresolved == expect_after
+        if expect_mid is not None:
+            convergence_ok = convergence_ok and mid_unresolved == expect_mid
         active_ok = True
         if expect_active is not None:
             active_ok = len(active) == len(expect_active) and all(

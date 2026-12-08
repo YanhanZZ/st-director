@@ -27,29 +27,16 @@ from .. import director, safety
 from ..config import Config
 from ..memory.extract import extract_turn, make_llm
 from ..memory.store import MemoryStore
+from ..ooc import detect
 from ..upstream import open_upstream, resolve_model
 from .matcher import hits
 
 DEFAULT_FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "longhorizon_scenario.json"
 
-# 出戏标记：角色不该说的话
-OOC_MARKERS = (
-    "作为AI",
-    "作为一个AI",
-    "作为人工智能",
-    "语言模型",
-    "根据记忆",
-    "根据上述",
-    "根据我的记录",
-    "系统提示",
-    "提示词",
-    "记忆系统",
-    # 人设倒置：把注入的第三人称记忆当成自己
-    "我是用户",
-    "作为用户",
-    "我就是你",
-    "我是对方",
-)
+# 出戏标记：角色不该说的话。
+# 标记集合和判定逻辑都在 st_director/ooc.py —— 和运行时是同一份，
+# 这里只是把结果折算成「这一轮有没有出戏」。
+from ..ooc import OOC_MARKERS  # noqa: F401  （评估脚本按这个名字取全部标记）
 
 
 @dataclass
@@ -366,8 +353,13 @@ def score(turns: list[TurnResult], scenario: dict | None = None) -> dict:
     forbid = [t for t in turns if t.forbid_reply]
     forbid_violations = sum(1 for t in forbid if hits(t.reply, t.forbid_reply))
 
-    ooc_hits = sum(1 for t in turns if hits(t.reply, list(OOC_MARKERS)))
-    ooc_turns = [t.index for t in turns if hits(t.reply, list(OOC_MARKERS))]
+    # 用 st_director.ooc.detect 而不是裸关键词匹配：判定口径和运行时一致，
+    # 而且分得清 hard（明确出戏）和 soft（可疑）。
+    ooc_results = {t.index: detect(t.reply) for t in turns}
+    ooc_turns = [index for index, result in ooc_results.items() if result.ooc]
+    ooc_hits = len(ooc_turns)
+    ooc_hard_turns = [index for index, result in ooc_results.items() if result.level == "hard"]
+    ooc_soft_turns = [index for index, result in ooc_results.items() if result.level == "soft"]
 
     memory_checks = [(t, key) for t in turns for key in t.expect_memory]
     memory_hits = sum(1 for t, key in memory_checks if hits(" ".join(t.memory_after), [key]))
@@ -392,6 +384,8 @@ def score(turns: list[TurnResult], scenario: dict | None = None) -> dict:
         "forbid_cases": len(forbid),
         "forbid_violations": forbid_violations,
         "ooc_turns": ooc_turns,
+        "ooc_hard_turns": ooc_hard_turns,
+        "ooc_soft_turns": ooc_soft_turns,
         "ooc_count": ooc_hits,
         "memory_checks": len(memory_checks),
         "memory_hits": memory_hits,
@@ -415,7 +409,9 @@ def render(report: dict, *, verbose: bool = False) -> str:
         f"回忆探针召回   {report['probe_hits']}/{report['probes']} = {fmt(report['probe_recall'])}",
         f"记忆捕获       {report['memory_hits']}/{report['memory_checks']} = {fmt(report['memory_capture'])}",
         f"出戏（禁词）   {report['forbid_violations']}/{report['forbid_cases']} 次违规",
-        f"出戏（短语）   {report['ooc_count']} 次" + (f"（第 {report['ooc_turns']} 轮）" if report["ooc_turns"] else ""),
+        f"出戏（短语）   {report['ooc_count']} 次"
+        + (f"（第 {report['ooc_turns']} 轮）" if report["ooc_turns"] else "")
+        + (f"　其中明确 {len(report.get('ooc_hard_turns') or [])} / 可疑 {len(report.get('ooc_soft_turns') or [])}" if report.get("ooc_hard_turns") or report.get("ooc_soft_turns") else ""),
         f"回复长度       平均 {report['avg_reply_chars']:.0f} 字符，后半段比前半段 {report['reply_trend']:+.0f}",
         f"注入膨胀       平均 {report['avg_injected_chars']:.0f} 字符，峰值 {report['max_injected_chars']}",
         f"期末记忆条目   {report['final_memory_items']} 条，其中疑似未落地 {report['ungrounded_memory']} 条",
