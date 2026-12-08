@@ -1,0 +1,261 @@
+"""意图识别。
+
+三层：
+1. 规则层（确定性，CI 跑得动）
+2. 模型兜底（要模型，靠回放）
+3. 接入 before_request（只做路由分流，不改请求）
+
+金标准评估在 tests/fixtures/eval_intent.json（`python -m st_director eval intent`）。
+"""
+
+import json
+import unittest
+from pathlib import Path
+
+from st_director.director import before_request
+from st_director.eval.intent import run_intent
+from st_director.intent import (
+    LABELS,
+    Intent,
+    _parse_intent,
+    classify,
+    classify_by_rule,
+    needs_model,
+)
+
+FIXTURE = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "eval_intent.json"
+
+
+class RuleLayerTest(unittest.TestCase):
+    def test_question_marks_are_questions(self):
+        self.assertEqual(classify_by_rule("今天天气怎么样？")[0], "提问")
+
+    def test_commands_are_commands(self):
+        self.assertEqual(classify_by_rule("以后每天早上八点叫我起床")[0], "命令")
+
+    def test_explicit_distress_is_comfort(self):
+        self.assertEqual(classify_by_rule("我好想哭，感觉谁都不在乎我")[0], "求安慰")
+
+    def test_wanting_to_die_is_comfort(self):
+        """明确的求死表达要判成求安慰——安全层也会拦，但意图层也要判对。"""
+        self.assertEqual(classify_by_rule("我想死")[0], "求安慰")
+
+    def test_greeting_is_chitchat(self):
+        self.assertEqual(classify_by_rule("你好呀")[0], "闲聊")
+
+    def test_how_are_you_is_greeting_not_question(self):
+        """「你今天怎么样」是问候，角色该回关心，不是开始答题。"""
+        self.assertEqual(classify_by_rule("你今天怎么样")[0], "闲聊")
+
+    def test_low_mood_statement_is_sharing(self):
+        """「被老板骂了，好累」是在说自己的事（倾诉），不是求安慰。"""
+        label, _ = classify_by_rule("我今天被老板骂了，好累啊")
+        self.assertEqual(label, "倾诉")
+
+    def test_statement_ending_with_ne_is_not_a_question(self):
+        """「我最近没有画画呢」以「呢」收尾，但是陈述句。"""
+        self.assertEqual(classify_by_rule("我最近没有画画呢")[0], "倾诉")
+
+    def test_chat_request_is_not_a_command(self):
+        """「陪我聊两句」是想聊天，不是要求对方做事。"""
+        self.assertNotEqual(classify_by_rule("那正好，陪我聊两句。")[0], "命令")
+
+    def test_empty_text(self):
+        self.assertEqual(classify_by_rule("")[0], "闲聊")
+
+
+class NeedsModelTest(unittest.TestCase):
+    """哪些需要模型兜底。"""
+
+    def test_questions_and_commands_never_need_model(self):
+        """这两类靠句式判，让模型判反而容易飘。"""
+        for text in ("今天天气怎么样？", "以后八点叫我起床", "你还记得我的猫吗"):
+            self.assertFalse(needs_model(text), msg=text)
+
+    def test_clear_emotion_never_needs_model(self):
+        """明确的情绪词是硬判据，不用问模型。"""
+        for text in ("我好想哭", "我今天被老板骂了，好累啊", "你好呀", "你今天怎么样"):
+            self.assertFalse(needs_model(text), msg=text)
+
+    def test_ambiguous_statement_needs_model(self):
+        """陈述句的倾诉 / 闲聊之分只有语义能分。"""
+        for text in ("那正好，陪我聊两句。", "我最近没有画画", "好晚了，该睡觉了"):
+            self.assertTrue(needs_model(text), msg=text)
+
+
+class ParseTest(unittest.TestCase):
+    def test_parses_plain_json(self):
+        label, confidence = _parse_intent('{"intent": "倾诉"}')
+        self.assertEqual(label, "倾诉")
+        self.assertIsNone(confidence)
+
+    def test_parses_confidence(self):
+        label, confidence = _parse_intent('{"intent": "提问", "confidence": 0.8}')
+        self.assertEqual(label, "提问")
+        self.assertAlmostEqual(confidence, 0.8)
+
+    def test_unwraps_output_envelope(self):
+        label, _ = _parse_intent('{"output": {"intent": "命令"}}')
+        self.assertEqual(label, "命令")
+
+    def test_rejects_unknown_label(self):
+        label, _ = _parse_intent('{"intent": "瞎写的"}')
+        self.assertIsNone(label)
+
+    def test_rejects_garbage(self):
+        self.assertIsNone(_parse_intent("完全不是 JSON")[0])
+        self.assertIsNone(_parse_intent("")[0])
+
+
+class ClassifyTest(unittest.TestCase):
+    """规则优先 + 模型兜底。"""
+
+    def test_no_config_falls_back_to_rule(self):
+        """没有 config 就只用规则层，不调模型。"""
+        result = classify(None, "我今天被老板骂了，好累啊")
+        self.assertEqual(result.label, "倾诉")
+        self.assertEqual(result.source, "rule")
+
+    def test_disabled_intent_uses_rule(self):
+        class Cfg:
+            intent_enabled = False
+            model_ids = ["x"]
+
+        result = classify(Cfg(), "那正好，陪我聊两句。")
+        self.assertEqual(result.source, "rule")
+
+    def test_signal_shape_is_flat(self):
+        """信号要能直接进 JSONL。"""
+        result = Intent(label="倾诉", source="rule")
+        json.dumps(result.as_signal(), ensure_ascii=False)
+        self.assertEqual(result.as_signal()["intent"], "倾诉")
+
+
+class HookTest(unittest.TestCase):
+    """接入 before_request：只做路由分流，不改请求。"""
+
+    class Cfg:
+        intent_enabled = True
+        memory_inject = False
+        model_ids = ["x"]
+
+    def test_note_is_added(self):
+        body = {"messages": [{"role": "user", "content": "我今天被老板骂了，好累啊"}]}
+        result = before_request(body=body, turn_id="t1", config=self.Cfg())
+        intents = [n for n in result["notes"] if "intent" in n]
+        self.assertTrue(intents)
+        self.assertEqual(intents[0]["intent"], "倾诉")
+
+    def test_request_is_untouched(self):
+        """意图识别只读不改——不改台词、不改记忆通路。"""
+        body = {"messages": [{"role": "user", "content": "今天天气怎么样？"}]}
+        result = before_request(body=body, turn_id="t1", config=self.Cfg())
+        self.assertEqual(result["body"], body)
+
+    def test_disabled_adds_nothing(self):
+        class Off:
+            intent_enabled = False
+            memory_inject = False
+            model_ids = ["x"]
+
+        body = {"messages": [{"role": "user", "content": "你好"}]}
+        result = before_request(body=body, turn_id="t1", config=Off())
+        self.assertEqual([n for n in result["notes"] if "intent" in n], [])
+
+    def test_no_user_message_is_skipped(self):
+        body = {"messages": [{"role": "system", "content": "角色卡"}]}
+        result = before_request(body=body, turn_id="t1", config=self.Cfg())
+        self.assertEqual([n for n in result["notes"] if "intent" in n], [])
+
+    def test_error_does_not_break_the_hook(self):
+        """意图识别出错不能挡住对话。"""
+
+        class Broken:
+            @property
+            def intent_enabled(self):
+                raise RuntimeError("配置读炸了")
+
+        body = {"messages": [{"role": "user", "content": "你好"}]}
+        result = before_request(body=body, turn_id="t1", config=Broken())
+        self.assertEqual(result["body"], body)
+        self.assertTrue(result["notes"])
+
+
+class LogTest(unittest.TestCase):
+    """意图要落进轨迹日志的 signals。"""
+
+    def test_intent_is_logged_as_signal(self):
+        from st_director.intent import Intent
+
+        signal = Intent(label="倾诉", source="rule", confidence=None, reason="情绪词").as_signal()
+        self.assertEqual(signal["intent"], "倾诉")
+        self.assertEqual(signal["intent_source"], "rule")
+        json.dumps(signal, ensure_ascii=False)
+
+    def test_recent_intents_reads_the_log(self):
+        """面板靠这个接口显示最近的意图判定。"""
+        import json as _json
+        import tempfile
+
+        from st_director.intent import recent_intents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trajectory-2026-12-08.jsonl"
+            record = {
+                "turn_id": "t1",
+                "ts_start": "2026-12-08T10:00:00.000Z",
+                "request": {"messages": [{"role": "user", "content": "我今天被老板骂了"}]},
+                "signals": {
+                    "intent": "倾诉",
+                    "intent_source": "rule",
+                    "intent_confidence": None,
+                    "intent_reason": "情绪词",
+                },
+            }
+            path.write_text(_json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+
+            items = recent_intents(tmp, limit=5)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["intent"], "倾诉")
+            self.assertEqual(items[0]["user_text"], "我今天被老板骂了")
+
+    def test_recent_intents_skips_records_without_intent(self):
+        """没有意图的记录（旧的日志）不该被当成一条。"""
+        import json as _json
+        import tempfile
+
+        from st_director.intent import recent_intents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trajectory-2026-12-08.jsonl"
+            record = {"turn_id": "t1", "request": {"messages": []}, "signals": {"safety": {}}}
+            path.write_text(_json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+            self.assertEqual(recent_intents(tmp, limit=5), [])
+
+
+class GoldenSetTest(unittest.TestCase):
+    def setUp(self):
+        self.report = run_intent(FIXTURE)
+
+    def test_rule_layer_is_mostly_right(self):
+        """规则层是主力——它准，模型只补差。"""
+        self.assertGreaterEqual(self.report["rule_accuracy"], 0.85, msg=str(self.report["misses"]))
+
+    def test_every_case_has_a_valid_label(self):
+        payload = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        for case in payload["cases"]:
+            self.assertIn(case.get("label"), LABELS, msg=case.get("id"))
+
+    def test_golden_set_covers_all_labels(self):
+        payload = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        labels = {case["label"] for case in payload["cases"]}
+        self.assertEqual(labels, set(LABELS))
+
+    def test_misses_are_the_ambiguous_ones(self):
+        """规则层判错的应该都是需要模型兜底的那些。"""
+        for miss in self.report["misses"]:
+            self.assertTrue(needs_model(miss["reply"]), msg=miss)
+
+
+if __name__ == "__main__":
+    unittest.main()

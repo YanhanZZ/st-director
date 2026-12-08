@@ -124,6 +124,8 @@ class Config:
     proactive_draft: bool
     proactive_model: str
     simulator_model: str
+    intent_enabled: bool
+    intent_model: str
     output_review_enabled: bool
     output_retry_enabled: bool
     output_retry_max: int
@@ -183,6 +185,7 @@ class Config:
             "proactive_max_nudges": self.proactive_max_nudges,
             "proactive_quiet_hours": self.proactive_quiet_hours,
             "simulator_model": self.simulator_model or None,
+            "intent_enabled": self.intent_enabled,
             "output_review_enabled": self.output_review_enabled,
             "output_retry_enabled": self.output_retry_enabled,
             "safety_mode": self.safety_mode,
@@ -258,6 +261,10 @@ def load_config() -> Config:
         simulator_model=env.get("SIMULATOR_MODEL") or "",
         # 输出侧审核：默认开（只检测、不改台词）。重试默认关——它会让每轮多一次
         # 上游请求，而本地 Ollama 只有一个 GPU，重试会挤掉用户的下一句话。
+        # 意图识别：默认开。规则层零成本，模型兜底只对「倾诉/闲聊/求安慰」三类
+        # 判不准时才调，所以每轮的额外开销很小。
+        intent_enabled=_bool(env.get("INTENT_ENABLED"), True),
+        intent_model=env.get("INTENT_MODEL") or "",
         output_review_enabled=_bool(env.get("OUTPUT_REVIEW_ENABLED"), True),
         output_retry_enabled=_bool(env.get("OUTPUT_RETRY_ENABLED"), False),
         output_retry_max=max(1, _num(env.get("OUTPUT_RETRY_MAX"), 1)),

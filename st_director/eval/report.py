@@ -91,6 +91,10 @@ def flatten(report: dict) -> dict:
         from .proactive import flatten as flatten_proactive
 
         flat.update(flatten_proactive(proactive))
+    intent = report.get("intent")
+    if intent:
+        for key in ("cases", "rule_correct", "rule_accuracy", "needs_model", "precision", "recall", "f1"):
+            flat[f"intent.{key}"] = intent[key]
     review = report.get("review")
     if review:
         for key in (
@@ -201,6 +205,10 @@ def build_report(
         from .review import run_review
 
         report["review"] = run_review()
+    if what in ("all", "intent"):
+        from .intent import run_intent
+
+        report["intent"] = run_intent()
     return report
 
 
@@ -383,6 +391,11 @@ def cmd_eval(config: Config, args) -> int:
         from .review import render_review
 
         print(render_review(report["review"]))
+        print()
+    if "intent" in report:
+        from .intent import render_intent
+
+        print(render_intent(report["intent"]))
         print()
 
     if args.record and collector is not None:
