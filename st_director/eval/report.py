@@ -91,6 +91,20 @@ def flatten(report: dict) -> dict:
         from .proactive import flatten as flatten_proactive
 
         flat.update(flatten_proactive(proactive))
+    review = report.get("review")
+    if review:
+        for key in (
+            "cases",
+            "blocked_cases",
+            "blocked_detected",
+            "blocked_recall",
+            "false_alarms",
+            "precision",
+            "f1",
+            "gap_cases",
+            "gap_correct",
+        ):
+            flat[f"review.{key}"] = review[key]
     ooc = report.get("ooc")
     if ooc:
         for key in (
@@ -183,6 +197,10 @@ def build_report(
         from .ooc import run_ooc
 
         report["ooc"] = run_ooc()
+    if what in ("all", "review"):
+        from .review import run_review
+
+        report["review"] = run_review()
     return report
 
 
@@ -361,6 +379,11 @@ def cmd_eval(config: Config, args) -> int:
 
         print(render_ooc(report["ooc"]))
         print()
+    if "review" in report:
+        from .review import render_review
+
+        print(render_review(report["review"]))
+        print()
 
     if args.record and collector is not None:
         path = Path(args.record)
@@ -378,6 +401,18 @@ def cmd_eval(config: Config, args) -> int:
     if args.update_baseline:
         path = Path(args.update_baseline)
         path.parent.mkdir(parents=True, exist_ok=True)
+        # 单项评估只更新自己那一段：基线文件里存着全套指标，
+        # 整份覆盖会把没跑的那些段抹掉。
+        prefix = f"{args.what}." if args.what != "all" else None
+        if prefix and path.is_file():
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            merged = {
+                key: value
+                for key, value in existing.items()
+                if not key.startswith(prefix)
+            }
+            merged.update(flat)
+            flat = merged
         path.write_text(json.dumps(flat, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"基线已更新：{path}")
 

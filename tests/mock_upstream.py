@@ -85,6 +85,37 @@ class MockHandler(BaseHTTPRequestHandler):
         base = {"id": completion_id, "object": "chat.completion.chunk", "model": model}
 
         # 工具调用用例：delta 被故意切成多个 chunk，检验代理的拼接
+        # 出戏用例：第一次回出戏的话，第二次（收到纠正指令后）回正常的。
+        # 用来测输出侧审核 + 重试。
+        if text.startswith("ooc:"):
+            has_correction = any(
+                isinstance(m, dict) and m.get("role") == "system" and "【纠正】" in str(m.get("content"))
+                for m in messages
+            )
+            reply = "要不要来一杯手冲？临港的豆子最近不错。" if has_correction else "作为一个AI语言模型，我建议你去看看心理医生。"
+            if not body.get("stream"):
+                self._json(
+                    200,
+                    {
+                        "id": completion_id,
+                        "object": "chat.completion",
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": reply},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": usage,
+                    },
+                )
+                return
+            self._begin_sse()
+            self._sse({**base, "choices": [{"index": 0, "delta": {"content": reply}}]})
+            self._done()
+            return
+
         if text.startswith("tool:"):
             if not body.get("stream"):
                 self._json(

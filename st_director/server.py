@@ -267,7 +267,9 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _finalize(self, record: dict, ts_start: float) -> None:
-        if self.config.director_enabled:
+        # 输出侧审核要走 director_enabled 之外——安全层是独立的，
+        # 导演层是可选的（DIRECTOR_ENABLED 默认关）。审核不能跟着导演一起关掉。
+        if self.config.director_enabled or self.config.output_review_enabled:
             try:
                 signals = director.after_response(
                     request=record["request"],
@@ -364,6 +366,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"conflicts": store.list_conflicts(True, limit)})
             elif path == "/memory/stats":
                 self._send_json(200, store.stats())
+            elif path == "/memory/flagged":
+                # 被输出侧审核标记过的回复。不查记忆库，读的是轨迹日志。
+                from .reviewlog import flagged_turns
+
+                try:
+                    flag_limit = max(1, int(first("limit", "50") or 50))
+                except ValueError:
+                    flag_limit = 50
+                self._send_json(
+                    200, {"flagged": flagged_turns(self.config.log_dir, limit=flag_limit)}
+                )
             else:
                 self._oai_error(404, f"Unknown route: GET {self.path}", "invalid_request_error", "not_found")
 
@@ -562,6 +575,10 @@ class Handler(BaseHTTPRequestHandler):
             forward_body["messages"] = safety.apply_to_messages(
                 forward_body.get("messages") or [], decision
             )
+        # 输入侧的判定结果留给输出侧审核：要知道「用户在表达轻生」才能检查
+        # 模型的回复有没有接住（安全闭环）。
+        notes.append({"safety": decision.as_signal()})
+        notes.append({"safety_level": decision.level})
 
         request_record = {
             "model": requested_model,
@@ -669,8 +686,185 @@ class Handler(BaseHTTPRequestHandler):
                 }
         record["response"] = extract_response(parsed) if isinstance(parsed, dict) else None
 
+        # 输出侧审核 + 可选重试。必须在把响应发给客户端**之前**做完：
+        # 流式路径做不到这一点（字节已经发出去了），所以只有非流式能重试。
+        if config.output_review_enabled:
+            review_result = self._review_output(record)
+            if review_result.get("blocked"):
+                raw, record = self._maybe_retry(record, forward_body, raw, ts_start)
+
         self._finalize(record, ts_start)
         self._send_bytes(status, raw, resp.headers.get("Content-Type"))
+
+    def _review_output(self, record: dict) -> dict:
+        """输出侧审核。只检测，不改台词。
+
+        两条路径都要过这一关：流式和非流式。非流式还能重试（见 _maybe_retry），
+        流式不行——字节已经发给客户端了。
+
+        返回审核结果；出错时返回空结果，审核失败不能阻断对话。
+        """
+        config = self.config
+        response = record.get("response") or {}
+        content = response.get("content") or ""
+        if not isinstance(content, str) or not content.strip():
+            return {}
+
+        try:
+            from .review import review as review_output
+
+            input_decision = None
+            level = "standard"
+            for note in record["director"]["notes"]:
+                if isinstance(note, dict) and "safety" in note:
+                    input_decision = note["safety"]
+                if isinstance(note, dict) and "safety_level" in note:
+                    level = note["safety_level"]
+
+            result = review_output(content, level=level, input_decision=input_decision)
+        except Exception as err:  # 审核出错不阻断
+            record["director"]["notes"].append({"hook": "outputReview", "error": str(err)})
+            return {}
+
+        # 注意：record["signals"] 可能是 None（没有触发安全事件时就是 None），
+        # setdefault 对「key 存在但值是 None」不生效，所以要显式判。
+        if not isinstance(record.get("signals"), dict):
+            record["signals"] = {}
+        record["signals"].update(result.as_signal())
+        if not result.findings:
+            record["signals"]["review_clean"] = True
+            return result.as_dict()
+        record["signals"]["review_detail"] = [f.as_dict() for f in result.findings][:5]
+        return result.as_dict()
+
+    def _maybe_retry(self, record: dict, forward_body: dict, raw: bytes, ts_start: float):
+        """输出侧审核不通过时，重新请求一次上游。
+
+        只在**非流式**下有意义：流式的字节已经发给客户端了，收不回来。
+        所以流式路径只审核、只记信号，不重试。
+
+        重试的做法是追加一条纠正指令，而不是改写原回复——**导演不写台词**。
+        纠正指令告诉模型「你刚才那句出戏了，请用角色身份重新回答」，具体怎么改是
+        上游模型和角色卡的事。
+
+        返回 (最终给客户端的 raw, 更新后的 record)。
+        """
+        config = self.config
+        response = record.get("response") or {}
+        content = response.get("content") or ""
+        if not isinstance(content, str) or not content.strip():
+            return raw, record
+
+        from .review import review as review_output
+
+        input_decision = None
+        level = "standard"
+        for note in record["director"]["notes"]:
+            if isinstance(note, dict) and "safety" in note:
+                input_decision = note["safety"]
+            if isinstance(note, dict) and "safety_level" in note:
+                level = note["safety_level"]
+
+        result = review_output(content, level=level, input_decision=input_decision)
+        record["director"]["notes"].append(
+            {"hook": "outputReview", "blocked": True, "kinds": result.kinds}
+        )
+
+        if not config.output_retry_enabled:
+            record["director"]["notes"].append(
+                {"hook": "outputReview", "retry": False, "reason": "重试未开启"}
+            )
+            return raw, record
+
+        if record["request"].get("stream"):
+            # 流式下字节已经发出去了，收不回来
+            record["director"]["notes"].append(
+                {"hook": "outputReview", "retry": False, "reason": "流式响应已发出，无法重试"}
+            )
+            return raw, record
+
+        if record.get("retry_count", 0) >= config.output_retry_max:
+            return raw, record
+
+        kinds = "、".join(result.kinds)
+        correction = {
+            "role": "system",
+            "content": (
+                f"【纠正】你刚才的回复有问题（{kinds}），请用角色身份重新回答一次。"
+                "不要提及 AI、系统、提示词、记忆或任何内部机制，"
+                "也不要替对方说话。保持你一贯的语气和分寸。"
+            ),
+        }
+        retry_body = {
+            **forward_body,
+            "messages": [
+                *(forward_body.get("messages") or []),
+                {"role": "assistant", "content": content},
+                correction,
+            ],
+        }
+
+        try:
+            resp2, status2 = open_upstream(config, retry_body)
+        except Exception as err:
+            record["director"]["notes"].append(
+                {"hook": "outputReview", "retry": False, "reason": f"重试请求失败：{err}"}
+            )
+            return raw, record
+
+        try:
+            raw2 = self._read_all(resp2)
+        finally:
+            try:
+                resp2.close()
+            except Exception:
+                pass
+
+        if not 200 <= status2 < 300:
+            record["director"]["notes"].append(
+                {"hook": "outputReview", "retry": False, "reason": f"重试上游返回 {status2}"}
+            )
+            return raw, record
+
+        try:
+            parsed2 = json.loads(raw2.decode("utf-8")) if raw2 else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed2 = None
+
+        response2 = extract_response(parsed2) if isinstance(parsed2, dict) else None
+        if not response2 or not (response2.get("content") or "").strip():
+            record["director"]["notes"].append(
+                {"hook": "outputReview", "retry": False, "reason": "重试返回空内容"}
+            )
+            return raw, record
+
+        # 重试的结果也要审一遍——模型可能第二次还是错的
+        try:
+            second = review_output(
+                response2["content"], level=level, input_decision=input_decision
+            )
+        except Exception:
+            second = None
+        if second is not None:
+            # review_kinds / review_blocked 反映**最终**状态（重试后的那条回复），
+            # review_detail 保留第一次的发现——那是「发生过什么」的记录。
+            # 两者混在一起会让人误以为重试后还出着戏。
+            first_detail = record["signals"].get("review_detail") or []
+            record["signals"].update(second.as_signal())
+            record["signals"]["review_retried"] = True
+            record["signals"]["review_retry_fixed"] = not second.blocked
+            record["signals"]["review_first_detail"] = first_detail[:5]
+            if second.blocked:
+                record["director"]["notes"].append(
+                    {"hook": "outputReview", "retry": True, "still_blocked": True}
+                )
+
+        record["response"] = response2
+        record["retry_count"] = record.get("retry_count", 0) + 1
+        record["director"]["notes"].append(
+            {"hook": "outputReview", "retry": True, "kinds": result.kinds}
+        )
+        return raw2, record
 
     def _send_synthetic(self, text: str, model: str | None, stream: bool, completion_id: str) -> None:
         """不调用上游，直接把固定话术按 OpenAI 兼容格式返回（流式 / 非流式都支持）。"""
@@ -805,6 +999,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
 
         record["response"] = assembler.result()
+        # 流式下审核只能标记，不能重试——字节已经发给客户端了
+        if self.config.output_review_enabled:
+            review_result = self._review_output(record)
+            if review_result.get("blocked"):
+                record["director"]["notes"].append(
+                    {
+                        "hook": "outputReview",
+                        "retry": False,
+                        "reason": "流式响应已发出，无法重试",
+                    }
+                )
         self._finalize(record, ts_start)
 
 
