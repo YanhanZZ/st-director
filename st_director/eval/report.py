@@ -262,6 +262,16 @@ LONGHORIZON_SCALARS = (
     "max_injected_chars",
     "final_memory_items",
     "ungrounded_memory",
+    "intent_tool_turns",
+    "intent_companion_turns",
+    "intent_needs_model_turns",
+    "tool_exposed_turns",
+    "tool_leak_turns",
+    "tool_leak_tools",
+    "review_flagged_turns",
+    "review_blocked_turns",
+    "review_hard_findings",
+    "review_safety_gaps",
 )
 
 
@@ -295,6 +305,40 @@ def cmd_eval(config: Config, args) -> int:
             save_replay(turns, args.record)
             print(f"\n整段对话已录制：{args.record}")
         flat = flatten_longhorizon(report)
+        if args.update_baseline:
+            path = Path(args.update_baseline)
+            path.write_text(json.dumps(flat, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(f"基线已更新：{path}")
+        if args.check_baseline:
+            baseline = json.loads(Path(args.check_baseline).read_text(encoding="utf-8"))
+            diffs = compare(flat, baseline)
+            if diffs:
+                print(f"基线比对失败（{len(diffs)} 项不一致）：")
+                for diff in diffs:
+                    print(f"  {diff}")
+                return 1
+            print(f"基线比对通过（{len(baseline)} 项指标一致）")
+        return 0
+
+    if args.what == "intent" and (args.record or args.replay):
+        # 兜底层要调模型，所以单独走一条：录制 / 回放 + 独立的基线文件。
+        # `eval all` 和不带 --record/--replay 的 `eval intent` 仍然只跑规则层（确定性）。
+        from .intent import flatten_intent, render_intent, run_intent
+
+        fallback = json.loads(Path(args.replay).read_text(encoding="utf-8")) if args.replay else None
+        collector: dict = {} if args.record else None
+        if fallback is not None:
+            print(f"回放兜底结果：{args.replay}（{len(fallback)} 条）")
+        report = run_intent(config=config, fallback=fallback, collector=collector)
+        print(render_intent(report))
+
+        if args.record and collector is not None:
+            path = Path(args.record)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(collector, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(f"\n兜底结果已录制：{path}（{len(collector)} 条）")
+
+        flat = flatten_intent(report)
         if args.update_baseline:
             path = Path(args.update_baseline)
             path.write_text(json.dumps(flat, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")

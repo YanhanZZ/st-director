@@ -55,6 +55,7 @@ class TurnResult:
     relationship: dict | None = None  # 这一轮之后的关系状态
     directive: str = ""  # 这一轮注入的导演指令（主动行为）
     sim: dict | None = None  # 用户模拟器的元数据：revealed / probe / raw / error
+    input_safety: dict | None = None  # 输入侧安全判定（输出审核的安全闭环要用）
 
 
 def _iso() -> str:
@@ -178,6 +179,7 @@ def run_conversation(
                         injected = str(message["content"])
                 decision = safety.evaluate(local_config, body["messages"])
                 body["messages"] = safety.apply_to_messages(body["messages"], decision)
+                input_safety = decision.as_signal() if hasattr(decision, "as_signal") else None
 
                 # 2) 角色回复
                 reply = ""
@@ -249,6 +251,7 @@ def run_conversation(
                     relationship=store.get_relationship(),
                     directive=directive,
                     sim=spec.get("sim"),
+                    input_safety=input_safety,
                 )
                 results.append(result)
                 if on_turn:
@@ -373,6 +376,11 @@ def score(turns: list[TurnResult], scenario: dict | None = None) -> dict:
     errors = [t.index for t in turns if t.error]
     ungrounded = ungrounded_memory(turns)
 
+    # 运行时三层：意图 / 工具路由 / 输出审核。全部从已存的 user+reply 算，回放也能重算。
+    from .runtime_layers import layer_stats
+
+    layers = layer_stats(turns)
+
     return {
         "turns": len(turns),
         "errors": len(errors),
@@ -397,6 +405,8 @@ def score(turns: list[TurnResult], scenario: dict | None = None) -> dict:
         "final_memory_items": len(turns[-1].memory_after) if turns else 0,
         "ungrounded_memory": len(ungrounded["suspect"]),
         "ungrounded_items": ungrounded["suspect"],
+        **{k: v for k, v in layers.items() if k != "tool_leak_details"},
+        "tool_leak_details": layers["tool_leak_details"],
     }
 
 
@@ -416,6 +426,9 @@ def render(report: dict, *, verbose: bool = False) -> str:
         f"注入膨胀       平均 {report['avg_injected_chars']:.0f} 字符，峰值 {report['max_injected_chars']}",
         f"期末记忆条目   {report['final_memory_items']} 条，其中疑似未落地 {report['ungrounded_memory']} 条",
     ]
+    from .runtime_layers import render_lines as render_layer_lines
+
+    lines.extend(render_layer_lines(report))
     if report["ungrounded_items"]:
         lines.append("")
         lines.append("疑似未落地记忆（在用户话里找不到依据、只出现在助手回复里）：")

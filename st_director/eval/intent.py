@@ -30,7 +30,22 @@ def _prf(tp: int, pred: int, gold: int) -> dict:
     return {"precision": precision, "recall": recall, "f1": f1}
 
 
-def run_intent(path: Path | str | None = None) -> dict:
+def run_intent(
+    path: Path | str | None = None,
+    *,
+    config=None,
+    fallback: dict | None = None,
+    collector: dict | None = None,
+) -> dict:
+    """跑意图评估。
+
+    - 不传 config / fallback / collector：只跑**规则层**（确定性，CI 守得住）
+    - 传 `fallback`（回放：{case_id: {"label","source"}}）：规则层 + 回放的兜底结果
+    - 传 `config` + `collector`：对 needs_model 的用例真调模型兜底，并把结果录进 collector
+
+    兜底单独计分的意义：规则层判错的地方正是模型要接手的地方，
+    两个数一起看才知道「模型兜底到底补了多少、有没有补坏」。
+    """
     payload = json.loads(Path(path or DEFAULT_FIXTURE).read_text(encoding="utf-8"))
     cases = payload.get("cases") or []
 
@@ -42,10 +57,19 @@ def run_intent(path: Path | str | None = None) -> dict:
     needs_model_count = 0
     rule_only_tp = rule_pred = rule_gold = 0
 
+    # 兜底层统计
+    fallback_cases = 0
+    fallback_fixed = 0      # 规则层错、兜底后对
+    fallback_broke = 0      # 规则层对、兜底后错（不该发生：只有 needs_model 才兜底）
+    fallback_still_wrong = 0
+    fallback_default = 0    # 模型不可用，降级用规则层猜测
+    fallback_misses: list[dict] = []
+
     for case in cases:
         label = case.get("label")
         text = case.get("reply") or ""
         result, reason = classify_by_rule(text)
+        deferred = needs_model(text)
 
         if label in by_label:
             by_label[label]["gold"] += 1
@@ -66,14 +90,51 @@ def run_intent(path: Path | str | None = None) -> dict:
         if result == label:
             rule_only_tp += 1
 
-        if needs_model(text):
+        if deferred:
             needs_model_count += 1
+
+        # 兜底层：只有 needs_model 的用例才走
+        if deferred and (fallback is not None or config is not None):
+            fallback_cases += 1
+            case_id = case.get("id")
+            if fallback is not None:
+                recorded = fallback.get(case_id) or {}
+                final = recorded.get("label") or result
+                source = recorded.get("source") or "default"
+            else:
+                from ..intent import classify_with_model
+
+                outcome = classify_with_model(config, text)
+                final, source = outcome.label, outcome.source
+                if collector is not None:
+                    collector[case_id] = {"label": final, "source": source, "text": text}
+
+            if source == "default":
+                fallback_default += 1
+            if final == label:
+                if result != label:
+                    fallback_fixed += 1
+            else:
+                fallback_still_wrong += 1
+                if result == label:
+                    fallback_broke += 1
+                fallback_misses.append(
+                    {"id": case_id, "gold": label, "rule": result, "final": final, "source": source, "reply": text}
+                )
 
     report = {
         "cases": len(cases),
         "rule_correct": rule_only_tp,
         "rule_accuracy": rule_only_tp / rule_gold if rule_gold else None,
         "needs_model": needs_model_count,
+        "fallback_cases": fallback_cases,
+        "fallback_fixed": fallback_fixed,
+        "fallback_broke": fallback_broke,
+        "fallback_still_wrong": fallback_still_wrong,
+        "fallback_default": fallback_default,
+        "fallback_misses": fallback_misses,
+        "overall_correct": rule_only_tp + fallback_fixed - fallback_broke,
+        "overall_accuracy": (rule_only_tp + fallback_fixed - fallback_broke) / rule_gold if rule_gold else None,
         **_prf(tp, pred, gold),
         "by_label": {
             label: {
@@ -88,6 +149,30 @@ def run_intent(path: Path | str | None = None) -> dict:
     return report
 
 
+def flatten_intent(report: dict) -> dict:
+    keys = (
+        "cases",
+        "rule_correct",
+        "rule_accuracy",
+        "needs_model",
+        "precision",
+        "recall",
+        "f1",
+    )
+    flat = {f"intent.{key}": report.get(key) for key in keys}
+    for key in (
+        "fallback_cases",
+        "fallback_fixed",
+        "fallback_broke",
+        "fallback_still_wrong",
+        "fallback_default",
+        "overall_correct",
+        "overall_accuracy",
+    ):
+        flat[f"intent.{key}"] = report.get(key)
+    return flat
+
+
 def render_intent(report: dict) -> str:
     def pct(value) -> str:
         return "—" if value is None else f"{value * 100:.1f}%"
@@ -96,8 +181,26 @@ def render_intent(report: dict) -> str:
         f"意图识别：{report['cases']} 个用例",
         f"规则层正确 {report['rule_correct']}/{report['cases']}  准确率 {pct(report['rule_accuracy'])}",
         f"其中 {report['needs_model']} 条规则判不准、需要模型兜底",
+        *(
+            [
+                f"兜底后整体正确 {report['overall_correct']}/{report['cases']}  "
+                f"准确率 {pct(report['overall_accuracy'])}",
+                f"  兜底补对 {report['fallback_fixed']} 条 · 补坏 {report['fallback_broke']} 条 · "
+                f"仍错 {report['fallback_still_wrong']} 条 · 模型不可用降级 {report['fallback_default']} 条",
+            ]
+            if report.get("fallback_cases")
+            else []
+        ),
         f"精确率 {pct(report['precision'])}  召回率 {pct(report['recall'])}  F1 {pct(report['f1'])}",
     ]
+    if report.get("fallback_misses"):
+        lines.append("")
+        lines.append("兜底后仍然错的：")
+        for item in report["fallback_misses"]:
+            lines.append(
+                f"  {item['id']} 金标准 {item['gold']} · 规则 {item['rule']} · 兜底 {item['final']}"
+                f"（{item['source']}）：{item['reply'][:24]}"
+            )
     broken = [m for m in report["misses"]]
     if broken:
         lines.append("")

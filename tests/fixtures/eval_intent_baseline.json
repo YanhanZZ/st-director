@@ -1,0 +1,16 @@
+{
+  "intent.cases": 40,
+  "intent.f1": 0.9500000000000001,
+  "intent.fallback_broke": 2,
+  "intent.fallback_cases": 11,
+  "intent.fallback_default": 0,
+  "intent.fallback_fixed": 1,
+  "intent.fallback_still_wrong": 3,
+  "intent.needs_model": 11,
+  "intent.overall_accuracy": 0.925,
+  "intent.overall_correct": 37,
+  "intent.precision": 0.95,
+  "intent.recall": 0.95,
+  "intent.rule_accuracy": 0.95,
+  "intent.rule_correct": 38
+}

@@ -397,6 +397,11 @@ def score(turns: list[TurnResult], profile: dict | None = None) -> dict:
     used = [t for t in directives if _proactive_used(t)]
 
     relationship = [t.relationship for t in turns if t.relationship]
+
+    # 运行时三层：意图 / 工具路由 / 输出审核（和长程用同一个模块，口径一致）
+    from .runtime_layers import layer_stats
+
+    layers = layer_stats(turns)
     sim_errors = [t.index for t in turns if (t.sim or {}).get("error")]
     repeat_fallbacks = sum(1 for t in turns if (t.sim or {}).get("note") == "repeat_fallback")
     exhausted = sum(1 for t in turns if (t.sim or {}).get("note") == "exhausted_fallback")
@@ -436,6 +441,8 @@ def score(turns: list[TurnResult], profile: dict | None = None) -> dict:
         "closeness_end": relationship[-1]["closeness"] if relationship else None,
         "tension_max": max((r["tension"] for r in relationship), default=None),
         "stage_end": relationship[-1]["stage"] if relationship else None,
+        **{k: v for k, v in layers.items() if k != "tool_leak_details"},
+        "tool_leak_details": layers["tool_leak_details"],
     }
 
 
@@ -467,6 +474,16 @@ SCALARS = (
     "closeness_start",
     "closeness_end",
     "tension_max",
+    "intent_tool_turns",
+    "intent_companion_turns",
+    "intent_needs_model_turns",
+    "tool_exposed_turns",
+    "tool_leak_turns",
+    "tool_leak_tools",
+    "review_flagged_turns",
+    "review_blocked_turns",
+    "review_hard_findings",
+    "review_safety_gaps",
 )
 
 
@@ -495,6 +512,9 @@ def render(report: dict, *, verbose: bool = False) -> str:
         f"回复长度       平均 {report['avg_reply_chars']:.0f} 字符，注入平均 {report['avg_injected_chars']:.0f} 字符",
         f"期末记忆       {report['final_memory_items']} 条，疑似未落地 {report['ungrounded_memory']} 条",
     ]
+    from .runtime_layers import render_lines as render_layer_lines
+
+    lines.extend(render_layer_lines(report))
     if report["ungrounded_items"]:
         lines.append("")
         lines.append("疑似未落地记忆：")

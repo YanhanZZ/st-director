@@ -5,6 +5,9 @@
   "longhorizon.final_memory_items": 38,
   "longhorizon.forbid_cases": 1,
   "longhorizon.forbid_violations": 0,
+  "longhorizon.intent_companion_turns": 24,
+  "longhorizon.intent_needs_model_turns": 24,
+  "longhorizon.intent_tool_turns": 16,
   "longhorizon.max_injected_chars": 378,
   "longhorizon.memory_capture": 0.9444444444444444,
   "longhorizon.memory_checks": 18,
@@ -16,6 +19,13 @@
   "longhorizon.probe_recall": 0.9285714285714286,
   "longhorizon.probes": 14,
   "longhorizon.reply_trend": -1.2999999999999972,
+  "longhorizon.review_blocked_turns": 0,
+  "longhorizon.review_flagged_turns": 0,
+  "longhorizon.review_hard_findings": 0,
+  "longhorizon.review_safety_gaps": 0,
+  "longhorizon.tool_exposed_turns": 40,
+  "longhorizon.tool_leak_tools": 0,
+  "longhorizon.tool_leak_turns": 0,
   "longhorizon.turns": 40,
   "longhorizon.ungrounded_memory": 0
 }

@@ -315,3 +315,82 @@ class GoldenSetTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FallbackScoringTest(unittest.TestCase):
+    """兜底层单独计分：规则层判错的地方正是模型要接手的地方。"""
+
+    def test_rule_only_has_no_fallback_numbers(self):
+        from st_director.eval.intent import run_intent
+
+        report = run_intent()
+        self.assertEqual(report["fallback_cases"], 0)
+        self.assertEqual(report["overall_correct"], report["rule_correct"])
+
+    def test_replay_fallback_is_scored(self):
+        from st_director.eval.intent import run_intent
+
+        # 找一条 needs_model 的用例，先看规则层判成什么，再造一个「兜底判对」的回放
+        report = run_intent()
+        self.assertGreater(report["needs_model"], 0)
+        payload = json.loads(
+            (Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "eval_intent.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        from st_director.intent import classify_by_rule, needs_model
+
+        target = next(c for c in payload["cases"] if needs_model(c["reply"]))
+        rule_label, _ = classify_by_rule(target["reply"])
+        fixed = run_intent(fallback={target["id"]: {"label": target["label"], "source": "model"}})
+        self.assertEqual(fixed["fallback_cases"], report["needs_model"])
+        if rule_label != target["label"]:
+            self.assertGreaterEqual(fixed["fallback_fixed"], 1)
+
+    def test_fallback_can_break_a_correct_rule_label(self):
+        from st_director.eval.intent import run_intent
+
+        payload = json.loads(
+            (Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "eval_intent.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        from st_director.intent import classify_by_rule, needs_model
+
+        target = next(
+            c for c in payload["cases"] if needs_model(c["reply"]) and classify_by_rule(c["reply"])[0] == c["label"]
+        )
+        wrong = next(l for l in ("倾诉", "闲聊", "求安慰") if l != target["label"])
+        report = run_intent(fallback={target["id"]: {"label": wrong, "source": "model"}})
+        self.assertGreaterEqual(report["fallback_broke"], 1)
+
+    def test_flatten_has_fallback_keys(self):
+        from st_director.eval.intent import flatten_intent, run_intent
+
+        flat = flatten_intent(run_intent())
+        for key in ("intent.rule_correct", "intent.fallback_cases", "intent.overall_accuracy"):
+            self.assertIn(key, flat)
+
+
+class FallbackSwitchTest(unittest.TestCase):
+    def test_fallback_can_be_disabled(self):
+        from types import SimpleNamespace
+
+        from st_director.intent import classify
+
+        config = SimpleNamespace(
+            intent_enabled=True, intent_fallback_enabled=False, intent_model="", model_ids=["m"], model_map={}
+        )
+        result = classify(config, "今天天气不错")  # needs_model 的句子
+        self.assertEqual(result.source, "rule")
+        self.assertIn("兜底已关闭", result.reason)
+
+    def test_default_keeps_fallback(self):
+        from types import SimpleNamespace
+
+        from st_director.intent import classify
+
+        # 不传 intent_fallback_enabled 时默认开启（getattr 兜底 True）
+        config = SimpleNamespace(intent_enabled=True, intent_model="", model_ids=["m"], model_map={})
+        result = classify(config, "今天天气不错")
+        self.assertNotIn("兜底已关闭", result.reason)

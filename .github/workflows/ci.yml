@@ -56,8 +56,15 @@ jobs:
       - name: 工具路由金标准
         run: python -m st_director eval tools --check-baseline tests/fixtures/eval_baseline.json
 
-      - name: 意图识别金标准
+      - name: 意图识别金标准（规则层）
         run: python -m st_director eval intent --check-baseline tests/fixtures/eval_baseline.json
+
+      # 兜底层要调模型，所以用录下来的结果回放：守的是「兜底计分逻辑和回放没被改坏」
+      - name: 意图兜底回放 + 基线
+        run: |
+          python -m st_director eval intent \
+            --replay tests/fixtures/eval_intent_replay.json \
+            --check-baseline tests/fixtures/eval_intent_baseline.json
 
       # 混合召回：向量是回放的（录好的），不调模型也能守住加权逻辑
       - name: 混合召回金标准

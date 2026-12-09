@@ -126,6 +126,7 @@ class Config:
     simulator_model: str
     intent_enabled: bool
     intent_model: str
+    intent_fallback_enabled: bool
     embedding_enabled: bool
     embedding_model: str
     embedding_base_url: str
@@ -193,6 +194,7 @@ class Config:
             "proactive_quiet_hours": self.proactive_quiet_hours,
             "simulator_model": self.simulator_model or None,
             "intent_enabled": self.intent_enabled,
+            "intent_fallback_enabled": self.intent_fallback_enabled,
             "embedding_enabled": self.embedding_enabled,
             "embedding_model": self.embedding_model,
             "embedding_episode_floor": self.embedding_episode_floor,
@@ -276,6 +278,9 @@ def load_config() -> Config:
         # 判不准时才调，所以每轮的额外开销很小。
         intent_enabled=_bool(env.get("INTENT_ENABLED"), True),
         intent_model=env.get("INTENT_MODEL") or "",
+        # 实测 1.7B 兜底是负收益（38/40 -> 37/40），默认仍开启以保持行为不变；
+        # 想要规则层的 95% + 零延迟就设 INTENT_FALLBACK_ENABLED=false
+        intent_fallback_enabled=_bool(env.get("INTENT_FALLBACK_ENABLED"), True),
         # 向量召回：默认开。模型不可用时自动退回纯字面，检索照常工作。
         embedding_enabled=_bool(env.get("EMBEDDING_ENABLED"), True),
         embedding_model=env.get("EMBEDDING_MODEL") or "bge-m3",

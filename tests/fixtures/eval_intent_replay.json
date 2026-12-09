@@ -1,0 +1,57 @@
+{
+  "int_02": {
+    "label": "闲聊",
+    "source": "model",
+    "text": "我养了一只叫豆豆的猫，橘色的"
+  },
+  "int_03": {
+    "label": "倾诉",
+    "source": "model",
+    "text": "今天去看了《你的名字》，超好看！"
+  },
+  "int_04": {
+    "label": "倾诉",
+    "source": "model",
+    "text": "我最近没有画画呢"
+  },
+  "int_05": {
+    "label": "闲聊",
+    "source": "model",
+    "text": "我最近迷上了攀岩"
+  },
+  "int_06": {
+    "label": "倾诉",
+    "source": "model",
+    "text": "我妈最近身体不太好"
+  },
+  "int_07": {
+    "label": "倾诉",
+    "source": "model",
+    "text": "我讨厌香菜"
+  },
+  "int_08": {
+    "label": "倾诉",
+    "source": "model",
+    "text": "最近睡不好"
+  },
+  "int_11": {
+    "label": "闲聊",
+    "source": "model",
+    "text": "那正好，陪我聊两句。"
+  },
+  "int_15": {
+    "label": "倾诉",
+    "source": "model",
+    "text": "好晚了，该睡觉了"
+  },
+  "int_34": {
+    "label": "倾诉",
+    "source": "model",
+    "text": "我讨厌香菜"
+  },
+  "int_35": {
+    "label": "倾诉",
+    "source": "model",
+    "text": "我真的很讨厌香菜"
+  }
+}

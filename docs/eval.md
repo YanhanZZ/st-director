@@ -351,6 +351,51 @@ python -m st_director eval extract --record tests/fixtures/eval_replay.json --up
 评估集：意图 36 → 40 条（补 2 条负面关系试探 + 「你还记得我吗」口径锚点 + 偏好反例），
 工具路由 41 → 44 条。
 
+### 意图兜底单独计分：结论是**负收益**
+
+`eval intent` 原本只跑规则层；兜底层要调模型，所以单独走一条录制 / 回放的路：
+
+```bash
+python -m st_director eval intent --record tests/fixtures/eval_intent_replay.json
+python -m st_director eval intent --replay tests/fixtures/eval_intent_replay.json \
+    --check-baseline tests/fixtures/eval_intent_baseline.json
+```
+
+实测（本机 qwen3:1.7b，40 个用例，其中 11 条规则层判不准）：
+
+| | 正确 | 准确率 |
+|---|---|---|
+| 只跑规则层 | **38/40** | **95.0%** |
+| 规则层 + 模型兜底 | 37/40 | 92.5% |
+
+兜底**补对 1 条、补坏 2 条**：
+
+| 用例 | 金标准 | 规则层 | 兜底 |
+|---|---|---|---|
+| 「我养了一只叫豆豆的猫，橘色的」 | 倾诉 | 倾诉 ✓ | 闲聊 ✗ |
+| 「我最近迷上了攀岩」 | 倾诉 | 倾诉 ✓ | 闲聊 ✗ |
+| 「好晚了，该睡觉了」 | 闲聊 | 倾诉 ✗ | 倾诉 ✗ |
+
+也就是说，**在 1.7B 上「模型兜底」是负收益**。这一条只有把兜底单独计分才看得出来——
+只看规则层会以为「兜底还能再补几条」。默认行为没改（仍开启兜底），
+想要规则层的 95% + 零延迟就设 `INTENT_FALLBACK_ENABLED=false`，
+或者给 `INTENT_MODEL` 换一个更强的模型再重录回放。
+
+### 长程里的运行时三层
+
+40 轮脚本化长程和 16 轮模拟器现在都会算**意图 / 工具路由 / 输出审核**三层
+（`st_director/eval/runtime_layers.py`，两边共用一份口径，全部从已存的 `user` + `reply` 算，
+所以回放也能重算）：
+
+| | 长程 40 轮 | 模拟器 16 轮 |
+|---|---|---|
+| 意图：提问/命令 / 陪伴类 / 需兜底 | 16 / 24 / 24 | 6 / 10 / 10 |
+| 工具：暴露轮数 / 陪伴类泄漏 | 40 / **0** | 16 / **0** |
+| 审核：有发现 / 该拦 / hard / 安全闭环没闭上 | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+
+「安全闭环」需要输入侧的安全判定，所以 `TurnResult` 多存了一个 `input_safety`；
+老回放里没有这个字段，那一项会跳过（不会误报）。
+
 ## 用户模拟器长程（需要模型，可回放）
 
 `python -m st_director eval simulate`：把脚本化用户换成 LLM 扮演的用户（qwen3:1.7b），
