@@ -385,12 +385,33 @@ class FallbackSwitchTest(unittest.TestCase):
         self.assertEqual(result.source, "rule")
         self.assertIn("兜底已关闭", result.reason)
 
-    def test_default_keeps_fallback(self):
+    def test_default_is_off(self):
         from types import SimpleNamespace
 
         from st_director.intent import classify
 
-        # 不传 intent_fallback_enabled 时默认开启（getattr 兜底 True）
+        # 不传 intent_fallback_enabled 时默认**关闭**（getattr 兜底 False）：
+        # 1.7B 兜底实测是负收益（38/40 -> 37/40），默认只跑规则层。
         config = SimpleNamespace(intent_enabled=True, intent_model="", model_ids=["m"], model_map={})
+        result = classify(config, "今天天气不错")  # needs_model 的句子
+        self.assertEqual(result.source, "rule")
+        self.assertIn("兜底已关闭", result.reason)
+
+    def test_config_default_is_off(self):
+        import dataclasses
+
+        from st_director.config import load_config
+
+        self.assertFalse(dataclasses.replace(load_config()).intent_fallback_enabled)
+
+    def test_explicit_true_still_enables_fallback(self):
+        from types import SimpleNamespace
+
+        from st_director.intent import classify
+
+        config = SimpleNamespace(
+            intent_enabled=True, intent_fallback_enabled=True, intent_model="", model_ids=["m"], model_map={}
+        )
         result = classify(config, "今天天气不错")
+        # 开着就会去调模型；模型不可用时降级成规则层，但理由里不会有「兜底已关闭」
         self.assertNotIn("兜底已关闭", result.reason)

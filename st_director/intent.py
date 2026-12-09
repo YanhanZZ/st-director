@@ -411,9 +411,10 @@ def classify(config, text: str) -> Intent:
     if config is None or not getattr(config, "intent_enabled", False):
         return Intent(label=label, source="rule", reason=f"{reason}（意图识别未开启）")
 
-    if not getattr(config, "intent_fallback_enabled", True):
+    if not getattr(config, "intent_fallback_enabled", False):
         # 实测（本机 qwen3:1.7b）：规则层 38/40，加兜底后 37/40——补对 1 条、补坏 2 条。
-        # 兜底在 1.7B 上是负收益，所以留一个开关能只跑规则层（零延迟、95%）。
+        # 兜底在 1.7B 上是负收益，所以**默认关闭**：只跑规则层（零延迟、95%、零模型调用）。
+        # 想要打开就设 INTENT_FALLBACK_ENABLED=true（换更强的模型后才有意义）。
         return Intent(label=label, source="rule", reason=f"{reason}（模型兜底已关闭）")
 
     return classify_with_model(config, text)

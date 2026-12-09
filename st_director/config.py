@@ -291,9 +291,10 @@ def load_config() -> Config:
         # 判不准时才调，所以每轮的额外开销很小。
         intent_enabled=_bool(env.get("INTENT_ENABLED"), True),
         intent_model=env.get("INTENT_MODEL") or "",
-        # 实测 1.7B 兜底是负收益（38/40 -> 37/40），默认仍开启以保持行为不变；
-        # 想要规则层的 95% + 零延迟就设 INTENT_FALLBACK_ENABLED=false
-        intent_fallback_enabled=_bool(env.get("INTENT_FALLBACK_ENABLED"), True),
+        # 实测 1.7B 兜底是负收益（规则层 38/40 -> 加兜底 37/40，补对 1 条补坏 2 条），
+        # 所以**默认关闭**：走规则层，95% + 零延迟 + 零模型调用。
+        # 换更强的模型并重录回放确认有正收益之后，再设 INTENT_FALLBACK_ENABLED=true 打开。
+        intent_fallback_enabled=_bool(env.get("INTENT_FALLBACK_ENABLED"), False),
         # 向量召回：默认开。模型不可用时自动退回纯字面，检索照常工作。
         embedding_enabled=_bool(env.get("EMBEDDING_ENABLED"), True),
         embedding_model=env.get("EMBEDDING_MODEL") or "bge-m3",

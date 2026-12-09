@@ -377,9 +377,11 @@ python -m st_director eval intent --replay tests/fixtures/eval_intent_replay.jso
 | 「好晚了，该睡觉了」 | 闲聊 | 倾诉 ✗ | 倾诉 ✗ |
 
 也就是说，**在 1.7B 上「模型兜底」是负收益**。这一条只有把兜底单独计分才看得出来——
-只看规则层会以为「兜底还能再补几条」。默认行为没改（仍开启兜底），
-想要规则层的 95% + 零延迟就设 `INTENT_FALLBACK_ENABLED=false`，
-或者给 `INTENT_MODEL` 换一个更强的模型再重录回放。
+只看规则层会以为「兜底还能再补几条」。
+
+**因此兜底默认关闭**（`INTENT_FALLBACK_ENABLED` 默认 `false`）：走规则层，
+95% + 零延迟 + 零模型调用。回放文件和基线留着——它们是「兜底为什么被关掉」的证据，
+换更强的模型后重录一遍，如果变成正收益再打开。
 
 ### 长程里的运行时三层
 
