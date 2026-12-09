@@ -107,6 +107,61 @@ while not env.done:
 action token 的 log-prob 提升了多少），要两次前向 + 梯度，本地算不出来；
 上 GPU 之后接 SEED 的 `compute_skill_gen_reward`。
 
+## 实际采集结果（2026-12-09，本地 1.7B）
+
+```bash
+python -m st_director rl collect --out data/rl_sft.jsonl \
+    --trajectories data/rl_trajectories.jsonl --rollouts 2
+```
+
+| | |
+|---|---|
+| 会话 | 14 个（40 轮长程切 8 轮一段 + 69 个评估用例按 8 条一组），共 109 轮 |
+| 轨迹 | 28 条（每个会话 2 条，temperature 0.7） |
+| 奖励 | 均值 +4.84，最低 +0.60，最高 +11.55 |
+| hindsight skill 通过 | **17 / 28** |
+
+`data/` 在 `.gitignore` 里，数据集不进仓库。
+
+### 采集过程中踩的五个坑（都是这一步的收获）
+
+1. **analyzer 起草质量差，不是格式问题**。1.7B 第一版把同一条建议**抄到每一轮**、
+   还写了轨迹里根本不存在的通用建议。所以加了**质量闸门**：
+   `step_skills` 不能重复、最多 3 条、只能指向确实有问题的轮次。
+2. **闸门自己的 key 归一化 bug**。analyzer 写 `第4轮`，闸门拿它和 `"4"` 比，
+   28 条里 22 条被**假拒绝**（通过率 6/28）。修完 17/28。
+   这类 bug 靠「存下原始 skill + 离线 `rl revalidate`」才能快速迭代——不用重跑模型。
+3. **奖励和闸门对「什么算问题」必须一致**。analyzer 指出「把『用户的名字未知』写进记忆」，
+   但原来的奖励不罚那一轮 → 好 skill 被拒。于是补了两类奖励信号：
+   `junk`（断言「未知/不详」）和 `ungrounded_step`（**逐轮**未落地——抽取器只看当前轮，
+   就该按当前轮判）。
+4. **奖励是词法判定，analyzer 会看到语义问题**。二元组判据因为「家猫」在用户话里出现过，
+   就把「用户记得家猫的名称」判成有依据。所以闸门允许**最多 1 条**「奖励没测到」的 step_skill，
+   全放开会退回 1.7B 那种「每轮抄一遍」。
+5. **长时间采集要边算边写盘**。4B 当 analyzer 一条 30-50 秒，整批十几分钟，
+   第一次被打断时整批结果全丢了（只在结束时写盘）。现在 `redraft` 每条算完立刻追加。
+
+### 4B 当 analyzer 明显更好
+
+SEED 的 stage-1 本来就用**更强的外部模型**当 analyzer（stage-2 才让策略自己当）。
+同样 3 条轨迹上对比，4B 的 skill 具体到轮次和具体问题，还抓到了 1.7B 没看到的问题：
+「open_loops 里写了 `2026-12-09` 这个无依据的日期」。
+
+代价是慢：一条 30-50 秒，28 条要十几分钟。所以 actor 仍用 1.7B（采轨迹快），
+analyzer 用 4B：
+
+```bash
+python -m st_director rl redraft --trajectories data/rl_trajectories.jsonl \
+    --out data/rl_sft_4b.jsonl --skills data/rl_skills_raw_4b.jsonl --model qwen3:4b
+```
+
+### 已知不足
+
+- 17 条对 SFT 来说太少。要么加 `--rollouts`（4 就是 56 条轨迹），要么多切几种会话切法。
+- 1.7B 的 skill 里有三类噪声：让模型去改**用户**的行为（「下次应补充天气信息」）、
+  把奖励分项名当建议（`empty_correct` / `guard_drop`）、引用分析输入里的标记（「（无）」）。
+  4B 明显少一些，但没系统量化过。
+
 ## 数据集导出
 
 ```bash

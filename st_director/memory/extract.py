@@ -210,11 +210,23 @@ def build_messages(
 # ---------- 调 LLM ----------
 
 
-def call_llm(config: Config, messages: list[dict], *, model: str, max_tokens: int = 400) -> str:
+def call_llm(
+    config: Config,
+    messages: list[dict],
+    *,
+    model: str,
+    max_tokens: int = 400,
+    temperature: float = 0.0,
+) -> str:
+    """调一次上游。
+
+    temperature 默认 0：线上抽取要可复现。RL 采轨迹时要**多样性**（SEED 每个任务采 K 条），
+    所以这里留成可选参数——采集器用 0.7 采样，线上仍然是 0。
+    """
     body = {
         "model": model,
         "messages": messages,
-        "temperature": 0,
+        "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": False,
     }

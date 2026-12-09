@@ -174,6 +174,27 @@ def build_parser() -> argparse.ArgumentParser:
     rl_export.add_argument("--out", required=True)
     rl_export.add_argument("--turns", type=int, default=0, help="长程场景只用前 N 轮（0 = 全部 40 轮）")
     rl_export.add_argument("--group-size", type=int, default=8, help="把评估用例拼成会话时每组几条")
+    rl_collect = rl_commands.add_parser("collect", help="采轨迹 + 让 analyzer 起草 hindsight skill，产出 stage-1 SFT 数据集")
+    rl_collect.add_argument("--out", required=True, help="SFT 数据集（JSONL）")
+    rl_collect.add_argument("--trajectories", default="", help="把原始轨迹也存下来（留给 stage-2 和事后分析）")
+    rl_collect.add_argument("--rollouts", type=int, default=2, help="每个会话采几条轨迹（>1 才有多样性）")
+    rl_collect.add_argument("--chunk", type=int, default=8, help="长程场景切成几轮一段")
+    rl_collect.add_argument("--group-size", type=int, default=8, help="评估用例几个一组")
+    rl_collect.add_argument("--temperature", type=float, default=0.7, help="采样温度；线上抽取是 0，采集要多样性")
+    rl_collect.add_argument("--model", default="", help="actor / analyzer 用的模型，默认取 MODEL_IDS 第一个")
+    rl_collect.add_argument("--limit-sessions", type=int, default=0, help="只采前 N 个会话（调试用）")
+    rl_collect.add_argument("--no-eval-cases", action="store_true", help="不用评估用例拼的会话，只要长程")
+    rl_redraft = rl_commands.add_parser("redraft", help="只重跑 analyzer（轨迹用存下来的），省掉 actor 的开销")
+    rl_redraft.add_argument("--trajectories", required=True, help="collect 时存下来的轨迹 JSONL")
+    rl_redraft.add_argument("--out", required=True, help="SFT 数据集（JSONL）")
+    rl_redraft.add_argument("--skills", default="", help="把原始 skill 也存下来（之后可以离线 revalidate）")
+    rl_redraft.add_argument("--model", default="")
+    rl_redraft.add_argument("--temperature", type=float, default=0.7)
+    rl_redraft.add_argument("--retries", type=int, default=2)
+    rl_revalidate = rl_commands.add_parser("revalidate", help="离线重校验：不调模型，只拿存下来的原始 skill 重过闸门")
+    rl_revalidate.add_argument("--trajectories", required=True)
+    rl_revalidate.add_argument("--skills", required=True)
+    rl_revalidate.add_argument("--out", required=True)
     rl_rollout = rl_commands.add_parser("rollout", help="用内置的对照策略跑一条轨迹，看奖励排序对不对")
     rl_rollout.add_argument("--policy", choices=["oracle", "lazy", "hallucinate"], default="oracle")
     rl_rollout.add_argument("--turns", type=int, default=12)
@@ -372,8 +393,82 @@ def main(argv: list[str] | None = None) -> int:
             print(str(err), file=sys.stderr)
             return 2
     if args.command == "rl":
+        from .rl import collect as rl_collect_mod
         from .rl import env as rl_env
         from .rl import export as rl_export_mod
+
+        if args.rl_command == "collect":
+            sessions = rl_collect_mod.build_sessions(
+                longhorizon_chunk=args.chunk,
+                include_eval_cases=not args.no_eval_cases,
+                group_size=args.group_size,
+            )
+            if args.limit_sessions:
+                sessions = sessions[: args.limit_sessions]
+            print(
+                f"会话 {len(sessions)} 个，共 {sum(len(s) for s in sessions)} 轮，"
+                f"每个会话采 {args.rollouts} 条（temperature={args.temperature}）"
+            )
+
+            def progress(info):
+                mark = "✓" if info["skill_ok"] else "✗"
+                print(
+                    f"  [{info['done']}/{info['total']}] 会话 {info['session']} 第 {info['rollout']} 条  "
+                    f"奖励 {info['reward']:+.2f}  skill {mark}（{info['reason']}）",
+                    flush=True,
+                )
+
+            actor = rl_collect_mod.make_actor(config, model=args.model, temperature=args.temperature)
+            analyzer = rl_collect_mod.make_analyzer(config, model=args.model, temperature=args.temperature)
+            result = rl_collect_mod.collect(
+                config, sessions=sessions, rollouts=args.rollouts, actor=actor, analyzer=analyzer, on_progress=progress
+            )
+            written = rl_export_mod.export_sft(result["samples"], args.out)
+            if args.trajectories:
+                rl_collect_mod.write_trajectories(result["trajectories"], args.trajectories)
+            stats = result["stats"]
+            print()
+            print(f"SFT 样本 {written} 条 -> {args.out}")
+            print(
+                f"轨迹 {stats['trajectories']} 条，skill 通过 {stats['skills_valid']} / 失败 {stats['skills_invalid']}"
+                f"（{stats['invalid_reasons']}）"
+            )
+            if stats["reward_mean"] is not None:
+                print(
+                    f"奖励 均值 {stats['reward_mean']:+.2f}  最低 {stats['reward_min']:+.2f}  最高 {stats['reward_max']:+.2f}"
+                )
+            if args.trajectories:
+                print(f"原始轨迹 -> {args.trajectories}")
+            return 0
+
+        if args.rl_command in ("redraft", "revalidate"):
+            trajectories = rl_collect_mod.read_jsonl(args.trajectories)
+            if args.rl_command == "redraft":
+                def progress(info):
+                    mark = "✓" if info["ok"] else "✗"
+                    print(
+                        f"  [{info['done']}/{info['total']}] skill {mark}（{info['reason']}，尝试 {info['attempts']} 次）",
+                        flush=True,
+                    )
+
+                analyzer = rl_collect_mod.make_analyzer(config, model=args.model, temperature=args.temperature)
+                # 原始 skill 边算边写盘：整批要十几分钟，中断不能全丢
+                result = rl_collect_mod.redraft(
+                    config,
+                    trajectories,
+                    analyzer=analyzer,
+                    retries=args.retries,
+                    on_progress=progress,
+                    skills_path=args.skills or None,
+                )
+            else:
+                result = rl_collect_mod.revalidate(trajectories, rl_collect_mod.read_jsonl(args.skills))
+            written = rl_export_mod.export_sft(result["samples"], args.out)
+            stats = result["stats"]
+            print()
+            print(f"SFT 样本 {written} 条 -> {args.out}")
+            print(f"skill 通过 {stats['skills_valid']} / 失败 {stats['skills_invalid']}（{stats['invalid_reasons']}）")
+            return 0
 
         if args.rl_command == "export":
             long_horizon = rl_env.session_from_longhorizon(limit=args.turns or 0)

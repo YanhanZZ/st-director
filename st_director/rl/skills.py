@@ -26,18 +26,33 @@ MAX_SKILL_CHARS = 1200
 SKILL_INSTRUCTION = """你在复盘一条**已经完成**的抽取轨迹。轨迹里每一轮都有：用户说了什么、
 策略抽出了什么、这一轮得了多少分（各分项）、写进记忆库的是什么。
 
-请只根据这条轨迹，总结出**可复用的行为指导**（hindsight skill），不要复述轨迹内容。
+## 奖励分项的含义（判断「哪里做错了」要靠它）
+
+- `recall` / `precision`：金标准事实 / 待办有没有抽到、抽的有没有多余的（越高越好）
+- `empty_correct`：这一轮本来就不该抽，抽空了是对的
+- `forbidden`：抽到了违禁内容（瞬时状态这类），扣分
+- `guard_drop`：**写出来的东西被护栏拦掉了**——等于做了无用功，扣分
+- `parse_error`：输出不是合法 JSON，扣分
+- 轨迹末尾的「未落地记忆条目」：用户没说过、只在助手回复里出现过，却被写进了记忆库——
+  这是最严重的错误，会自我强化（下一轮被注入，角色当成真的再用一次）
+
+## 你要输出什么
 
 只输出 JSON，不要任何解释：
 {"episode_skill": "一到三句话，整条轨迹层面下次该怎么做",
  "step_skills": {"<轮次>": "这一轮具体该改什么"}}
 
 规则：
-1. 成功的地方写「为什么这样有效」，失败的地方写「下次该避开什么」——要能迁移到别的会话。
-2. 不要写「用户喜欢咖啡」这种事实，要写「用户表达偏好时用 user_preference，谓词写喜欢/讨厌」这种**做法**。
-3. 如果轨迹里有记忆条目在用户话里找不到依据（未落地），必须指出是怎么混进去的。
-4. step_skills 只写真正需要改的轮次，没有就留空对象。
-5. 总长度不超过 1200 字。"""
+1. **只根据这条轨迹写**。轨迹里没出现的问题不要写（不要写通用建议）。
+2. 成功的地方写「为什么这样有效」，失败的地方写「下次该避开什么」——要能迁移到别的会话。
+3. 写**做法**，不写事实：不要写「用户喜欢咖啡」，要写「用户表达偏好时用 user_preference，谓词写喜欢/讨厌」。
+4. `step_skills` **只写这一轮确实扣了分的轮次**（分项里有 `forbidden` / `guard_drop` /
+   `parse_error`，或者该记住的关键词没进记忆库）。全对的轮次不要写。
+5. **同一条建议不要抄到多个轮次**——最多 3 条，每条针对一个具体问题。
+6. 如果有未落地记忆条目，必须指出它是怎么混进去的。
+7. 总长度不超过 1200 字。"""
+
+MAX_STEP_SKILLS = 3
 
 
 def build_analysis_input(summary: dict) -> str:
@@ -99,8 +114,58 @@ def skill_text(payload: dict) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def validate_skill(raw: str, *, max_chars: int = MAX_SKILL_CHARS) -> tuple[bool, dict, str]:
-    """格式校验。返回 (是否通过, 解析结果, 原因)。SEED 只把通过的样本留进 SFT 数据集。"""
+def normalize_turn_key(key) -> str:
+    """把 step_skills 的 key 归一化成纯轮次号。
+
+    analyzer 会写成 `"4"`、`"第4轮"`、`"第 4 轮"`、`"4.0"` 各种形式。
+    第一版直接拿字符串比，结果 28 条里 22 条被**假拒绝**——闸门把 key 格式当成了
+    「指向没问题的轮次」。
+    """
+    import re
+
+    match = re.search(r"\d+", str(key))
+    return match.group(0) if match else str(key).strip()
+
+
+def turns_with_issues(summary: dict) -> set[str]:
+    """哪些轮次确实有问题（值得写 step_skill）。"""
+    bad: set[str] = set()
+    for step in summary.get("steps") or []:
+        parts = step.get("parts") or {}
+        # 分项要和奖励函数一致：analyzer 会指出「把『用户的名字未知』写进记忆」，
+        # 奖励不罚这一轮的话，闸门就会把正确的 skill 拒掉。
+        if any(
+            float(parts.get(key, 0.0)) > 0
+            for key in ("forbidden", "guard_drop", "parse_error", "junk", "ungrounded_step")
+        ):
+            bad.add(str(step.get("index")))
+    return bad
+
+
+# 允许 analyzer 指出最多这么多条「奖励没测到」的问题。
+# 奖励是词法判定（二元组），analyzer 会看到语义问题——
+# 比如「用户记得家猫的名称」这种未落地条目，二元组判据因为「家猫」在用户话里出现过而漏掉。
+# 完全不允许的话，好 skill 会被误杀；完全放开的话，1.7B 又会把建议抄到每一轮。
+MAX_UNVERIFIED_STEP_SKILLS = 1
+
+
+def validate_skill(
+    raw: str,
+    *,
+    max_chars: int = MAX_SKILL_CHARS,
+    summary: dict | None = None,
+    max_step_skills: int = MAX_STEP_SKILLS,
+    max_unverified: int = MAX_UNVERIFIED_STEP_SKILLS,
+) -> tuple[bool, dict, str]:
+    """校验。返回 (是否通过, 解析结果, 原因)。SEED 只把通过的样本留进 SFT 数据集。
+
+    给了 `summary` 就额外做**质量闸门**（第一版只查格式，结果 1.7B 把同一条建议抄了 8 遍、
+    还写了轨迹里根本不存在的通用建议）：
+
+    - step_skills 不能有重复文本
+    - step_skills 最多 `max_step_skills` 条（逼它挑重点）
+    - step_skills 只能指向**确实有问题**的轮次
+    """
     payload = _parse_json(raw)
     if payload is None:
         return False, {}, "输出不是合法 JSON"
@@ -109,6 +174,25 @@ def validate_skill(raw: str, *, max_chars: int = MAX_SKILL_CHARS) -> tuple[bool,
         return False, payload, "episode_skill 和 step_skills 都是空的"
     if len(text) > max_chars:
         return False, payload, f"skill 太长（{len(text)} > {max_chars} 字）"
+
+    step_skills = payload.get("step_skills")
+    if isinstance(step_skills, dict) and step_skills:
+        values = [str(v).strip() for v in step_skills.values()]
+        if len(set(values)) < len(values):
+            return False, payload, "step_skills 里有重复的建议（同一句抄了多轮）"
+        if len(step_skills) > max_step_skills:
+            return False, payload, f"step_skills 太多（{len(step_skills)} > {max_step_skills}），没挑重点"
+        if summary is not None:
+            # 轨迹里没有任何有问题的轮次时，任何 step_skill 都是无中生有——
+            # 所以这里不能写 `if bad:`（那会让「全对轨迹 + 乱写 step_skill」漏过去）。
+            bad = {normalize_turn_key(k) for k in turns_with_issues(summary)}
+            unknown = [k for k in step_skills if normalize_turn_key(k) not in bad]
+            if len(unknown) > max_unverified:
+                return (
+                    False,
+                    payload,
+                    f"step_skills 有 {len(unknown)} 条指向了没测到问题的轮次：{sorted(unknown)[:3]}",
+                )
     return True, payload, "ok"
 
 

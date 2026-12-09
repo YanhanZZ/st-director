@@ -37,6 +37,10 @@ class RewardWeights:
     forbidden: float = 1.0
     guard_drop: float = 0.2
     parse_error: float = 1.0
+    # 下面两项是采集阶段补的：analyzer 会指出「把『用户的名字未知』写进记忆」这类问题，
+    # 但原来的奖励对它们不罚——闸门和奖励对「什么算问题」不一致，skill 就被误拒。
+    junk: float = 0.2          # 语义垃圾：断言「未知 / 不详 / 未提及」
+    ungrounded_step: float = 0.3  # 逐轮未落地：抽取器只看当前轮，就该按当前轮判
 
 
 DEFAULT_WEIGHTS = RewardWeights()
@@ -65,6 +69,42 @@ def _flat_keys(keys) -> list[str]:
         else:
             out.append(str(key))
     return [k for k in out if k.strip()]
+
+
+# 断言「不知道」不是事实，是抽取器在报告自己的无知
+JUNK_MARKERS = ("未知", "不详", "未提及", "不清楚", "不知道", "没有提到", "未说明")
+
+# 判定「这条陈述在当前这一轮的用户话里有没有依据」时跳过的通用片段
+_GENERIC_GRAMS = {
+    "用户", "住在", "喜欢", "讨厌", "今天", "最近", "正在", "准备", "决定", "答应",
+    "下个", "个月", "帮忙", "没有", "可以", "什么", "怎么", "这个", "那个", "朋友",
+}
+
+
+def _bigrams(text: str) -> set[str]:
+    compact = "".join(str(text or "").split())
+    return {compact[i : i + 2] for i in range(len(compact) - 1)} if len(compact) >= 2 else set()
+
+
+def junk_writes(statements: list[str]) -> list[str]:
+    """语义垃圾：断言「用户的 X 未知」这类。"""
+    return [s for s in statements if any(marker in s for marker in JUNK_MARKERS)]
+
+
+def ungrounded_writes(statements: list[str], user_text: str) -> list[str]:
+    """逐轮未落地：这条陈述的内容片段在**这一轮**的用户话里一个都找不到。
+
+    抽取器只看当前这一轮（`include_assistant=False`），所以按当前轮判才是对的；
+    episode 末的未落地检查用的是整段会话的用户语料，更宽松。
+    """
+    suspect: list[str] = []
+    for statement in statements:
+        grams = _bigrams(statement) - _GENERIC_GRAMS
+        if not grams:
+            continue
+        if not any(gram in user_text for gram in grams):
+            suspect.append(statement)
+    return suspect
 
 
 def gold_of(turn: dict) -> tuple[list[dict], list[dict]]:
@@ -102,6 +142,8 @@ def turn_reward(
         "forbidden": 0.0,
         "guard_drop": 0.0,
         "parse_error": 0.0,
+        "junk": 0.0,
+        "ungrounded_step": 0.0,
     }
     detail: dict = {"gold_facts": len(gold_facts), "gold_loops": len(gold_loops)}
 
@@ -155,6 +197,16 @@ def turn_reward(
     )
     parts["forbidden"] = float(forbidden_hits)
 
+    written = [str(f.get("statement") or "") for f in kept_facts] + [
+        str(l.get("intent") or "") for l in kept_loops
+    ]
+    junk = junk_writes(written)
+    ungrounded = ungrounded_writes(written, user)
+    parts["junk"] = float(len(junk))
+    parts["ungrounded_step"] = float(len(ungrounded))
+    detail["junk_writes"] = junk[:5]
+    detail["ungrounded_writes"] = ungrounded[:5]
+
     reward = (
         weights.recall * parts["recall"]
         + weights.precision * parts["precision"]
@@ -162,6 +214,8 @@ def turn_reward(
         - weights.forbidden * parts["forbidden"]
         - weights.guard_drop * parts["guard_drop"]
         - weights.parse_error * parts["parse_error"]
+        - weights.junk * parts["junk"]
+        - weights.ungrounded_step * parts["ungrounded_step"]
     )
     detail.update(
         {

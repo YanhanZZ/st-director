@@ -259,3 +259,343 @@ class ExportTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CollectTest(unittest.TestCase):
+    """采集器：用 stub actor / analyzer，不联网。"""
+
+    def setUp(self):
+        from st_director.rl import collect
+
+        self.collect = collect
+
+    def test_build_sessions_chunks_longhorizon(self):
+        sessions = self.collect.build_sessions(longhorizon_chunk=8, include_eval_cases=False)
+        self.assertTrue(sessions)
+        self.assertTrue(all(len(s) <= 8 for s in sessions))
+        self.assertTrue(all(len(s) >= 2 for s in sessions))
+
+    def test_build_sessions_includes_eval_cases(self):
+        sessions = self.collect.build_sessions(longhorizon_chunk=40, include_eval_cases=True, group_size=8)
+        # 40 轮长程 = 1 段 + 评估用例分组
+        self.assertGreater(len(sessions), 1)
+
+    def test_collect_produces_samples_and_stats(self):
+        turns = session_from_longhorizon(limit=3)
+
+        def actor(messages):
+            return payload()
+
+        def analyzer(messages):
+            return json.dumps({"episode_skill": "不要抽用户没说过的事", "step_skills": {}}, ensure_ascii=False)
+
+        result = self.collect.collect(
+            None, sessions=[turns], rollouts=2, actor=actor, analyzer=analyzer
+        )
+        self.assertEqual(result["stats"]["trajectories"], 2)
+        self.assertEqual(result["stats"]["skills_valid"], 2)
+        self.assertEqual(len(result["samples"]), 2)
+        self.assertIn("episode_skill", result["samples"][0]["payload"])
+
+    def test_collect_records_invalid_skills(self):
+        turns = session_from_longhorizon(limit=2)
+        result = self.collect.collect(
+            None,
+            sessions=[turns],
+            rollouts=1,
+            actor=lambda m: payload(),
+            analyzer=lambda m: "完全不是 JSON",
+        )
+        self.assertEqual(result["stats"]["skills_valid"], 0)
+        self.assertEqual(result["stats"]["skills_invalid"], 1)
+        self.assertTrue(any("JSON" in key for key in (result["stats"]["invalid_reasons"] or {})))
+
+    def test_collect_reports_progress(self):
+        turns = session_from_longhorizon(limit=2)
+        seen = []
+        self.collect.collect(
+            None,
+            sessions=[turns],
+            rollouts=1,
+            actor=lambda m: payload(),
+            analyzer=lambda m: json.dumps({"episode_skill": "x"}),
+            on_progress=seen.append,
+        )
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0]["skill_ok"])
+
+    def test_write_trajectories(self):
+        turns = session_from_longhorizon(limit=2)
+        result = self.collect.collect(
+            None,
+            sessions=[turns],
+            rollouts=1,
+            actor=lambda m: payload(),
+            analyzer=lambda m: json.dumps({"episode_skill": "x"}),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "traj.jsonl"
+            count = self.collect.write_trajectories(result["trajectories"], path)
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(count, 1)
+        self.assertIn("steps", rows[0])
+        self.assertIn("total_reward", rows[0])
+
+
+class SkillQualityGateTest(unittest.TestCase):
+    """质量闸门：格式合法但内容不合格的 skill 也要拦下来。
+
+    第一版只查格式，结果 1.7B 把同一条建议抄了 8 遍、还写了轨迹里不存在的通用建议。
+    """
+
+    SUMMARY = {
+        "steps": [
+            {"index": 1, "parts": {"guard_drop": 0.0}, "capture": 1.0},
+            {"index": 2, "parts": {"guard_drop": 1.0}, "capture": 0.0},
+        ]
+    }
+
+    def test_turns_with_issues(self):
+        self.assertEqual(skills.turns_with_issues(self.SUMMARY), {"2"})
+
+    def test_duplicate_step_skills_rejected(self):
+        raw = json.dumps({"episode_skill": "x", "step_skills": {"1": "同一句", "2": "同一句"}}, ensure_ascii=False)
+        ok, _, reason = skills.validate_skill(raw, summary=self.SUMMARY)
+        self.assertFalse(ok)
+        self.assertIn("重复", reason)
+
+    def test_too_many_step_skills_rejected(self):
+        raw = json.dumps(
+            {"episode_skill": "x", "step_skills": {"1": "a", "2": "b", "3": "c", "4": "d"}}, ensure_ascii=False
+        )
+        ok, _, reason = skills.validate_skill(raw, summary=self.SUMMARY)
+        self.assertFalse(ok)
+        self.assertIn("太多", reason)
+
+    def test_one_unverified_step_skill_is_allowed(self):
+        """analyzer 会看到奖励测不到的语义问题，允许最多 1 条。"""
+        raw = json.dumps({"episode_skill": "x", "step_skills": {"2": "有据可依", "1": "奖励没测到"}}, ensure_ascii=False)
+        ok, _, reason = skills.validate_skill(raw, summary=self.SUMMARY)
+        self.assertTrue(ok, reason)
+
+    def test_many_unverified_step_skills_rejected(self):
+        summary = {"steps": [{"index": i, "parts": {}} for i in range(1, 6)]}
+        raw = json.dumps(
+            {"episode_skill": "x", "step_skills": {"1": "a", "2": "b", "3": "c"}}, ensure_ascii=False
+        )
+        ok, _, reason = skills.validate_skill(raw, summary=summary)
+        self.assertFalse(ok)
+        self.assertIn("没测到问题", reason)
+
+    def test_good_skill_passes(self):
+        raw = json.dumps({"episode_skill": "x", "step_skills": {"2": "这轮写的东西被护栏拦了"}}, ensure_ascii=False)
+        ok, _, reason = skills.validate_skill(raw, summary=self.SUMMARY)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+
+    def test_duplicate_and_count_checks_apply_without_summary(self):
+        """重复 / 条数是「格式级」质量问题，不传 summary 也要拦——否则 export_sft 会放进重复的 skill。"""
+        dup = json.dumps({"episode_skill": "x", "step_skills": {"1": "同一句", "2": "同一句"}}, ensure_ascii=False)
+        self.assertFalse(skills.validate_skill(dup)[0])
+        many = json.dumps({"episode_skill": "x", "step_skills": {"1": "a", "2": "b", "3": "c", "4": "d"}})
+        self.assertFalse(skills.validate_skill(many)[0])
+
+    def test_clean_turn_check_needs_summary(self):
+        """「指向没测到问题的轮次」这一条需要轨迹才能判，没有 summary 时不查。
+
+        给了 summary 且超过 1 条才拒——单条是允许的（analyzer 会看到奖励测不到的问题）。
+        """
+        raw = json.dumps({"episode_skill": "x", "step_skills": {"1": "这轮其实没问题"}}, ensure_ascii=False)
+        self.assertTrue(skills.validate_skill(raw)[0])
+        two = json.dumps(
+            {"episode_skill": "x", "step_skills": {"1": "这轮没问题", "3": "这轮也没问题"}}, ensure_ascii=False
+        )
+        ok, _, reason = skills.validate_skill(two, summary=self.SUMMARY)
+        self.assertFalse(ok)
+        self.assertIn("没测到问题", reason)
+
+    def test_no_issue_turns_allows_at_most_one_step_skill(self):
+        """轨迹全对时，最多允许 1 条「奖励没测到」的建议；再多就是无中生有。"""
+        clean = {"steps": [{"index": 1, "parts": {}}, {"index": 2, "parts": {}}]}
+        one = json.dumps({"episode_skill": "保持", "step_skills": {"1": "改这里"}}, ensure_ascii=False)
+        self.assertTrue(skills.validate_skill(one, summary=clean)[0])
+        two = json.dumps({"episode_skill": "保持", "step_skills": {"1": "a", "2": "b"}}, ensure_ascii=False)
+        ok, _, reason = skills.validate_skill(two, summary=clean)
+        self.assertFalse(ok)
+        self.assertIn("没测到问题", reason)
+
+    def test_empty_step_skills_still_passes(self):
+        """全对轨迹可以只写 episode_skill（总结有效做法），step_skills 留空。"""
+        clean = {"steps": [{"index": 1, "parts": {}}]}
+        raw = json.dumps({"episode_skill": "保持现在的做法", "step_skills": {}}, ensure_ascii=False)
+        self.assertTrue(skills.validate_skill(raw, summary=clean)[0])
+
+    def test_collect_uses_the_gate(self):
+        from st_director.rl import collect
+
+        turns = session_from_longhorizon(limit=2)
+
+        def analyzer(messages):
+            # 轨迹里两轮都没扣分，却给两轮都写了 step_skill
+            return json.dumps({"episode_skill": "x", "step_skills": {"1": "a", "2": "b"}}, ensure_ascii=False)
+
+        result = collect.collect(
+            None, sessions=[turns], rollouts=1, actor=lambda m: payload(), analyzer=analyzer, retries=0
+        )
+        self.assertEqual(result["stats"]["skills_valid"], 0)
+        self.assertTrue(any("没测到问题" in key for key in result["stats"]["invalid_reasons"]))
+
+    def test_retry_with_feedback_can_fix_it(self):
+        """被拒后带着原因重写：第二次只写有问题的轮次就通过了。"""
+        from st_director.rl import collect
+
+        turns = session_from_longhorizon(limit=2)
+        calls = {"n": 0}
+
+        def analyzer(messages):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return json.dumps({"episode_skill": "x", "step_skills": {"1": "a", "2": "b"}}, ensure_ascii=False)
+            return json.dumps({"episode_skill": "x", "step_skills": {}}, ensure_ascii=False)
+
+        result = collect.collect(
+            None, sessions=[turns], rollouts=1, actor=lambda m: payload(), analyzer=analyzer, retries=2
+        )
+        self.assertEqual(result["stats"]["skills_valid"], 1)
+        self.assertEqual(result["stats"]["analyzer_attempts"], 2)
+
+
+class JunkAndGroundingTest(unittest.TestCase):
+    """采集阶段补的两类信号：语义垃圾写入、逐轮未落地。
+
+    没有它们，analyzer 会指出「把『用户的名字未知』写进记忆」，而奖励不罚那一轮，
+    质量闸门就把正确的 skill 拒掉了——奖励和闸门必须对「什么算问题」有同一套判断。
+    """
+
+    def test_junk_writes(self):
+        from st_director.rl.reward import junk_writes
+
+        self.assertEqual(junk_writes(["用户的名字未知", "用户是插画师"]), ["用户的名字未知"])
+        self.assertEqual(junk_writes(["用户喜欢咖啡"]), [])
+
+    def test_ungrounded_writes_uses_this_turn_only(self):
+        from st_director.rl.reward import ungrounded_writes
+
+        self.assertEqual(ungrounded_writes(["用户住在临港老街"], "你叫什么名字？"), ["用户住在临港老街"])
+        self.assertEqual(ungrounded_writes(["用户是插画师"], "我是插画师"), [])
+
+    def test_junk_write_is_penalised(self):
+        case = {"user": "你叫什么名字？", "assistant": "我是林夏", "facts": [], "loops": [], "forbidden": []}
+        raw = payload(fact("名字", "未知"))
+        result = turn_reward(case, raw)
+        self.assertEqual(result["parts"]["junk"], 1.0)
+        self.assertLess(result["reward"], 0)
+
+    def test_ungrounded_write_is_penalised(self):
+        case = {"user": "你好", "assistant": "你好", "facts": [], "loops": [], "forbidden": []}
+        raw = payload(fact("居住地", "临港老街"))
+        result = turn_reward(case, raw)
+        self.assertEqual(result["parts"]["ungrounded_step"], 1.0)
+
+    def test_gate_counts_them_as_issues(self):
+        summary = {"steps": [{"index": 1, "parts": {"junk": 1.0}}, {"index": 2, "parts": {}}]}
+        self.assertEqual(skills.turns_with_issues(summary), {"1"})
+
+    def test_analyzer_error_does_not_crash_collect(self):
+        from st_director.rl import collect
+
+        turns = session_from_longhorizon(limit=2)
+
+        def boom(messages):
+            raise RuntimeError("上游 500")
+
+        result = collect.collect(
+            None, sessions=[turns], rollouts=1, actor=lambda m: payload(), analyzer=boom, retries=1
+        )
+        self.assertEqual(result["stats"]["skills_valid"], 0)
+        self.assertEqual(result["stats"]["trajectories"], 1)
+        self.assertTrue(any("analyzer 出错" in key for key in result["stats"]["invalid_reasons"]))
+
+
+class RevalidateTest(unittest.TestCase):
+    """存下原始 skill 之后，改闸门不用重跑模型。"""
+
+    def test_normalize_turn_key(self):
+        self.assertEqual(skills.normalize_turn_key("第4轮"), "4")
+        self.assertEqual(skills.normalize_turn_key("第 7 轮"), "7")
+        self.assertEqual(skills.normalize_turn_key("4.0"), "4")
+        self.assertEqual(skills.normalize_turn_key("8"), "8")
+
+    def test_gate_accepts_chinese_turn_keys(self):
+        summary = {"steps": [{"index": 4, "parts": {"junk": 1.0}}, {"index": 7, "parts": {}}]}
+        raw = json.dumps({"episode_skill": "x", "step_skills": {"第4轮": "这轮写了垃圾"}}, ensure_ascii=False)
+        ok, _, reason = skills.validate_skill(raw, summary=summary)
+        self.assertTrue(ok, reason)
+
+    def test_revalidate_recomputes_from_saved_raw(self):
+        from st_director.rl import collect
+
+        trajectories = [
+            {"session": 0, "rollout": 0, "steps": [{"index": 4, "parts": {"junk": 1.0}}], "memory": [], "ungrounded": []}
+        ]
+        skills_saved = [
+            {
+                "session": 0,
+                "rollout": 0,
+                "raw": json.dumps({"episode_skill": "x", "step_skills": {"第4轮": "这轮写了垃圾"}}, ensure_ascii=False),
+            }
+        ]
+        result = collect.revalidate(trajectories, skills_saved)
+        self.assertEqual(result["stats"]["skills_valid"], 1)
+
+    def test_revalidate_reports_missing_trajectory(self):
+        from st_director.rl import collect
+
+        result = collect.revalidate([], [{"session": 9, "rollout": 9, "raw": "{}"}])
+        self.assertEqual(result["stats"]["skills_valid"], 0)
+        self.assertTrue(any("找不到" in key for key in result["stats"]["invalid_reasons"]))
+
+    def test_redraft_runs_analyzer_only(self):
+        from st_director.rl import collect
+
+        trajectories = [
+            {"session": 0, "rollout": 0, "steps": [{"index": 1, "parts": {}}], "memory": [], "ungrounded": []}
+        ]
+        calls = {"n": 0}
+
+        def analyzer(messages):
+            calls["n"] += 1
+            return json.dumps({"episode_skill": "保持现在的做法", "step_skills": {}}, ensure_ascii=False)
+
+        result = collect.redraft(None, trajectories, analyzer=analyzer, retries=0)
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(result["stats"]["skills_valid"], 1)
+
+
+class IncrementalWriteTest(unittest.TestCase):
+    """长时间采集必须边算边写盘——第一次 4B 重跑被打断时，整批结果全丢了。"""
+
+    def test_redraft_writes_each_skill_as_it_finishes(self):
+        from st_director.rl import collect
+
+        trajectories = [
+            {"session": i, "rollout": 0, "steps": [{"index": 1, "parts": {}}], "memory": [], "ungrounded": []}
+            for i in range(3)
+        ]
+        seen_lines: list[int] = []
+
+        def analyzer(messages):
+            return json.dumps({"episode_skill": "保持", "step_skills": {}}, ensure_ascii=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "skills.jsonl"
+
+            def progress(info):
+                # 每完成一条，文件里就应该已经多一行
+                seen_lines.append(len(path.read_text(encoding="utf-8").strip().splitlines()))
+
+            collect.redraft(None, trajectories, analyzer=analyzer, retries=0, on_progress=progress, skills_path=path)
+            final = len(path.read_text(encoding="utf-8").strip().splitlines())
+
+        self.assertEqual(seen_lines, [1, 2, 3])
+        self.assertEqual(final, 3)
