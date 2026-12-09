@@ -187,6 +187,52 @@ pd.DataFrame([json.loads(l) for l in open('data/rl_prompts.jsonl')]).to_parquet(
 | stage-1 SFT | ❌ | verl + 1.7B/4B |
 | stage-2 GRPO + OPD | ❌ | verl + vLLM，显存和时长都要评估 |
 
+## 接 verl / SEED（适配层）
+
+`st_director/rl/verl_adapter.py`。读了 SEED 源码才确定的三个硬约束：
+
+| SEED 的要求 | 我们的做法 |
+|---|---|
+| **observation 是单个字符串**——`rollout_loop.build_prompt_sample` 会把 `obs['text']` 包成一条 `{"role":"user","content":...}` 再套 chat template | 抽取提示词是 system + user 两条，`build_obs_text()` 把它们**压平成一条 user 消息**；注入 hindsight skill 时插在「本轮对话」之前（teacher 分支） |
+| **`projection_f` 返回 `(actions, valids)`，且不能改写动作文本**——OPD 要对同一批 sampled action tokens 在两种上下文下重打分 | `projection()` 文本**原样透传**，只标注有效性（非空 + 能解析出 JSON）；解析失败由奖励的 `parse_error` 罚 |
+| **数据集每行带 `env_kwargs`**，`envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs'))` | 我们的行用 `{"session": i}` 选会话；`export_verl_parquet()` 写 `data_source` / `prompt`（占位）/ `extra_info` / `env_kwargs` |
+
+### 本地能验证到什么程度
+
+```bash
+python -m st_director rl verl-dry-run --turns 8 --envs 2 --show-obs
+```
+
+它按 verl 的调用方式走一遍：`reset(kwargs)` → observations dict（`text` / `text_base` / `anchor` / `image`）
+→ 策略 → `projection` → `step` → `(observations, rewards, dones, infos)`，
+并验证混合长度的会话、done 之后不再推进、结束后 observation 置空。15 个单测钉住这些形状。
+
+**真训练还需要**：在 SEED 里用一个薄壳把它包成 `EnvironmentManagerBase` 的子类
+（我们的类不 import verl / torch，所以本地能测）：
+
+```python
+from agent_system.environments.base import EnvironmentManagerBase
+from st_director.rl.verl_adapter import StDirectorEnvManager
+
+class StDirectorSEEDEnvManager(EnvironmentManagerBase):
+    def __init__(self, sessions, projection_f, config):
+        super().__init__(envs=None, projection_f=projection_f, config=config)
+        self.inner = StDirectorEnvManager(sessions)
+
+    def reset(self, kwargs):
+        return self.inner.reset(kwargs)
+
+    def step(self, text_actions):
+        return self.inner.step(text_actions)
+```
+
+### 验收标准（跑通就算成功）
+
+1. 能跑完 N 个 step 不崩
+2. reward 曲线有变化（哪怕只是噪声）——说明奖励信号进到了优化里
+3. **存下来的 checkpoint 能被我们现有的评估回放测**——这是闭环的关键：
+   RL 训完的东西必须用同一套评估量，而不是看 verl 自己的 loss
+
 ## 风险和不做的事
 
 - **未落地判据偏宽**：只要记忆条目有一个二元组在用户话里出现过就算「有依据」。

@@ -191,6 +191,10 @@ def build_parser() -> argparse.ArgumentParser:
     rl_redraft.add_argument("--model", default="")
     rl_redraft.add_argument("--temperature", type=float, default=0.7)
     rl_redraft.add_argument("--retries", type=int, default=2)
+    rl_dry = rl_commands.add_parser("verl-dry-run", help="按 verl 的调用方式把轨迹走一遍，验证适配层接口（不训练）")
+    rl_dry.add_argument("--turns", type=int, default=8, help="每个会话用长程场景的前 N 轮")
+    rl_dry.add_argument("--envs", type=int, default=2, help="并行几个环境")
+    rl_dry.add_argument("--show-obs", action="store_true", help="打印压平后的 observation 开头")
     rl_revalidate = rl_commands.add_parser("revalidate", help="离线重校验：不调模型，只拿存下来的原始 skill 重过闸门")
     rl_revalidate.add_argument("--trajectories", required=True)
     rl_revalidate.add_argument("--skills", required=True)
@@ -439,6 +443,29 @@ def main(argv: list[str] | None = None) -> int:
                 )
             if args.trajectories:
                 print(f"原始轨迹 -> {args.trajectories}")
+            return 0
+
+        if args.rl_command == "verl-dry-run":
+            from .rl import verl_adapter
+
+            sessions = [rl_env.session_from_longhorizon(limit=args.turns) for _ in range(args.envs)]
+            if args.show_obs:
+                from st_director.memory.extract import build_messages as _build
+
+                sample = _build(sessions[0][0].user, sessions[0][0].assistant, include_assistant=False)
+                print("=== 压平后的 observation（前 400 字）===")
+                print(verl_adapter.build_obs_text(sample)[:400])
+                print()
+            result = verl_adapter.dry_run(sessions, lambda obs: _lazy_policy([]))
+            print(f"干跑：{result['envs']} 个环境 × {result['steps']} 步")
+            for step in result["trace"]:
+                print(
+                    f"  step {step['step']}  obs 长度 {step['obs_chars']}  "
+                    f"reward {[round(r, 2) for r in step['rewards']]}  done {step['dones']}  "
+                    f"valid {step['action_valid']}"
+                )
+            print(f"episode_rewards {[round(r, 2) for r in result['episode_rewards']]}")
+            print("接口形状和 verl 对得上（reset -> observations dict / step -> rewards, dones, infos）；真训练还需要 GPU。")
             return 0
 
         if args.rl_command in ("redraft", "revalidate"):
