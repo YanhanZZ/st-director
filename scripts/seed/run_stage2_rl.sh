@@ -44,7 +44,10 @@ if [[ "$SMOKE" == "true" ]]; then
     VAL_BATCH_SIZE="${VAL_BATCH_SIZE:-2}"
     GROUP_SIZE="${GROUP_SIZE:-2}"
     TOTAL_EPOCHS="${TOTAL_EPOCHS:-1}"
-    SAVE_FREQ="${SAVE_FREQ:-1}"
+    # smoke 不存 checkpoint：一个 1.7B 的 FSDP ckpt（fp32 权重 + Adam 状态）约 20GB，
+    # 很容易把数据盘写满（torch.save 会报 "PytorchStreamWriter failed writing file"）。
+    # save_freq=0 时 verl 完全跳过保存（`save_freq > 0` 才存）。
+    SAVE_FREQ="${SAVE_FREQ:-0}"
     TEST_FREQ="${TEST_FREQ:-1}"
     VAL_BEFORE_TRAIN="${VAL_BEFORE_TRAIN:-True}"
 else
@@ -53,6 +56,8 @@ else
     GROUP_SIZE="${GROUP_SIZE:-8}"
     TOTAL_EPOCHS="${TOTAL_EPOCHS:-40}"
     SAVE_FREQ="${SAVE_FREQ:-5}"
+    # 只保留最近 1 个 actor checkpoint（每个约 20GB）；要留着对比就调大
+    MAX_ACTOR_CKPT_TO_KEEP="${MAX_ACTOR_CKPT_TO_KEEP:-1}"
     TEST_FREQ="${TEST_FREQ:-5}"
     VAL_BEFORE_TRAIN="${VAL_BEFORE_TRAIN:-False}"
 fi
@@ -67,6 +72,8 @@ fi
 if (( VAL_BATCH_SIZE > val_rows )); then
     VAL_BATCH_SIZE="$val_rows"
 fi
+
+MAX_ACTOR_CKPT_TO_KEEP="${MAX_ACTOR_CKPT_TO_KEEP:-1}"
 
 N_GPUS_PER_NODE="${N_GPUS_PER_NODE:-8}"
 TENSOR_MODEL_PARALLEL_SIZE="${TENSOR_MODEL_PARALLEL_SIZE:-1}"
@@ -210,6 +217,7 @@ args=(
     "trainer.n_gpus_per_node=$N_GPUS_PER_NODE"
     trainer.nnodes=1
     "trainer.save_freq=$SAVE_FREQ"
+    "trainer.max_actor_ckpt_to_keep=$MAX_ACTOR_CKPT_TO_KEEP"
     "trainer.test_freq=$TEST_FREQ"
     "trainer.total_epochs=$TOTAL_EPOCHS"
     "trainer.val_before_train=$VAL_BEFORE_TRAIN"
@@ -225,6 +233,7 @@ echo "  episode:      $MAX_STEPS 轮 + 1 收尾轮"
 echo "  prompt/resp:  $MAX_PROMPT_LENGTH / $MAX_RESPONSE_LENGTH（thinking=$ENABLE_THINKING）"
 echo "  skill_mode:   $SEED_SKILL_MODE，failed_only=$SEED_FAILED_ONLY，threshold=$SEED_FAILURE_SUCCESS_THRESHOLD"
 echo "  logger:       $TRAINER_LOGGER"
+echo "  save_freq:    $SAVE_FREQ（keep $MAX_ACTOR_CKPT_TO_KEEP）"
 echo "  output:       $DEFAULT_LOCAL_DIR"
 
 if [[ "${DRY_RUN:-false}" == "true" ]]; then
