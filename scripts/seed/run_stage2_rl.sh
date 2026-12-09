@@ -108,6 +108,9 @@ SEED_SKILL_GEN_MAX_OUTPUT_CHARS="${SEED_SKILL_GEN_MAX_OUTPUT_CHARS:-1200}"
 SEED_SKILL_GEN_REWARD_CLIP="${SEED_SKILL_GEN_REWARD_CLIP:-2.0}"
 SEED_SKILL_GEN_FAILED_REWARD_MODE="${SEED_SKILL_GEN_FAILED_REWARD_MODE:-zero}"
 
+# 云卡上没配 wandb key 的话，用 TRAINER_LOGGER="['console']"（stage-1 脚本同理）
+TRAINER_LOGGER="${TRAINER_LOGGER:-['console','wandb']}"
+
 PROJECT_NAME="${PROJECT_NAME:-st-director-seed}"
 EXPERIMENT_NAME="${EXPERIMENT_NAME:-seed_qwen3_1.7b_st_director}"
 DEFAULT_LOCAL_DIR="${DEFAULT_LOCAL_DIR:-$SEED_ROOT/outputs/rl/$EXPERIMENT_NAME}"
@@ -192,7 +195,7 @@ args=(
     "env.rollout.n=$GROUP_SIZE"
     env.resources_per_worker.num_cpus=0.1
     trainer.critic_warmup=0
-    "trainer.logger=['console','wandb']"
+    "trainer.logger=$TRAINER_LOGGER"
     "trainer.project_name=$PROJECT_NAME"
     "trainer.experiment_name=$EXPERIMENT_NAME"
     "trainer.n_gpus_per_node=$N_GPUS_PER_NODE"
@@ -212,6 +215,7 @@ echo "  batch:        train $TRAIN_BATCH_SIZE × group $GROUP_SIZE，val $VAL_BA
 echo "  episode:      $MAX_STEPS 轮 + 1 收尾轮"
 echo "  prompt/resp:  $MAX_PROMPT_LENGTH / $MAX_RESPONSE_LENGTH（thinking=$ENABLE_THINKING）"
 echo "  skill_mode:   $SEED_SKILL_MODE，failed_only=$SEED_FAILED_ONLY，threshold=$SEED_FAILURE_SUCCESS_THRESHOLD"
+echo "  logger:       $TRAINER_LOGGER"
 echo "  output:       $DEFAULT_LOCAL_DIR"
 
 if [[ "${DRY_RUN:-false}" == "true" ]]; then
