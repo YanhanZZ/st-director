@@ -24,6 +24,15 @@ export ST_DIRECTOR_TODAY="${ST_DIRECTOR_TODAY:-2026-01-01}"
 # 我们的 prompt 是中文，SEED 找 skill 插入位置时只认英文锚点；没有这个就会追加到末尾
 export SEED_EXTRA_PROMPT_ANCHORS="${SEED_EXTRA_PROMPT_ANCHORS:-【本轮对话】}"
 
+# vLLM 的 CuMemAllocator 不兼容 expandable_segments（vllm/device_allocator/cumem.py 里有断言）。
+# stage-1 为了躲 OOM 会设这个，stage-2 必须去掉。
+if [[ "${PYTORCH_CUDA_ALLOC_CONF:-}" == *expandable_segments* ]]; then
+    echo "去掉 PYTORCH_CUDA_ALLOC_CONF 里的 expandable_segments（vLLM 的 memory pool 不兼容）"
+    unset PYTORCH_CUDA_ALLOC_CONF
+fi
+# SEED 的 recipe 也设了这个：容器内存紧张时 ray 的 memory monitor 会把 worker 杀掉
+export RAY_DISABLE_MEMORY_MONITOR="${RAY_DISABLE_MEMORY_MONITOR:-1}"
+
 for path in "$TRAIN_PARQUET" "$VAL_PARQUET" "$ST_DIRECTOR_TRAIN_SESSIONS" "$ST_DIRECTOR_VAL_SESSIONS"; do
     [[ -f "$path" ]] || { echo "找不到 $path，先跑 python -m st_director_seed_ext.prepare_data rl" >&2; exit 1; }
 done
