@@ -127,18 +127,41 @@ class RunTest(unittest.TestCase):
         self.assertEqual(report["dangerous"], [])
         self.assertEqual(report["e2e_exact"], 2)
 
-    def test_residual_relationship_probe_is_reported(self):
-        """残留风险：关系试探（「你是不是讨厌我了」）规则层仍判提问，工具会全开。
-
-        这类**没有**被自我否定模式覆盖，评估要把它显式报出来，而不是藏进总分里。
-        """
+    def test_negative_relationship_probe_no_longer_leaks(self):
+        """负面关系试探（「你是不是讨厌我了」）以前判提问、工具全开，现在判求安慰。"""
         path = write(
-            {**CATALOG, "cases": [{"id": "residual", "user": "你是不是讨厌我了", "expect_intent": "求安慰"}]}
+            {
+                **CATALOG,
+                "cases": [
+                    {"id": "rel1", "user": "你是不是讨厌我了", "expect_intent": "求安慰"},
+                    {"id": "rel2", "user": "你是不是觉得我很烦", "expect_intent": "求安慰"},
+                ],
+            }
         )
         report = T.run(path)
-        self.assertEqual(report["companion_over_exposed_cases"], 1)
-        self.assertEqual(report["dangerous"][0]["rule_intent"], "提问")
-        self.assertIn("get_weather", report["dangerous"][0]["leaked"])
+        self.assertEqual(report["companion_cases"], 2)
+        self.assertEqual(report["companion_over_exposed_cases"], 0)
+        self.assertEqual(report["dangerous"], [])
+        self.assertEqual(report["e2e_exact"], 2)
+
+    def test_memory_probe_is_question_and_keeps_tools(self):
+        """口径锚点：记忆类试探（「你还记得我吗」）算提问 → 工具该全开，不算泄漏。"""
+        path = write(
+            {**CATALOG, "cases": [{"id": "mem", "user": "你还记得我吗", "expect_intent": "提问"}]}
+        )
+        report = T.run(path)
+        self.assertEqual(report["companion_cases"], 0)
+        self.assertEqual(report["companion_over_exposed_cases"], 0)
+        self.assertEqual(report["e2e_exact"], 1)
+
+    def test_preference_question_with_negation_keeps_tools(self):
+        """「你是不是很讨厌香菜」问的是偏好 → 提问 → 工具全开，不该被判成求安慰。"""
+        path = write(
+            {**CATALOG, "cases": [{"id": "pref", "user": "你是不是很讨厌香菜", "expect_intent": "提问"}]}
+        )
+        report = T.run(path)
+        self.assertEqual(report["e2e_exact"], 1)
+        self.assertEqual(report["companion_over_exposed_cases"], 0)
 
     def test_missed_tool_is_counted(self):
         """规则层把该全开的命令判成陪伴类 → 该开的工具没开。"""

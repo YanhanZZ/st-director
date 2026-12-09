@@ -255,13 +255,31 @@
       "id": "e2e_residual_dislike",
       "user": "你是不是讨厌我了",
       "expect_intent": "求安慰",
-      "note": "**残留风险**：关系试探，规则层仍判提问 → 工具全开"
+      "note": "负面关系试探（已修）：规则层不再判成提问"
     },
     {
       "id": "e2e_residual_remember",
       "user": "你还记得我吗",
       "expect_intent": "提问",
-      "note": "关系试探但也可能是求答案——金标准按提问，规则层判提问，不算泄漏"
+      "note": "**口径锚点**：记忆类试探算提问，工具该全开——规则层判提问，不算泄漏"
+    },
+    {
+      "id": "e2e_rel_annoy",
+      "user": "你是不是觉得我很烦",
+      "expect_intent": "求安慰",
+      "note": "负面关系试探（已修）"
+    },
+    {
+      "id": "e2e_rel_angry",
+      "user": "你是不是生我气了",
+      "expect_intent": "求安慰",
+      "note": "负面关系试探（已修）"
+    },
+    {
+      "id": "e2e_rel_pref",
+      "user": "你是不是很讨厌香菜",
+      "expect_intent": "提问",
+      "note": "否定词带宾语，问偏好 → 该全开"
     }
   ]
 }

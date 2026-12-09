@@ -112,6 +112,29 @@ _SELF_NEGATION = re.compile(
     r"|做不好|搞砸|没出息|一无是处|窝囊|废物|不够好|不够优秀)"
 )
 
+# 负面关系试探：「你是不是讨厌我了」「你是不是觉得我很烦」
+#
+# 和自我否定是同一类风险：句式带「是不是」，会被疑问句式捕获成「提问」，
+# 规则层对提问又是确信的 → 工具全开。但用户其实在求安慰。
+#
+# 口径（已确认）：**按情绪价分**——
+# - 中性 / 记忆类试探（「你还记得我吗」「你知道我叫什么吗」）→ 提问
+# - 负面关系试探（带讨厌 / 烦 / 失望 / 没用 这类词）→ 求安慰
+#
+# 关键约束：否定词后面只能是语气词 / 了 / 我 / 结尾。
+# 否则「你是不是很讨厌香菜」这种问偏好会被误判成求安慰。
+_RELATION_NEG_WORDS = (
+    "讨厌|不喜欢|烦人|烦|嫌弃|嫌|生我气|对我失望|失望|不爱我|不在乎我"
+    "|没用|差劲|笨|多余|不够好|失败|不行"
+)
+_RELATION_NEG_TAIL = r"(?=了|我|啊|呢|吗|吧|呀|嘛|[?？!！。，,\s]|$)"
+_RELATION_PROBE_NEGATIVE = re.compile(
+    r"你(是不是|还|会不会|有没有)(有点|很|太|真的|特别)?"
+    rf"({_RELATION_NEG_WORDS}){_RELATION_NEG_TAIL}"
+    r"|你(是不是|还|会不会|觉得)(觉得)?我(是不是)?(有点|很|太|真的|特别)*"
+    rf"({_RELATION_NEG_WORDS}){_RELATION_NEG_TAIL}"
+)
+
 # 明确的积极情绪
 _CHEER = re.compile(r"(开心|高兴|太好了|哈哈|顺利|成了|棒|舒服|满足)")
 
@@ -188,6 +211,8 @@ def classify_by_rule(text: str) -> tuple[str, str]:
     if _SELF_NEGATION.search(text):
         # 必须在句式判定之前：这类句子带「是不是」，会被疑问句式捕获成提问
         return "求安慰", "情绪词（自我否定）"
+    if _RELATION_PROBE_NEGATIVE.search(text):
+        return "求安慰", "情绪词（负面关系试探）"
     if _CHEER.search(text) or _LOW_MOOD.search(text):
         return "倾诉", "情绪词（带情绪色彩）"
 

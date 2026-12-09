@@ -92,6 +92,30 @@ class RuleLayerTest(unittest.TestCase):
         for text in ("我是不是很厉害", "我是不是该换个工作", "我是不是差不多", "你还记得我养的那只猫吗"):
             self.assertEqual(classify_by_rule(text)[0], "提问", text)
 
+    def test_negative_relationship_probe_is_comfort(self):
+        """负面关系试探：「你是不是讨厌我了」句式像疑问句，但用户在求安慰。
+
+        判成提问会让工具全开（tools 评估抓到的残留风险）。
+        """
+        for text in ("你是不是讨厌我了", "你还讨厌我吗", "你是不是生我气了", "你是不是觉得我很烦",
+                     "你是不是觉得我很没用", "你会不会觉得我很多余", "你是不是对我失望了", "你是不是嫌我烦"):
+            label, reason = classify_by_rule(text)
+            self.assertEqual(label, "求安慰", text)
+            self.assertIn("关系试探", reason)
+
+    def test_memory_probe_stays_question(self):
+        """口径锚点：中性 / 记忆类试探（「你还记得我吗」）算提问，不算求安慰。"""
+        for text in ("你还记得我吗", "你还记得我的猫吗", "你知道我叫什么吗", "你觉得我该怎么办"):
+            self.assertEqual(classify_by_rule(text)[0], "提问", text)
+
+    def test_preference_question_with_negation_word_stays_question(self):
+        """「你是不是很讨厌香菜」问的是偏好，否定词后面有宾语，不能判成求安慰。"""
+        for text in ("你是不是很讨厌香菜", "你是不是讨厌吃香菜", "你是不是觉得这个方案很差"):
+            self.assertEqual(classify_by_rule(text)[0], "提问", text)
+
+    def test_relationship_probe_is_certain(self):
+        self.assertFalse(needs_model("你是不是讨厌我了"))
+
     def test_empty_text(self):
         self.assertEqual(classify_by_rule("")[0], "闲聊")
 
