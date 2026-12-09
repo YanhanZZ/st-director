@@ -13,6 +13,13 @@
 
 .std-row > input[type="text"] {
     flex: 1;
+    min-width: 0;
+}
+
+/* 面板在扩展抽屉里很窄：按钮文字不能被挤成竖排（实机验证时「保存 / 刷新」被压成两行）。 */
+.std-panel button {
+    white-space: nowrap;
+    flex: 0 0 auto;
 }
 
 .std-status {

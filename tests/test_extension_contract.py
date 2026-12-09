@@ -93,6 +93,52 @@ class MarkerContractTest(unittest.TestCase):
         self.assertIn("import { ToolManager }", self.source)
 
 
+class DestructuringArityTest(unittest.TestCase):
+    """解构的名字数必须等于 Promise.all 的条目数。
+
+    面板实机验证时抓到的 bug：`const [stats, facts, loops, conflicts, flagged] = await Promise.all([6 个请求])`
+    ——少一个名字，`intents` 从未定义，renderIntents 直接 ReferenceError，整个刷新流程抛异常，
+    而且被 catch 误报成「连不上代理」。接口契约测试查不出这种错（接口都是对的），
+    所以单独钉一条静态检查。
+    """
+
+    def setUp(self):
+        self.source = EXTENSION.read_text(encoding="utf-8")
+
+    def test_destructuring_matches_promise_all_length(self):
+        import re
+
+        pattern = re.compile(
+            r"const\s*\[([^\]]*)\]\s*=\s*await\s+Promise\.all\(\[(.*?)\]\);", re.S
+        )
+        blocks = pattern.findall(self.source)
+        self.assertTrue(blocks, "index.js 里应该至少有一处 Promise.all 解构")
+        for names, body in blocks:
+            name_count = len([n for n in names.split(",") if n.strip()])
+            # 按顶层逗号切段（条目里有嵌套数组 / 对象 / 箭头函数，括号内的逗号不算），
+            # 再丢掉空段——最后一个条目后面常有尾逗号，不能算成一条。
+            segments: list[str] = []
+            depth = 0
+            current = ""
+            for char in body:
+                if char in "([{":
+                    depth += 1
+                elif char in ")]}":
+                    depth -= 1
+                if char == "," and depth == 0:
+                    segments.append(current)
+                    current = ""
+                else:
+                    current += char
+            segments.append(current)
+            entries = len([seg for seg in segments if seg.strip()])
+            self.assertEqual(
+                name_count,
+                entries,
+                f"解构 {name_count} 个名字，但 Promise.all 有 {entries} 个条目：{names.strip()}",
+            )
+
+
 class EndpointExtractionTest(unittest.TestCase):
     def test_extraction_finds_the_known_endpoints(self):
         found = extension_endpoints()

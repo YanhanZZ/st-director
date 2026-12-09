@@ -43,7 +43,14 @@ async function api(path, options = {}) {
     const cfg = settings();
     const headers = { 'Content-Type': 'application/json' };
     if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
-    const response = await fetch(`${cfg.proxyUrl.replace(/\/+$/, '')}${path}`, { ...options, headers });
+    let response;
+    try {
+        response = await fetch(`${cfg.proxyUrl.replace(/\/+$/, '')}${path}`, { ...options, headers });
+    } catch (error) {
+        // fetch 抛异常 = 网络层连不上（代理没起 / 地址错）。打上标记，让调用方能区分
+        // 「连不上」和「扩展自己的 bug」。
+        throw Object.assign(new Error(`${path}：${error.message}`), { isNetwork: true });
+    }
     if (!response.ok) throw new Error(`${path} -> HTTP ${response.status}`);
     return response.json();
 }
@@ -208,7 +215,9 @@ function setStatus(text, isError = false) {
 async function refresh() {
     try {
         setStatus('加载中…');
-        const [stats, facts, loops, conflicts, flagged] = await Promise.all([
+        // 解构的名字必须和下面 Promise.all 的个数一一对应。之前漏了 intents（5 个名字对 6 个请求），
+        // renderIntents(intents.intents) 直接 ReferenceError，整个刷新流程抛异常——面板实机验证时抓到的。
+        const [stats, facts, loops, conflicts, flagged, intents] = await Promise.all([
             api('/memory/stats'),
             api('/memory/facts?limit=100'),
             api('/memory/open-loops?status=open'),
@@ -223,7 +232,11 @@ async function refresh() {
         renderFlagged(flagged.flagged || []);
         renderIntents(intents.intents || []);
     } catch (error) {
-        setStatus(`连不上代理：${error.message}`, true);
+        // 区分「网络连不上」和「扩展自己的 bug」：以前一律报「连不上代理」，
+        // 结果上面那个 ReferenceError 被当成了网络问题，排查方向完全跑偏。
+        const prefix = error && error.isNetwork ? '连不上代理' : '刷新出错（扩展 bug）';
+        setStatus(`${prefix}：${error.message}`, true);
+        console.error('[st-director] refresh 出错：', error);
     }
 }
 

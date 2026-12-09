@@ -81,16 +81,27 @@ ST 的浏览器拿不到我们代理的响应头（请求是 ST 后端发的）�
 
 分流规则见 [docs/architecture.md](../docs/architecture.md)。
 
-## 我没法替你验证的部分
+## 面板已经实机验证过（2026-12-09）
 
-写这个扩展的环境里没有浏览器，所以**面板的 UI 交互没有实机验证过**——只做了三件事：
+在真实浏览器里打开 ST 1.19.1 的扩展抽屉验证过：面板渲染、6 个区块、状态行、主动消息轮询、
+「刷新」拉数据、事实列表的「改 / 这不是真的」按钮都在，控制台零报错。
+
+**验证时抓到并修掉的两个问题**：
+
+1. `refresh()` 的解构漏了一个名字（5 个名字对 6 个 `Promise.all` 请求），
+   `renderIntents(intents.intents)` 直接 ReferenceError，整个刷新流程抛异常，
+   而且 catch 把它误报成「连不上代理」——排查方向完全跑偏。现在：
+   - 解构补齐；
+   - `api()` 给网络错误打 `isNetwork` 标记，catch 里区分「连不上代理」和「刷新出错（扩展 bug）」；
+   - `tests/test_extension_contract.py` 加了一条静态测试：解构名字数必须等于 `Promise.all` 的条目数。
+2. 面板在扩展抽屉里很窄，「保存 / 刷新」按钮文字被挤成竖排——CSS 加了 `white-space: nowrap`。
+
+除此之外还做过的静态核对：
 
 - `node --check` 确认 JS 语法（按 ES module 解析）
 - 工具注册对照 ST 的 `tool-calling.js` 核对了 import 路径和调用签名
 - 对照 ST 源码核对了相对导入路径（`../../../extensions.js`、`../../../../script.js`）
-- 用 curl 逐个调过它会用到的接口（`/memory/stats`、`/memory/facts`、`/memory/open-loops`、
-  `/memory/conflicts`、`/memory/facts/<id>/retract`、`/memory/open-loops/<id>/close`、
-  `/memory/conflicts/<id>/resolve`、`/memory/conflicts/<id>/reopen`、
-  `/memory/flagged`、`/feedback`）
+- 活体接口契约测试：从 `index.js` 自动抽端点，起内存代理逐个真调
 
-装上之后如果面板没出现或报导入错误，把浏览器控制台的报错发我。
+还没验证的：**「让角色现在说」这条主动消息链路**（需要先有到点的未闭合事件），
+以及冲突裁决按钮的点击效果（当前库里没有待裁决的冲突）。
