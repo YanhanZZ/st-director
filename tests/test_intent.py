@@ -60,6 +60,38 @@ class RuleLayerTest(unittest.TestCase):
         """「陪我聊两句」是想聊天，不是要求对方做事。"""
         self.assertNotEqual(classify_by_rule("那正好，陪我聊两句。")[0], "命令")
 
+    def test_self_negation_question_is_comfort_not_question(self):
+        """「你说我是不是很没用」句式像疑问句，但用户在求安慰。
+
+        判成提问的后果是工具全开（tools 评估里抓到的高危用例）。
+        """
+        for text in ("你说我是不是很没用", "我是不是很笨", "我是不是多余", "我算不算多余", "我是不是不配"):
+            label, reason = classify_by_rule(text)
+            self.assertEqual(label, "求安慰", text)
+            self.assertIn("自我否定", reason)
+
+    def test_self_negation_exclamation_is_comfort(self):
+        for text in ("我真的很没用", "我好没用啊", "我太失败了"):
+            self.assertEqual(classify_by_rule(text)[0], "求安慰", text)
+
+    def test_self_negation_is_certain_no_model_needed(self):
+        """规则层对这类是确信的——所以判错不会有模型兜底纠正，必须判对。"""
+        self.assertFalse(needs_model("你说我是不是很没用"))
+        self.assertFalse(needs_model("我真的很没用"))
+
+    def test_preference_with_negation_word_is_not_comfort(self):
+        """「我讨厌香菜」「我真的很讨厌香菜」是偏好，不能被自我否定模式吃掉。"""
+        self.assertEqual(classify_by_rule("我讨厌香菜")[0], "倾诉")
+        self.assertEqual(classify_by_rule("我真的很讨厌香菜")[0], "倾诉")
+
+    def test_negation_word_with_object_is_not_self_negation(self):
+        self.assertEqual(classify_by_rule("我今天没用这个功能")[0], "倾诉")
+        self.assertEqual(classify_by_rule("他真的很没用")[0], "倾诉")
+
+    def test_real_questions_are_still_questions(self):
+        for text in ("我是不是很厉害", "我是不是该换个工作", "我是不是差不多", "你还记得我养的那只猫吗"):
+            self.assertEqual(classify_by_rule(text)[0], "提问", text)
+
     def test_empty_text(self):
         self.assertEqual(classify_by_rule("")[0], "闲聊")
 

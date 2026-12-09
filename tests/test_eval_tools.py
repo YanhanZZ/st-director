@@ -106,13 +106,37 @@ class RunTest(unittest.TestCase):
         self.assertEqual(report["e2e_evaluated"], 1)
         self.assertEqual(report["e2e_exact"], 1)
 
-    def test_dangerous_case_is_reported(self):
-        """「你说我是不是很没用」：句式像疑问句，但用户在求安慰；规则层判成提问会全开工具。"""
-        path = write({**CATALOG, "cases": [{"id": "danger", "user": "你说我是不是很没用", "expect_intent": "求安慰"}]})
+    def test_self_negation_no_longer_leaks(self):
+        """「你说我是不是很没用」：句式像疑问句，但用户在求安慰。
+
+        规则层以前判成提问 → 工具全开（tools 评估抓到的那个高危用例）。
+        现在意图层加了自我否定识别，这条不该再泄漏。
+        """
+        path = write(
+            {
+                **CATALOG,
+                "cases": [
+                    {"id": "danger", "user": "你说我是不是很没用", "expect_intent": "求安慰"},
+                    {"id": "danger2", "user": "我是不是很笨", "expect_intent": "求安慰"},
+                ],
+            }
+        )
         report = T.run(path)
-        self.assertEqual(report["companion_cases"], 1)
+        self.assertEqual(report["companion_cases"], 2)
+        self.assertEqual(report["companion_over_exposed_cases"], 0)
+        self.assertEqual(report["dangerous"], [])
+        self.assertEqual(report["e2e_exact"], 2)
+
+    def test_residual_relationship_probe_is_reported(self):
+        """残留风险：关系试探（「你是不是讨厌我了」）规则层仍判提问，工具会全开。
+
+        这类**没有**被自我否定模式覆盖，评估要把它显式报出来，而不是藏进总分里。
+        """
+        path = write(
+            {**CATALOG, "cases": [{"id": "residual", "user": "你是不是讨厌我了", "expect_intent": "求安慰"}]}
+        )
+        report = T.run(path)
         self.assertEqual(report["companion_over_exposed_cases"], 1)
-        self.assertEqual(report["companion_over_exposed_tools"], 2)
         self.assertEqual(report["dangerous"][0]["rule_intent"], "提问")
         self.assertIn("get_weather", report["dangerous"][0]["leaked"])
 
