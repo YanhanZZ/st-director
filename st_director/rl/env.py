@@ -25,6 +25,12 @@ from ..eval.longhorizon import GENERIC_GRAMS, _bigrams
 from ..memory.extract import build_messages
 from .reward import DEFAULT_GUARDS, DEFAULT_WEIGHTS, RewardWeights, turn_reward
 
+TERMINAL_USER = "（会话结束）"
+TERMINAL_INSTRUCTION = (
+    "会话已经结束，这一轮没有新的对话内容。"
+    '请只输出 {"facts":[],"episodes":[],"open_loops":[]}。'
+)
+
 LONGHORIZON_SCENARIO = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "longhorizon_scenario.json"
 LONGHORIZON_REPLAY = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "longhorizon_replay.json"
 
@@ -39,6 +45,9 @@ class Turn:
     forbidden_loops: list[str] = field(default_factory=list)
     expect_memory: list[str] = field(default_factory=list)
     probe: str | None = None
+    # 收尾轮：不是真的对话轮，只用来把「上一轮的结果 + 轨迹末尾的未落地条目」
+    # 送到 analyzer 面前（SEED 的 analyzer 只看 observation / response，看不到 info）。
+    terminal: bool = False
 
     def as_case(self) -> dict:
         return {
@@ -118,8 +127,14 @@ class ExtractionSessionEnv:
         ungrounded_penalty: float = 1.0,
         capture_bonus: float = 0.5,
         include_assistant: bool = False,
+        today: str | None = None,
+        terminal_turn: bool = False,
     ):
-        self.turns = turns
+        # 收尾轮是环境自己加的，不改调用方传进来的会话
+        self.turns = list(turns)
+        if terminal_turn:
+            self.turns.append(Turn(user=TERMINAL_USER, terminal=True))
+        self.today = today
         self.weights = weights
         self.guards = dict(DEFAULT_GUARDS if guards is None else guards)
         self.ungrounded_penalty = ungrounded_penalty
@@ -141,13 +156,22 @@ class ExtractionSessionEnv:
         if self.index >= len(self.turns):
             return None
         turn = self.turns[self.index]
-        return build_messages(turn.user, turn.assistant, include_assistant=self.include_assistant)
+        if turn.terminal:
+            return [{"role": "system", "content": TERMINAL_INSTRUCTION}]
+        return build_messages(
+            turn.user,
+            turn.assistant,
+            today=self.today,
+            include_assistant=self.include_assistant,
+        )
 
     def step(self, action: str) -> dict:
         """执行一步。action 是策略输出的原始文本（应当是抽取 JSON）。"""
         if self.done:
             raise RuntimeError("episode 已经结束，先 reset()")
         turn = self.turns[self.index]
+        if turn.terminal:
+            return self._step_terminal(turn, action)
         # 这一轮没有逐轮金标准、但 expect_memory 说该记住点什么 → 不给「空抽取」加分，
         # 否则躺平（什么都不抽）每轮白拿 0.5。真正的召回信号交给 capture。
         has_expect = bool(turn.expect_memory)
@@ -203,6 +227,48 @@ class ExtractionSessionEnv:
         }
 
     # ---------- 内部 ----------
+
+    def _step_terminal(self, turn: Turn, action: str) -> dict:
+        """收尾轮：不打分、不写记忆库，只把轨迹收尾（未落地罚分照旧落在这一步）。
+
+        策略在这一步输出什么都不会被罚——它存在的唯一目的是让 SEED 的 analyzer
+        能看到最后一轮的结果和期末的未落地条目（见 `verl_adapter.build_anchor_text`）。
+        """
+        self.history.append(
+            {
+                "index": self.index + 1,
+                "user": turn.user,
+                "assistant": turn.assistant,
+                "action": action,
+                "reward": 0.0,
+                "parts": {},
+                "written": [],
+                "capture": 0.0,
+                "detail": {},
+                "terminal": True,
+            }
+        )
+        self.index += 1
+        self.done = self.index >= len(self.turns)
+        info: dict = {"parts": {}, "written": [], "capture": 0.0, "detail": {}, "terminal": True}
+        step_reward = 0.0
+        if self.done:
+            ungrounded = self.ungrounded()
+            episode_penalty = self.ungrounded_penalty * len(ungrounded)
+            step_reward -= episode_penalty
+            self.history[-1]["reward"] = step_reward
+            info["episode"] = {
+                "memory": list(self.memory),
+                "ungrounded": ungrounded,
+                "ungrounded_penalty": episode_penalty,
+                "total_reward": sum(h["reward"] for h in self.history),
+            }
+        return {
+            "observation": None if self.done else self.observation(),
+            "reward": step_reward,
+            "done": self.done,
+            "info": info,
+        }
 
     def _apply(self, action: str, user: str) -> list[str]:
         """把动作过一遍护栏，返回真正写进记忆库的陈述。"""

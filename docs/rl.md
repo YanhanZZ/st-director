@@ -189,42 +189,44 @@ pd.DataFrame([json.loads(l) for l in open('data/rl_prompts.jsonl')]).to_parquet(
 
 ## 接 verl / SEED（适配层）
 
-`st_director/rl/verl_adapter.py`。读了 SEED 源码才确定的三个硬约束：
+`st_director/rl/verl_adapter.py`（本地能测的纯 Python）+ `st_director_seed_ext/`（GPU 侧的薄壳、
+数据准备、SEED 补丁）+ `scripts/seed/`（启动脚本）。**GPU 侧没有实测过**，见
+`st_director_seed_ext/README.md` 的顺序和已知不足。
+
+读了 SEED 源码才确定的硬约束：
 
 | SEED 的要求 | 我们的做法 |
 |---|---|
-| **observation 是单个字符串**——`rollout_loop.build_prompt_sample` 会把 `obs['text']` 包成一条 `{"role":"user","content":...}` 再套 chat template | 抽取提示词是 system + user 两条，`build_obs_text()` 把它们**压平成一条 user 消息**；注入 hindsight skill 时插在「本轮对话」之前（teacher 分支） |
+| **observation 是单个字符串**——`rollout_loop.preprocess_single_sample` 会把 `obs['text']` 包成一条 `{"role":"user","content":...}` 再套 chat template | 抽取提示词是 system + user 两条，`build_obs_text()` 压平成一条 user 消息；skill 插在 system 和「本轮对话」之间（不能靠 `find("对话：")`——提示词的例子里就有这两个字，第一版会把 skill 插进例子中间） |
+| **skill 插入按英文锚点定位**（`seed/prompting.py`：`Your task is to:` / `Now it's your turn to`） | 我们的 prompt 是中文，一个都命不中，skill 会被追加到末尾。压平时加一行 `【本轮对话】`，补丁让 `_insert_before_anchor` 额外读 `SEED_EXTRA_PROMPT_ANCHORS` |
 | **`projection_f` 返回 `(actions, valids)`，且不能改写动作文本**——OPD 要对同一批 sampled action tokens 在两种上下文下重打分 | `projection()` 文本**原样透传**，只标注有效性（非空 + 能解析出 JSON）；解析失败由奖励的 `parse_error` 罚 |
-| **数据集每行带 `env_kwargs`**，`envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs'))` | 我们的行用 `{"session": i}` 选会话；`export_verl_parquet()` 写 `data_source` / `prompt`（占位）/ `extra_info` / `env_kwargs` |
+| **数据集每行带 `env_kwargs`**，`envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs'))` | 我们的行用 `{"session": i}` 选会话；`seed_export.rl_rows()` 写 `data_source` / `prompt`（占位）/ `extra_info` / `env_kwargs` |
+| **analyzer 只拿到每步的 `observation`（= `anchor`）和 `response`**，拿不到 `infos` | 奖励分项、写进记忆库的内容、期末未落地条目**写进 anchor**（策略只看 `text` / `text_base`，看不到 anchor）。动作的结果要到下一步才存在，所以每步的 anchor 带「上一轮的结果」，并在会话末尾加一个**收尾轮**带出轨迹结局 |
+| **SEED 用 `episode_rewards`（和）≥ 阈值判轨迹失败** | 会话做成定长（8 轮 + 1 收尾轮），阈值 = 9 × 0.3 = 2.7；0.3/轮是按 oracle 0.50、躺平 0.21 估的，**没标定** |
+| **stage-1 SFT 的 `prompt` 是字符串**，trainer 当一条 user 消息套 chat template；`step_skills` 的 key 要能被 `int()` 解析、且是 0-based step index | 用 SEED 自己的 analyzer 提示词生成 prompt（stage-2 的 analyzer 用的是同一个函数）；我们的轮次（1-based、`第4轮`）换算成 0-based 纯数字 |
+| `main_ppo` 的 `TaskRunner` 是 Ray actor，在自己进程里 import `make_envs` | 只能给 SEED 打补丁（`st_director_seed_ext/seed_ext.patch`，2 处），driver 里 monkeypatch 改不到它 |
 
 ### 本地能验证到什么程度
 
 ```bash
 python -m st_director rl verl-dry-run --turns 8 --envs 2 --show-obs
+python -m unittest tests.test_verl_adapter tests.test_seed_ext -q
 ```
 
-它按 verl 的调用方式走一遍：`reset(kwargs)` → observations dict（`text` / `text_base` / `anchor` / `image`）
-→ 策略 → `projection` → `step` → `(observations, rewards, dones, infos)`，
-并验证混合长度的会话、done 之后不再推进、结束后 observation 置空。15 个单测钉住这些形状。
+`verl-dry-run` 按 verl 的调用方式走一遍：`reset(kwargs)` → observations dict → 策略 → `projection`
+→ `step` → `(observations, rewards, dones, infos)`，并验证混合长度的会话、done 之后不再推进、
+结束后 observation 置空。`tests/test_seed_ext.py` 另外钉住：anchor 里带奖励分项但策略 prompt 里没有、
+收尾轮不写记忆库也不打分、skill key 换算、坏字节的原始 skill 日志不影响导出。
 
-**真训练还需要**：在 SEED 里用一个薄壳把它包成 `EnvironmentManagerBase` 的子类
-（我们的类不 import verl / torch，所以本地能测）：
+数据准备在本地能跑到 parquet（不需要 GPU）：
 
-```python
-from agent_system.environments.base import EnvironmentManagerBase
-from st_director.rl.verl_adapter import StDirectorEnvManager
-
-class StDirectorSEEDEnvManager(EnvironmentManagerBase):
-    def __init__(self, sessions, projection_f, config):
-        super().__init__(envs=None, projection_f=projection_f, config=config)
-        self.inner = StDirectorEnvManager(sessions)
-
-    def reset(self, kwargs):
-        return self.inner.reset(kwargs)
-
-    def step(self, text_actions):
-        return self.inner.step(text_actions)
+```bash
+python -m st_director_seed_ext.prepare_data rl --out-dir /tmp/seed_data
+# stage-1 需要 SEED 的 seed.analysis（它 import torch），本地没装 torch 跑不了
 ```
+
+本地实测（`prepare_data` 输出）：train 15 / val 2 个定长 8 轮会话；策略 prompt 最长 1884 字符；
+stage-1 SFT 26 条（`rl_sft_4b.jsonl` 全部对上轨迹），analyzer prompt 最长 4820 字符。
 
 ### 验收标准（跑通就算成功）
 
@@ -241,4 +243,5 @@ class StDirectorSEEDEnvManager(EnvironmentManagerBase):
 - **抽取器的奖励是「对金标准」**，不是「对用户有用」。真实场景里没有金标准，
   只能靠 `expect_memory` 和未落地这类弱信号——所以离线指标涨了不等于线上更好。
 - **不做的事**：这个分支不改线上行为，不动提示词，不改任何评估基线。
-  RL 资产是旁路，只有 `rl` 子命令和 `st_director/rl/` 是新增的。
+  RL 资产是旁路，新增的只有 `rl` 子命令、`st_director/rl/`、`st_director_seed_ext/` 和 `scripts/seed/`。
+  （`build_obs_text` 的 skill 插入位置和 `env` 的 `today` / 收尾轮都是默认关闭或默认 None，不影响线上。）
