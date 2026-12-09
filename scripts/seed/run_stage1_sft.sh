@@ -58,7 +58,8 @@ args=(
     "data.response_dict_keys=[]"
     "data.max_length=$MAX_LENGTH"
     "data.truncation=$TRUNCATION"
-    "data.apply_chat_template_kwargs.enable_thinking=$ENABLE_THINKING"
+    # yaml 里是 `apply_chat_template_kwargs: {}`，往空 dict 里加 key 必须带 + 前缀，否则 hydra 报 struct 错
+    "+data.apply_chat_template_kwargs.enable_thinking=$ENABLE_THINKING"
     "model.partial_pretrain=$MODEL_PATH"
     "model.enable_gradient_checkpointing=True"
     "optim.lr=$LR"
