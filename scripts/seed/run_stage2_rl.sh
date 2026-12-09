@@ -81,8 +81,11 @@ PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-64}"
 PPO_MICRO_BATCH_SIZE_PER_GPU="${PPO_MICRO_BATCH_SIZE_PER_GPU:-8}"
 
 # ---------- 我们环境的形状 ----------
-# 每个会话 8 轮 + 1 个收尾轮；env.max_steps 截的是「真实轮数」，收尾轮是环境自己加的
-MAX_STEPS="${MAX_STEPS:-8}"
+# 每个会话 8 轮 + 1 个收尾轮 = 9 步。
+# 注意 rollout 循环是 `for _step in range(config.env.max_steps)`（rollout_loop.py:758），
+# 是**硬上限**：设 8 会把收尾轮切掉，analyzer 就看不到最后一轮的结果和期末未落地条目
+# （smoke 实测 episode/length=8、teacher_batch_size=4×8 就是这个症状）。
+MAX_STEPS="${MAX_STEPS:-9}"
 # 策略 prompt = 抽取指令 + 本轮对话。指令本身就有 1500+ 字，左截断会切掉指令开头，
 # 所以给宽一点；prepare_data rl --tokenizer 会打印真实长度。
 MAX_PROMPT_LENGTH="${MAX_PROMPT_LENGTH:-4096}"
