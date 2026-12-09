@@ -123,6 +123,11 @@ class Config:
     proactive_quiet_hours: str
     proactive_draft: bool
     proactive_model: str
+    proactive_webhook_url: str
+    proactive_webhook_kind: str
+    proactive_webhook_timeout_s: float
+    proactive_panel_url: str
+    proactive_notify_macos: bool
     simulator_model: str
     intent_enabled: bool
     intent_model: str
@@ -192,6 +197,9 @@ class Config:
             "proactive_idle_minutes": self.proactive_idle_minutes,
             "proactive_max_nudges": self.proactive_max_nudges,
             "proactive_quiet_hours": self.proactive_quiet_hours,
+            "proactive_webhook_kind": self.proactive_webhook_kind,
+            "proactive_webhook_set": bool(self.proactive_webhook_url),
+            "proactive_notify_macos": self.proactive_notify_macos,
             "simulator_model": self.simulator_model or None,
             "intent_enabled": self.intent_enabled,
             "intent_fallback_enabled": self.intent_fallback_enabled,
@@ -271,6 +279,11 @@ def load_config() -> Config:
         proactive_quiet_hours=env.get("PROACTIVE_QUIET_HOURS") or "23-8",
         proactive_draft=_bool(env.get("PROACTIVE_DRAFT"), False),
         proactive_model=env.get("PROACTIVE_MODEL") or "",
+        proactive_webhook_url=env.get("PROACTIVE_WEBHOOK_URL") or "",
+        proactive_webhook_kind=(env.get("PROACTIVE_WEBHOOK_KIND") or "generic").strip().lower(),
+        proactive_webhook_timeout_s=_num(env.get("PROACTIVE_WEBHOOK_TIMEOUT_S"), 10.0),
+        proactive_panel_url=env.get("PROACTIVE_PANEL_URL") or "",
+        proactive_notify_macos=_bool(env.get("PROACTIVE_NOTIFY_MACOS"), False),
         simulator_model=env.get("SIMULATOR_MODEL") or "",
         # 输出侧审核：默认开（只检测、不改台词）。重试默认关——它会让每轮多一次
         # 上游请求，而本地 Ollama 只有一个 GPU，重试会挤掉用户的下一句话。

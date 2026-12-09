@@ -170,6 +170,9 @@ class MemoryStore:
             ("facts", "status", "status TEXT NOT NULL DEFAULT 'active'"),
             ("facts", "note", "note TEXT"),
             ("open_loops", "note", "note TEXT"),
+            ("proactive_messages", "delivered_at", "delivered_at TEXT"),
+            ("proactive_messages", "delivered_via", "delivered_via TEXT"),
+            ("proactive_messages", "delivered_detail", "delivered_detail TEXT"),
             ("conflicts", "resolved_by", "resolved_by TEXT"),
             ("conflicts", "decision", "decision TEXT"),
             ("conflicts", "note", "note TEXT"),
@@ -462,6 +465,18 @@ class MemoryStore:
         self.conn.commit()
         return cursor.rowcount > 0
 
+    def mark_delivered(self, message_id: int, via: str, detail: str = "") -> bool:
+        """记一次送达（webhook / macOS 通知）。
+
+        不改 status：送达只是「通知到用户」，角色台词还没说——扩展插入聊天时才 ack sent。
+        """
+        cursor = self.conn.execute(
+            "UPDATE proactive_messages SET delivered_at=?, delivered_via=?, delivered_detail=? WHERE id=?",
+            (now_iso(), via, detail or None, message_id),
+        )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
     def set_proactive_draft(self, message_id: int, draft: str) -> bool:
         cursor = self.conn.execute(
             "UPDATE proactive_messages SET draft=? WHERE id=?", (draft, message_id)
@@ -470,9 +485,14 @@ class MemoryStore:
         return cursor.rowcount > 0
 
     def nudge_count(self, loop_id: int) -> int:
-        """这条未闭合事件已经主动提过几次（含已发送 / 已忽略）。"""
+        """这条未闭合事件已经主动提过几次。
+
+        已发送 / 已忽略 / **已送达**都算——否则 webhook 推送之后 status 还是 pending，
+        max_nudges 永远不涨，同一件事会每 12 小时一直推下去。
+        """
         row = self.conn.execute(
-            "SELECT COUNT(*) AS n FROM proactive_messages WHERE loop_id=? AND status IN ('sent','dismissed')",
+            """SELECT COUNT(*) AS n FROM proactive_messages
+               WHERE loop_id=? AND (status IN ('sent','dismissed') OR delivered_at IS NOT NULL)""",
             (loop_id,),
         ).fetchone()
         return int(row["n"])

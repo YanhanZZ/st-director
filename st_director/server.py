@@ -395,6 +395,13 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_feedback(body)
             return
 
+        if path == "/memory/facts":
+            # 扩展注册了一个「记住这件事」的工具，它 POST 到这里。
+            # 之前只有 GET，所以模型调那个工具只会拿到 404（活体契约测试抓到的）。
+            with MemoryStore(self.config.memory_db) as store:
+                self._handle_memory_add(store, body)
+            return
+
         parts = [p for p in path.split("/") if p]  # ['memory', 'facts', '12', 'retract']
         with MemoryStore(self.config.memory_db) as store:
             if len(parts) == 4 and parts[1] == "facts" and parts[3] in ("retract", "edit"):
@@ -519,6 +526,64 @@ class Handler(BaseHTTPRequestHandler):
             self._oai_error(500, f"proactive 出错：{type(err).__name__}: {err}")
             return
         self._oai_error(404, f"Unknown route: POST {self.path}", "invalid_request_error", "not_found")
+
+    def _handle_memory_add(self, store, body: dict) -> None:
+        """手动记一条事实（扩展的「记住这件事」工具 / 面板）。
+
+        只给 statement 时，谓词和取值用固定占位（备注 / 整句），这样去重和冲突判定仍然成立。
+        护栏只挑一条：**不许写「用户是 AI」这类身份猜测**——那正是「角色自称 chatbot」
+        自强化循环的起点（见 docs/memory.md）。其余护栏需要原文，这里没有。
+        """
+        from .memory.extract import _is_ai_identity
+        from .memory.store import ALLOWED_KINDS, normalize, now_iso
+
+        kind = str(body.get("kind") or "user_preference").strip()
+        if kind not in ALLOWED_KINDS:
+            self._oai_error(400, f"kind 只能是 {ALLOWED_KINDS}", "invalid_request_error")
+            return
+        statement = normalize(body.get("statement"))
+        if not statement:
+            self._oai_error(400, "statement 不能为空", "invalid_request_error")
+            return
+        if len(statement) > 300:
+            self._oai_error(400, "statement 太长（上限 300 字）", "invalid_request_error")
+            return
+
+        subject = normalize(body.get("subject")) or "用户"
+        predicate = normalize(body.get("predicate")) or "备注"
+        obj = normalize(body.get("object")) or statement
+        if _is_ai_identity(subject, predicate, obj):
+            self._oai_error(400, "这是对助手的身份猜测，不是用户的事实，拒绝写入", "invalid_request_error")
+            return
+
+        try:
+            confidence = float(body.get("confidence", 0.7))
+        except (TypeError, ValueError):
+            confidence = 0.7
+        result = store.add_facts(
+            "tool:remember",
+            now_iso(),
+            [
+                {
+                    "kind": kind,
+                    "subject": subject,
+                    "predicate": predicate,
+                    "object": obj,
+                    "statement": statement,
+                    "confidence": min(1.0, max(0.0, confidence)),
+                }
+            ],
+        )
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "added": result.added,
+                "duplicates": result.duplicates,
+                "conflicts": result.conflicts,
+                "statement": statement,
+            },
+        )
 
     def _handle_feedback(self, body: dict) -> None:
         action = str(body.get("action") or "").strip()

@@ -288,9 +288,22 @@ def run_worker(
             if should_run():
                 with MemoryStore(config.memory_db) as store:
                     result = plan(config, store)
-                    if result["created"] and on_report:
+                    if result["created"]:
                         item = result["created"][0]
-                        on_report(f"[proactive] 排队一条主动消息：{item['intent']}（{item['reason']}）")
+                        if on_report:
+                            on_report(f"[proactive] 排队一条主动消息：{item['intent']}（{item['reason']}）")
+                        # 真实送达：webhook / macOS 通知。失败只记一行，不影响主流程。
+                        try:
+                            from .delivery import deliver
+
+                            for outcome in deliver(config, item):
+                                if outcome["ok"]:
+                                    store.mark_delivered(item["id"], outcome["via"], outcome["detail"])
+                                if on_report:
+                                    mark = "已送达" if outcome["ok"] else "送达失败"
+                                    on_report(f"[proactive] {mark}（{outcome['via']}）：{outcome['detail']}")
+                        except Exception as err:
+                            print(f"[proactive] 送达出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
         except Exception as err:  # 崩了不能带走代理
             print(f"[proactive] 出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
         if max_cycles is not None:
@@ -316,6 +329,32 @@ def cmd_list(config: Config, args) -> int:
         print(f"      {row['directive'][:110]}")
         if row.get("draft"):
             print(f"      草稿：{row['draft']}")
+        if row.get("delivered_at"):
+            print(f"      已送达：{row['delivered_via']}（{row['delivered_at']}）{row.get('delivered_detail') or ''}")
+    return 0
+
+
+def cmd_deliver(config: Config, args) -> int:
+    """手动把一条（或全部 pending）主动消息推一遍送达通道。"""
+    from .delivery import deliver
+
+    with MemoryStore(config.memory_db) as store:
+        rows = (
+            [store.get_proactive(args.id)] if args.id else store.list_proactive("pending", limit=20)
+        )
+        rows = [r for r in rows if r]
+        if not rows:
+            print("没有要送达的主动消息。")
+            return 0
+        for row in rows:
+            outcomes = deliver(config, row)
+            if not outcomes:
+                print(f"[{row['id']}] 没有配置送达通道（PROACTIVE_WEBHOOK_URL / PROACTIVE_NOTIFY_MACOS）")
+                continue
+            for outcome in outcomes:
+                if outcome["ok"]:
+                    store.mark_delivered(row["id"], outcome["via"], outcome["detail"])
+                print(f"[{row['id']}] {outcome['via']}: {'成功' if outcome['ok'] else '失败'}（{outcome['detail']}）")
     return 0
 
 

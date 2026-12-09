@@ -72,6 +72,46 @@ HTTP：`GET /proactive/pending`、`GET /proactive/state`、`POST /proactive/plan
 到点 / 逾期 / 未到期 / 无日期、五个打扰规则、一次只发一条、同一条不重复排队。
 它只验「该不该发、指令对不对」，**不验台词好不好**（那需要 LLM judge，目前没有可靠的小模型 judge）。
 
+## 真实送达通道
+
+ST 是本地 Web 应用，**没有推送**。主动消息以前只能靠人在面板里点，或者外部脚本轮询
+`/proactive/pending`——等于没有送达。现在有三条通道，都由配置开关控制，**默认全关**：
+
+| 通道 | 配置 | 适合 |
+|---|---|---|
+| **webhook** | `PROACTIVE_WEBHOOK_URL` + `PROACTIVE_WEBHOOK_KIND` | ntfy / Bark / 飞书 / 钉钉 / 企业微信 / 自建 |
+| **macOS 通知** | `PROACTIVE_NOTIFY_MACOS=true` | 本机桌面提醒（`osascript`） |
+| **面板** | 扩展轮询（已有） | 人在电脑前时 |
+
+```bash
+# ntfy（手机装 App 就能收）
+PROACTIVE_WEBHOOK_URL=https://ntfy.sh/你的topic PROACTIVE_WEBHOOK_KIND=ntfy
+# Bark（iOS）
+PROACTIVE_WEBHOOK_URL=https://api.day.app/你的key PROACTIVE_WEBHOOK_KIND=bark
+# 本机桌面通知
+PROACTIVE_NOTIFY_MACOS=true
+```
+
+手动推一次：`python -m st_director proactive deliver [--id N]`。
+
+三条约定：
+
+1. **送达 ≠ 角色说了**。webhook 只是「通知用户该去看看」，角色台词仍要由 ST 里的角色说。
+   所以送达只写 `delivered_at` / `delivered_via`，**不改 `status`**——扩展插入聊天时才 ack `sent`。
+2. **送达也算一次提醒**。`nudge_count` 把「已送达」算进去，否则同一条未闭合事件会每 12 小时
+   一直推下去（`max_nudges` 永远不涨）。
+3. **失败不影响主流程**。超时、没网、`osascript` 不存在——都只记一行说明。
+
+## 扩展与代理的接口契约（活体测试）
+
+扩展和代理是两份代码，约定对不上时**两边都不报错**：工具会被静悄悄过滤，或者面板按钮点了没反应。
+`tests/test_extension_contract.py` 从 `index.js` 里自动抽出它调用的每一个端点，
+起一个内存里的代理逐个真调一遍，断言不是「路由不存在」。
+
+这个测试已经抓到过一个真 bug：扩展注册了一个「记住这件事」的工具，它 `POST /memory/facts`，
+而代理**只有 GET**——模型调那个工具只会拿到 404。现在补上了 `POST /memory/facts`
+（会拒绝「用户是 AI」这类身份猜测，防止自强化循环）。
+
 ## 没做的
 
 - 没有真实送达通道（推送 / 邮件 / 微信）。现在只能在 ST 面板里点，或者由外部脚本轮询 `/proactive/pending`。

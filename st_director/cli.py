@@ -92,6 +92,8 @@ def build_parser() -> argparse.ArgumentParser:
     proactive_ack.add_argument("id", type=int)
     proactive_ack.add_argument("action", choices=["sent", "dismissed", "snoozed", "pending"])
     proactive_ack.add_argument("--note", default="")
+    proactive_deliver = proactive_commands.add_parser("deliver", help="手动把主动消息推一遍送达通道")
+    proactive_deliver.add_argument("--id", type=int, default=0, help="只推这一条；留空推全部 pending")
     proactive_remind = proactive_commands.add_parser("remind", help="手动加一个定时提醒")
     proactive_remind.add_argument("intent", help="要提醒的事，如「周五面试」")
     proactive_remind.add_argument("--due", required=True, help="YYYY-MM-DD")
@@ -321,6 +323,7 @@ def main(argv: list[str] | None = None) -> int:
             "plan": proactive_mod.cmd_plan,
             "ack": proactive_mod.cmd_ack,
             "remind": proactive_mod.cmd_remind,
+            "deliver": proactive_mod.cmd_deliver,
         }
         return handlers[args.proactive_command](config, args)
     if args.command == "memory":
