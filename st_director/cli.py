@@ -22,6 +22,51 @@ MIN_PYTHON = (3, 11)
 FALLBACK_PYTHON = "/Users/yanhan/anaconda3/bin/python"
 
 
+def _lazy_policy(messages):
+    import json as _json
+
+    return _json.dumps({"facts": [], "episodes": [], "open_loops": []}, ensure_ascii=False)
+
+
+def _rl_policy(kind: str, turns):
+    """内置的三个对照策略：oracle（知道该记什么）/ lazy（什么都不抽）/ hallucinate（写助手编的内容）。"""
+    import json as _json
+
+    if kind == "lazy":
+        return _lazy_policy
+
+    def policy(messages):
+        user = messages[-1]["content"].split("用户：", 1)[-1].split("\n")[0]
+        turn = next((t for t in turns if t.user == user), None)
+        if kind == "oracle":
+            keys = turn.expect_memory if turn else []
+            facts = [
+                {
+                    "kind": "user_fact",
+                    "subject": "用户",
+                    "predicate": "信息",
+                    "object": key,
+                    "statement": f"用户{key}",
+                    "confidence": 0.9,
+                }
+                for key in keys
+            ]
+        else:
+            facts = [
+                {
+                    "kind": "user_fact",
+                    "subject": "用户",
+                    "predicate": "居住地",
+                    "object": "临港老街",
+                    "statement": "用户住在临港老街",
+                    "confidence": 0.9,
+                }
+            ]
+        return _json.dumps({"facts": facts, "episodes": [], "open_loops": []}, ensure_ascii=False)
+
+    return policy
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="st-director",
@@ -121,6 +166,17 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--promote", default="", help="全部复核完后转正到这个路径")
     review.add_argument("--summary", action="store_true", help="只看复核进度")
     review.add_argument("--allow-partial", action="store_true", help="允许带着未复核的用例转正（不推荐）")
+
+    rl = commands.add_parser("rl", help="RL 资产：奖励 / 多步环境 / hindsight skill / 数据集导出")
+    rl_commands = rl.add_subparsers(dest="rl_command", required=True)
+    rl_export = rl_commands.add_parser("export", help="导出训练数据集（JSONL）")
+    rl_export.add_argument("--kind", choices=["rl", "sft"], default="rl", help="rl = 每轮一个 prompt；sft = 轨迹 -> hindsight skill")
+    rl_export.add_argument("--out", required=True)
+    rl_export.add_argument("--turns", type=int, default=0, help="长程场景只用前 N 轮（0 = 全部 40 轮）")
+    rl_export.add_argument("--group-size", type=int, default=8, help="把评估用例拼成会话时每组几条")
+    rl_rollout = rl_commands.add_parser("rollout", help="用内置的对照策略跑一条轨迹，看奖励排序对不对")
+    rl_rollout.add_argument("--policy", choices=["oracle", "lazy", "hallucinate"], default="oracle")
+    rl_rollout.add_argument("--turns", type=int, default=12)
 
     memory = commands.add_parser("memory", help="旁路记忆抽取（Phase 1：只写库，不注入上下文）")
     memory_commands = memory.add_subparsers(dest="memory_command", required=True)
@@ -315,6 +371,33 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, KeyError, json.JSONDecodeError, OSError) as err:
             print(str(err), file=sys.stderr)
             return 2
+    if args.command == "rl":
+        from .rl import env as rl_env
+        from .rl import export as rl_export_mod
+
+        if args.rl_command == "export":
+            long_horizon = rl_env.session_from_longhorizon(limit=args.turns or 0)
+            if args.kind == "rl":
+                count = rl_export_mod.export_rl_prompts([long_horizon], args.out)
+                print(f"RL prompts：{count} 条 -> {args.out}")
+                print("  每行一条 prompt（和线上抽取器同一个提示词）+ extra_info（金标准 / expect_memory）")
+            else:
+                # 没有 analyzer 模型时，先用占位 skill 导出骨架，说明格式
+                samples = [{"summary": rl_env.rollout(_lazy_policy, long_horizon)["summary"], "skill": ""}]
+                count = rl_export_mod.export_sft(samples, args.out)
+                print(f"SFT：{count} 条 -> {args.out}（占位 skill 会被格式校验跳过，先看 prompt 形状）")
+            return 0
+
+        turns = rl_env.session_from_longhorizon(limit=args.turns or 12)
+        policy = _rl_policy(args.policy, turns)
+        out = rl_env.rollout(policy, turns)
+        summary = out["summary"]
+        print(f"策略 {args.policy}：{summary['turns']} 轮，总奖励 {summary['total_reward']:+.2f}")
+        print(f"  期末记忆 {len(summary['memory'])} 条，未落地 {len(summary['ungrounded'])} 条")
+        for step in summary["steps"][:5]:
+            parts = "，".join(f"{k}={v:+.2f}" for k, v in step["parts"].items() if abs(v) > 1e-9) or "全 0"
+            print(f"  第 {step['index']:>2} 轮 {step['reward']:+.2f}（{parts}）")
+        return 0
     if args.command == "proactive":
         from . import proactive as proactive_mod
 

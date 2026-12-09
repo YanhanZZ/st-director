@@ -1,0 +1,143 @@
+# Agentic RL：接 SEED
+
+算法参考 [SEED](https://arxiv.org/abs/2607.14777)（Self-Evolving On-Policy Distillation）。
+这个分支只做**训练前必须有的资产**——奖励函数、多步环境、hindsight skill 数据、数据集导出。
+梯度更新本身要 GPU + verl，本地（MacBook Air + Ollama）做不了。
+
+## 为什么这个项目适合接 RL
+
+SEED 需要三样东西，我们**已经有了两样半**：
+
+| SEED 需要 | 我们有什么 |
+|---|---|
+| 轨迹（状态 + 动作） | `logs/trajectory-*.jsonl`，每轮请求 / 响应 / signals 全落盘 |
+| 可自动算的奖励 | 一整套评估指标：抽取 P/R、违禁命中、检索命中、冲突裁决、出戏、输出审核、意图、主动指令使用率、未落地记忆 |
+| 可回放的固定场景 | 40 轮脚本化长程 + 16 轮 LLM 用户模拟器，都能离线回放 |
+| 长 horizon 的失败模式 | 「幻觉自强化」：编造 → 写进记忆 → 注入 → 再用。单轮评估看不见，多步环境里是可优化的信号 |
+
+## SEED 的两个阶段
+
+1. **Hindsight-skill SFT**：采一批轨迹 → 让 analyzer 对每条**完成**轨迹写一段 hindsight skill →
+   SFT 同一个 backbone，让它学会「看完整条轨迹后提炼可复用指导」。
+2. **Self-evolving OPD + GRPO**：每轮更新时冻结当前策略，它同时当 actor（采样轨迹）和
+   analyzer（提炼 skill）；对同一批 sampled action tokens 分别在**普通上下文**和
+   **skill 增强上下文**下求 log-prob，用 skill 引起的偏移做 gate，得到 token 级 OPD 损失，
+   和 GRPO 的 group-relative advantage 一起优化。推理时不需要 skill、不需要检索、不需要额外 prompt。
+
+## 任务定义：抽取器 as policy
+
+| | |
+|---|---|
+| **状态 / 观测** | 一轮对话（用户文本 [+ 助手回复]）+ 线上抽取器的同一个提示词 |
+| **动作** | 抽取 JSON（facts / episodes / open_loops） |
+| **奖励** | 见下面的奖励表，全部复用现有评估指标 |
+| **轨迹** | 一段会话 = 一条轨迹；每一步一轮 |
+| **episode 末** | 按「未落地记忆」罚——这是长 horizon 的核心信号 |
+
+为什么先训抽取器而不是角色：抽取器的奖励**密集且有金标准**（69 个用例 + 长程 `expect_memory`），
+角色的回复没有金标准，只能靠出戏 / 审核 / 探针召回这类稀疏信号。
+
+## 奖励设计
+
+`st_director/rl/reward.py`。**不新造指标**，每一项都来自已经在 CI 里守着的评估。
+
+| 部分 | 含义 | 方向 | 默认权重 |
+|---|---|---|---|
+| `recall` | 金标准命中比例 | + | 1.0 |
+| `precision` | 预测命中比例 | + | 0.5 |
+| `empty_correct` | 该空的时候空了 | + | 0.5 |
+| `forbidden` | 穿过护栏的违禁命中 | − | 1.0 |
+| `guard_drop` | 被护栏 / 瞬时护栏丢掉的条数 | − | 0.2 |
+| `parse_error` | 输出不是合法 JSON | − | 1.0 |
+| `capture`（环境里） | `expect_memory` 的关键词有多少进了记忆库 | + | 0.5 |
+| `ungrounded`（episode 末） | 记忆里用户没说过、只在助手回复里出现的条目 | − | 1.0 |
+
+三条设计决定，都是踩出来的：
+
+1. **护栏是环境动力学，被拦要罚**。护栏在生产里会兜底，如果奖励不罚，策略会学成
+   「先乱写，反正护栏会拦」。
+2. **瞬时状态也要罚**。它在 `parse_extraction` 里就被降级成 episode，不在 `facts` 里，
+   只看 `apply_guards` 会漏掉——第一版就漏了，测试抓到。
+3. **长程场景不给「空抽取」加分**。长程只有 `expect_memory`、没有逐轮金标准，
+   不关掉 `empty_bonus` 的话「什么都不抽」每轮白拿 0.5，策略会躺平。
+
+### 奖励排序是唯一判据
+
+```bash
+python -m st_director rl rollout --policy oracle --turns 12       # +6.00
+python -m st_director rl rollout --policy lazy --turns 12         # +2.50
+python -m st_director rl rollout --policy hallucinate --turns 12  # -12.00
+```
+
+oracle（知道该记什么）> lazy（什么都不抽）> hallucinate（写助手编的内容）。
+`tests/test_rl.py` 把这个排序钉住了——奖励函数改坏了会立刻红。
+
+## 多步环境
+
+`st_director/rl/env.py`，接口对齐 SEED / verl-agent 的 `reset` / `step`：
+
+```python
+from st_director.rl.env import session_from_longhorizon, ExtractionSessionEnv
+
+env = ExtractionSessionEnv(session_from_longhorizon(limit=40))
+env.reset()
+while not env.done:
+    action = policy(env.observation())   # messages -> 抽取 JSON
+    obs, reward, done, info = env.step(action)
+```
+
+会话来源（都不需要 GPU，也不需要真调模型）：
+
+- `session_from_longhorizon()`：40 轮脚本化场景 + **回放里录好的助手回复**
+  （回复是外生变量，所以奖励可复现、CI 也能跑）
+- `sessions_from_eval_cases()`：把评估用例按 N 条一组拼成会话——每轮都有金标准，
+  但用例彼此无关，**不能考跨轮一致性**
+
+## Hindsight skill
+
+`st_director/rl/skills.py`：分析输入序列化、analyzer 提示词、格式校验、analyzer 自己的奖励。
+
+这个项目的 hindsight skill 特别好写——我们已经有一串被评估抓出来的失败模式，
+它们本来就是「看完整个会话才说得出来」的修正规则：
+
+> 瞬时状态被当长期事实、言语行为当事实、第三方信息写成用户事实、照抄提示词例子、
+> 习惯当待办、编造 `due`、kind 标错、未落地记忆
+
+`skill_reward` 里 `downstream_gain` 留成可选：它是 SEED 的核心项（注入 skill 后同一批
+action token 的 log-prob 提升了多少），要两次前向 + 梯度，本地算不出来；
+上 GPU 之后接 SEED 的 `compute_skill_gen_reward`。
+
+## 数据集导出
+
+```bash
+python -m st_director rl export --kind rl  --out data/rl_prompts.jsonl   # 每轮一个 prompt + extra_info
+python -m st_director rl export --kind sft --out data/rl_sft.jsonl      # 轨迹 -> hindsight skill
+```
+
+JSONL（标准库能写能读）。verl 要 parquet，本地没装 pandas，转换：
+
+```bash
+python -c "import pandas as pd, json; \
+pd.DataFrame([json.loads(l) for l in open('data/rl_prompts.jsonl')]).to_parquet('data/rl_prompts.parquet')"
+```
+
+## 本地能做什么 / 需要什么
+
+| 环节 | 本地（MacBook Air + Ollama） | 需要 GPU |
+|---|---|---|
+| 采轨迹（rollout） | ✅ 用 1.7B 跑，几十秒一条 40 轮 | — |
+| 算奖励 | ✅ 纯规则 + 现有评估 | — |
+| 生成 hindsight skill | ✅ 用本地模型当 analyzer 起草 | — |
+| 导出 SFT / RL 数据集 | ✅ | — |
+| stage-1 SFT | ❌ | verl + 1.7B/4B |
+| stage-2 GRPO + OPD | ❌ | verl + vLLM，显存和时长都要评估 |
+
+## 风险和不做的事
+
+- **未落地判据偏宽**：只要记忆条目有一个二元组在用户话里出现过就算「有依据」。
+  这是继承 `eval/longhorizon.py` 的口径（为了和评估一致），所以漏判一些半真半假的幻觉。
+  要收紧就得同时改评估和奖励，否则两边口径会漂。
+- **抽取器的奖励是「对金标准」**，不是「对用户有用」。真实场景里没有金标准，
+  只能靠 `expect_memory` 和未落地这类弱信号——所以离线指标涨了不等于线上更好。
+- **不做的事**：这个分支不改线上行为，不动提示词，不改任何评估基线。
+  RL 资产是旁路，只有 `rl` 子命令和 `st_director/rl/` 是新增的。
