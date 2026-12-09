@@ -48,8 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default="all",
         choices=[
-            "all", "extract", "retrieval", "conflicts", "relationship", "proactive",
-            "ooc", "review", "intent", "retrieval_vectors", "longhorizon", "simulate",
+            "all", "extract", "retrieval", "retrieval_vectors", "conflicts", "relationship",
+            "proactive", "tools", "ooc", "review", "intent", "longhorizon", "simulate",
         ],
     )
     evaluate.add_argument("--turns", type=int, default=0, help="长程评估只跑前 N 轮")

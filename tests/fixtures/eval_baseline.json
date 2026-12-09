@@ -203,5 +203,18 @@
   "review.false_alarms": 0,
   "review.gap_cases": 7,
   "review.gap_correct": 7,
-  "review.precision": 1.0
+  "review.precision": 1.0,
+  "tools.body_failures": 0,
+  "tools.companion_cases": 6,
+  "tools.companion_over_exposed_cases": 1,
+  "tools.companion_over_exposed_tools": 5,
+  "tools.e2e_cases": 24,
+  "tools.e2e_deferred": 9,
+  "tools.e2e_evaluated": 15,
+  "tools.e2e_exact": 14,
+  "tools.missed_tools": 0,
+  "tools.over_exposed_tools": 5,
+  "tools.route_cases": 12,
+  "tools.route_exact": 12,
+  "tools.tools": 7
 }

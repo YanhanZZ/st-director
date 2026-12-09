@@ -108,6 +108,11 @@ def flatten(report: dict) -> dict:
         from .proactive import flatten as flatten_proactive
 
         flat.update(flatten_proactive(proactive))
+    tools = report.get("tools")
+    if tools:
+        from .tools import flatten as flatten_tools
+
+        flat.update(flatten_tools(tools))
     intent = report.get("intent")
     if intent:
         for key in ("cases", "rule_correct", "rule_accuracy", "needs_model", "precision", "recall", "f1"):
@@ -226,6 +231,10 @@ def build_report(
         from .review import run_review
 
         report["review"] = run_review()
+    if what in ("all", "tools"):
+        from .tools import run as run_tools
+
+        report["tools"] = run_tools()
     if what in ("all", "intent"):
         from .intent import run_intent
 
@@ -396,6 +405,11 @@ def cmd_eval(config: Config, args) -> int:
     if "conflicts" in report:
         print("== 冲突 ==")
         print(render_conflicts(report["conflicts"]))
+        print()
+    if "tools" in report:
+        from .tools import render as render_tools
+
+        print(render_tools(report["tools"]))
         print()
     if "relationship" in report:
         from .relationship import render as render_relationship
