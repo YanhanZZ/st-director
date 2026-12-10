@@ -1,0 +1,35 @@
+--- a/agent_system/environments/env_manager.py	2026-12-10 00:38:59
++++ b/agent_system/environments/env_manager.py	2026-12-10 00:38:59
+@@ -1116,7 +1116,13 @@
+     group_n = config.env.rollout.n if config.env.rollout.n > 0 else 1
+     resources_per_worker = OmegaConf.to_container(config.env.resources_per_worker, resolve=True)
+     projection_require_think = _projection_requires_think(config)
++
++    # st-director：记忆抽取环境（薄壳在 st_director_seed_ext 里，PYTHONPATH 要能 import 到）
++    if "st_director" in str(config.env.env_name).lower():
++        from st_director_seed_ext import build_st_director_envs
+ 
++        return build_st_director_envs(config)
++
+     if "search" in config.env.env_name.lower():
+         from agent_system.environments.env_package.search import build_search_envs, search_projection
+         _envs = build_search_envs(seed=config.env.seed, env_num=config.data.train_batch_size, group_n=group_n, is_train=True, env_config=config.env)
+--- a/seed/prompting.py	2026-12-10 00:38:59
++++ b/seed/prompting.py	2026-12-10 00:38:59
+@@ -1,3 +1,4 @@
++import os
+ import re
+ from typing import Any, Sequence, Tuple
+ 
+@@ -67,6 +68,11 @@
+         # 这里按锚点插入，目的是尽量把 skill 放在 action 区域前面，而不是简单
+         # 追加到 prompt 末尾。这样 skill 更接近当前 decision 的局部上下文。
+         insertion_block = "\n\n".join(merged_sections)
++        # st-director：我们的 prompt 是中文，SEED 认识的英文锚点一个都命中不了，
++        # 用环境变量补一个（启动脚本里 SEED_EXTRA_PROMPT_ANCHORS=【本轮对话】）。
++        anchors = tuple(anchors) + tuple(
++            anchor for anchor in os.environ.get("SEED_EXTRA_PROMPT_ANCHORS", "").split("|") if anchor
++        )
+         for anchor in anchors:
+             anchor_idx = prompt_text.find(anchor)
+             if anchor_idx == -1:
