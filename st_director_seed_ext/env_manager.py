@@ -21,7 +21,10 @@ from __future__ import annotations
 
 import os
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # CI 零依赖单测时无 numpy；GPU 训练环境里一定有
+    np = None
 from agent_system.environments.base import EnvironmentManagerBase, to_numpy
 
 from st_director.rl.seed_export import build_rl_sessions, load_sessions
@@ -133,7 +136,8 @@ class StDirectorSEEDEnvManager(EnvironmentManagerBase):
             length = float(episode_lengths[index]) or 1.0
             mean_reward = float(episode_rewards[index]) / length
             success.append(1.0 if ungrounded == 0 and mean_reward >= self.success_reward_per_turn else 0.0)
-        return {"success_rate": np.asarray(success, dtype=np.float32)}
+        values = np.asarray(success, dtype=np.float32) if np is not None else success
+        return {"success_rate": values}
 
 
 def _load_sessions(config, key: str, env_name: str):

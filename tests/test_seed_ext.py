@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import types
 import unittest
+
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
 from st_director.memory.extract import build_messages
 from st_director.rl import seed_export
@@ -149,12 +152,20 @@ class ResetShapeTest(unittest.TestCase):
         self.sessions = [session_from_longhorizon(limit=2), session_from_longhorizon(limit=2)]
         self.manager = StDirectorEnvManager(self.sessions)
 
+    @unittest.skipUnless(HAS_NUMPY, "CI 零依赖环境未安装 numpy")
     def test_numpy_object_array_of_dicts(self):
         import numpy as np
 
         rows = np.array([{"session": 1}, {"session": 0}, {"session": 1}], dtype=object)
         observations, infos = self.manager.reset(kwargs=rows)
         self.assertEqual(len(observations["text"]), 3)  # 行数决定环境数
+        self.assertEqual([info["session"] for info in infos], [1, 0, 1])
+
+    def test_non_list_iterable_of_dicts(self):
+        """无 numpy 时同样守住：非 list 可迭代对象（如 verl 的 object ndarray）按行数建环境。"""
+        rows = ({"session": 1}, {"session": 0}, {"session": 1})
+        observations, infos = self.manager.reset(kwargs=rows)
+        self.assertEqual(len(observations["text"]), 3)
         self.assertEqual([info["session"] for info in infos], [1, 0, 1])
 
     def test_missing_env_kwargs_falls_back_to_num_envs(self):
@@ -288,13 +299,18 @@ def _install_agent_system_stub() -> None:
     """按 SEED `agent_system/environments/base.py` 的形状造桩。"""
     if "agent_system.environments.base" in sys.modules:
         return
-    import numpy as np
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
 
     package = types.ModuleType("agent_system")
     environments = types.ModuleType("agent_system.environments")
     base = types.ModuleType("agent_system.environments.base")
 
     def to_numpy(data):
+        if np is None:
+            return list(data)
         if isinstance(data, np.ndarray):
             return data
         return np.array(data)
