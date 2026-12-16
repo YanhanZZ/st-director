@@ -16,6 +16,7 @@ const DEFAULT_SETTINGS = {
     reportDeletes: true,
     proactivePoll: true,
     proactivePollSeconds: 60,
+    consolidateMode: 'rule',
 };
 
 function settings() {
@@ -256,8 +257,9 @@ async function refresh() {
         setStatus('加载中…');
         // 解构的名字必须和下面 Promise.all 的个数一一对应。之前漏了 intents（5 个名字对 6 个请求），
         // renderIntents(intents.intents) 直接 ReferenceError，整个刷新流程抛异常——面板实机验证时抓到的。
-        const [stats, facts, loops, conflicts, flagged, intents] = await Promise.all([
+        const [stats, healthPayload, facts, loops, conflicts, flagged, intents] = await Promise.all([
             api('/memory/stats'),
+            api('/memory/health').catch(() => ({ health: null })),
             api('/memory/facts?limit=100'),
             api('/memory/open-loops?status=open'),
             api('/memory/conflicts?limit=20'),
@@ -265,6 +267,7 @@ async function refresh() {
             api('/memory/intents?limit=15').catch(() => ({ intents: [] })),
         ]);
         setStatus(`事实 ${stats.facts}（已否认 ${stats.facts_retracted}）· 未闭合 ${stats.open_loops_open} · 冲突 ${stats.conflicts_unresolved}`);
+        renderHealth(healthPayload && healthPayload.health);
         renderFacts(facts.facts || []);
         renderLoops(loops.open_loops || []);
         renderConflicts(conflicts.conflicts || []);
@@ -277,6 +280,184 @@ async function refresh() {
         setStatus(`${prefix}：${error.message}`, true);
         console.error('[st-director] refresh 出错：', error);
     }
+}
+
+// ---------- 记忆健康与离线整理 ----------
+
+let lastConsolidateReport = null;
+let consolidateBusy = false;
+
+function currentConsolidateMode() {
+    const select = document.getElementById('std_consolidate_mode');
+    const raw = (select && select.value) || settings().consolidateMode || 'rule';
+    return ['rule', 'hybrid', 'react'].includes(raw) ? raw : 'rule';
+}
+
+function renderConsolidateReport(report) {
+    const box = document.getElementById('std_consolidate_result');
+    if (!box) return;
+    box.replaceChildren();
+    if (!report) return;
+
+    const actions = Array.isArray(report.actions) ? report.actions : [];
+    const warnings = Array.isArray(report.warnings) ? report.warnings : [];
+    const modeLabel = { rule: '规则', hybrid: '混合', react: 'ReAct' }[report.mode] || report.mode || '';
+    const header = el('div', { class: 'std-conflict-side' }, [
+        el('span', {
+            class: report.dry_run ? 'std-health-badge warn' : 'std-health-badge ok',
+            text: report.dry_run ? '预演' : '已执行',
+        }),
+        el('span', {
+            class: 'std-item-meta',
+            text: `${modeLabel} · ${report.stopped_reason || 'finished'} · ${actions.length} 项动作`,
+        }),
+    ]);
+
+    const card = el('div', { class: 'std-consolidate-result' }, [
+        header,
+        report.summary ? el('div', { text: report.summary }) : null,
+    ]);
+
+    if (actions.length) {
+        const list = el('div', { class: 'std-consolidate-actions' });
+        for (const act of actions.slice(0, 10)) {
+            const tag = act.dry_run ? '计划' : (act.applied ? '已执行' : '跳过');
+            list.append(
+                el('div', { class: 'std-conflict-side' }, [
+                    el('span', { class: 'std-conflict-tag', text: tag }),
+                    el('span', { text: act.detail || act.kind || '' }),
+                ]),
+            );
+        }
+        card.append(list);
+    }
+
+    if (warnings.length) {
+        card.append(el('div', { class: 'std-error', text: `提示：${warnings.slice(0, 3).join('；')}` }));
+    }
+
+    if (report.dry_run && actions.length > 0) {
+        card.append(
+            el('div', { class: 'std-item-actions' }, [
+                el('button', {
+                    class: 'menu_button',
+                    text: '应用以上整理',
+                    onclick: () => runConsolidate({ dryRun: false, mode: report.mode }),
+                }),
+            ]),
+        );
+    }
+
+    box.append(card);
+}
+
+async function runConsolidate({ dryRun = true, mode = '' } = {}) {
+    if (consolidateBusy) return;
+    consolidateBusy = true;
+    const chosenMode = mode || currentConsolidateMode();
+    const previewBtn = document.getElementById('std_consolidate_preview');
+    const applyBtn = document.getElementById('std_consolidate_apply');
+    if (previewBtn) previewBtn.disabled = true;
+    if (applyBtn) applyBtn.disabled = true;
+
+    try {
+        setStatus(dryRun ? `正在预演整理（${chosenMode}）…` : `正在执行整理（${chosenMode}）…`);
+        const report = await api('/memory/consolidate', {
+            method: 'POST',
+            body: JSON.stringify({ mode: chosenMode, dry_run: dryRun }),
+        });
+        lastConsolidateReport = report;
+        renderConsolidateReport(report);
+        if (dryRun) {
+            setStatus(`预演完成：计划 ${report.actions_count ?? (report.actions || []).length} 项动作（未改库）`);
+        } else {
+            await refresh();
+        }
+    } catch (error) {
+        const prefix = error && error.isNetwork ? '连不上代理' : '整理失败';
+        setStatus(`${prefix}：${error.message}`, true);
+        console.error('[st-director] consolidate 出错：', error);
+    } finally {
+        consolidateBusy = false;
+        if (previewBtn) previewBtn.disabled = false;
+        if (applyBtn) applyBtn.disabled = false;
+    }
+}
+
+function renderHealth(health) {
+    const box = document.getElementById('std_health');
+    if (!box) return;
+    box.replaceChildren();
+
+    const cfg = settings();
+    const modeSelect = el('select', { id: 'std_consolidate_mode', class: 'std-select' }, [
+        el('option', { value: 'rule', text: '规则快速整理（零模型）' }),
+        el('option', { value: 'hybrid', text: '混合整理（规则 + ReAct）' }),
+        el('option', { value: 'react', text: '纯 ReAct 深度整理' }),
+    ]);
+    modeSelect.value = ['rule', 'hybrid', 'react'].includes(cfg.consolidateMode) ? cfg.consolidateMode : 'rule';
+    modeSelect.addEventListener('change', () => {
+        cfg.consolidateMode = modeSelect.value;
+        saveSettingsDebounced();
+    });
+
+    const controls = el('div', { class: 'std-item-actions' }, [
+        modeSelect,
+        el('button', {
+            id: 'std_consolidate_preview',
+            class: 'menu_button',
+            text: '预演检查',
+            onclick: () => runConsolidate({ dryRun: true }),
+        }),
+        el('button', {
+            id: 'std_consolidate_apply',
+            class: 'menu_button',
+            text: '一键整理',
+            onclick: () => runConsolidate({ dryRun: false }),
+        }),
+    ]);
+
+    if (!health) {
+        box.append(
+            el('div', { class: 'std-item' }, [
+                el('div', { class: 'std-empty', text: '点「刷新」查看记忆健康度，或直接点下方整理。' }),
+                controls,
+                el('div', { id: 'std_consolidate_result' }),
+            ]),
+        );
+        renderConsolidateReport(lastConsolidateReport);
+        return;
+    }
+
+    const dups = Number(health.duplicate_pairs || 0);
+    const stale = Number(health.stale_loops || 0);
+    const conflicts = Number(health.unresolved_conflicts || 0);
+    const issues = dups + stale + conflicts;
+
+    const badge = el('span', {
+        class: issues === 0 ? 'std-health-badge ok' : 'std-health-badge warn',
+        text: issues === 0 ? '健康' : `待整理 ${issues} 项`,
+    });
+
+    const metaText =
+        `疑似重复 ${dups} · 待清理待办 ${stale}`
+        + `（已完成 ${Number(health.episode_completed_loops || 0)} / 超期 ${Number(health.overdue_loops || 0)}）`
+        + ` · 未决冲突 ${conflicts} · 事件 ${Number(health.episodes || 0)}`;
+
+    box.append(
+        el('div', { class: 'std-item' }, [
+            el('div', { class: 'std-conflict-side' }, [
+                badge,
+                el('span', {
+                    text: issues === 0 ? '记忆库干净，暂无重复或滞留待办' : '建议先「预演检查」再「一键整理」',
+                }),
+            ]),
+            el('div', { class: 'std-item-meta', text: metaText }),
+            controls,
+            el('div', { id: 'std_consolidate_result' }),
+        ]),
+    );
+    renderConsolidateReport(lastConsolidateReport);
 }
 
 function renderFacts(facts) {
@@ -632,6 +813,7 @@ function buildPanel() {
     );
 
     for (const [id, title] of [
+        ['std_health', '记忆健康与离线整理'],
         ['std_intents', '最近的意图判定'],
         ['std_flagged', '被标记的回复（出戏 / 越界）'],
         ['std_proactive', '主动消息（到点的事）'],
@@ -674,6 +856,7 @@ export async function init() {
         const wrapper = el('div', { id: 'std_panel' });
         wrapper.append(buildPanel());
         container.append(wrapper);
+        renderHealth(null);
     }
 
     syncAssistantCache();

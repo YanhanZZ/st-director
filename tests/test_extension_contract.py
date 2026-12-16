@@ -157,6 +157,8 @@ class EndpointExtractionTest(unittest.TestCase):
         found = extension_endpoints()
         for path in (
             "/memory/stats",
+            "/memory/health",
+            "/memory/consolidate",
             "/memory/facts",
             "/memory/open-loops",
             "/memory/conflicts",
@@ -177,6 +179,8 @@ class EndpointExtractionTest(unittest.TestCase):
         found = extension_endpoints()
         self.assertIn("POST", found["/proactive/ack"])
         self.assertIn("GET", found["/proactive/pending"])
+        self.assertIn("GET", found["/memory/health"])
+        self.assertIn("POST", found["/memory/consolidate"])
 
 
 class LiveContractTest(unittest.TestCase):
@@ -232,6 +236,7 @@ class LiveContractTest(unittest.TestCase):
             "/feedback": {"action": "swipe", "assistant_text": "x"},
             "/proactive/ack": {"id": 1, "action": "dismissed"},
             "/proactive/draft": {"id": 1},
+            "/memory/consolidate": {"mode": "rule", "dry_run": True},
             "/memory/facts/1/edit": {"statement": "x"},
             "/memory/facts/1/retract": {"note": "x"},
             "/memory/open-loops/1/close": {"status": "done"},
@@ -250,11 +255,20 @@ class LiveContractTest(unittest.TestCase):
         self.assertGreaterEqual(checked, 14)
 
     def test_read_endpoints_return_json(self):
-        for path in ("/memory/stats", "/memory/facts", "/memory/open-loops", "/memory/conflicts",
-                     "/memory/flagged", "/memory/intents", "/proactive/pending"):
+        for path in ("/memory/stats", "/memory/health", "/memory/facts", "/memory/open-loops",
+                     "/memory/conflicts", "/memory/flagged", "/memory/intents", "/proactive/pending"):
             status, payload = self.call(path)
             self.assertEqual(status, 200, path)
             json.loads(payload)  # 面板要能解析
+
+    def test_consolidate_endpoint_returns_report_json(self):
+        status, payload = self.call("/memory/consolidate", "POST", {"mode": "rule", "dry_run": True})
+        self.assertEqual(status, 200)
+        data = json.loads(payload)
+        self.assertEqual(data["mode"], "rule")
+        self.assertTrue(data["dry_run"])
+        self.assertIn("health_before", data)
+        self.assertIn("actions", data)
 
 
 if __name__ == "__main__":
