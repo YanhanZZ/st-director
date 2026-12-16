@@ -382,6 +382,17 @@ class Handler(BaseHTTPRequestHandler):
                     stats["relationship"] = store.get_relationship(scope=scope)
                     stats["scope"] = scope
                 self._send_json(200, stats)
+            elif path == "/memory/health":
+                from .memory.consolidate import analyze_health
+
+                stale_days = self.config.memory_consolidate_stale_days
+                self._send_json(
+                    200,
+                    {
+                        "scope": scope or "*",
+                        "health": analyze_health(store, stale_days=stale_days, scope=scope),
+                    },
+                )
             elif path == "/memory/feedback-stats":
                 self._send_json(200, feedback_log.summarize_feedback(self.config.log_dir, store=store))
             elif path == "/memory/intents":
@@ -418,6 +429,44 @@ class Handler(BaseHTTPRequestHandler):
             # 之前只有 GET，所以模型调那个工具只会拿到 404（活体契约测试抓到的）。
             with MemoryStore(self.config.memory_db) as store:
                 self._handle_memory_add(store, body)
+            return
+
+        if path == "/memory/consolidate":
+            from .memory.consolidate import make_consolidate_llm, run_consolidate
+
+            payload = body if isinstance(body, dict) else {}
+            mode = str(payload.get("mode") or "rule").strip().lower()
+            if mode not in ("rule", "react", "hybrid"):
+                self._oai_error(400, f"非法 mode: {mode!r}（仅支持 rule / react / hybrid）", "invalid_request_error")
+                return
+            # 接口默认 dry_run=True、mode="rule"，防止误触直接改库或消耗外部模型配额
+            dry_run = bool(payload.get("dry_run", True))
+            scope = str(payload.get("scope") or self._header_scope() or "")
+            max_steps = max(
+                1, min(20, int(payload.get("max_steps") or self.config.memory_consolidate_max_steps))
+            )
+            max_actions = max(
+                1, min(30, int(payload.get("max_actions") or self.config.memory_consolidate_max_actions))
+            )
+            stale_days = max(
+                1, int(payload.get("stale_days") or self.config.memory_consolidate_stale_days)
+            )
+            auto_drop_overdue = bool(payload.get("auto_drop_overdue", False))
+            model = str(payload.get("model") or "")
+            llm = None if mode == "rule" else make_consolidate_llm(self.config, model=model)
+            with MemoryStore(self.config.memory_db) as store:
+                report = run_consolidate(
+                    store,
+                    llm=llm,
+                    mode=mode,
+                    dry_run=dry_run,
+                    scope=scope,
+                    max_steps=max_steps,
+                    max_actions=max_actions,
+                    stale_days=stale_days,
+                    auto_drop_overdue=auto_drop_overdue,
+                )
+            self._send_json(200, report.as_dict())
             return
 
         parts = [p for p in path.split("/") if p]  # ['memory', 'facts', '12', 'retract']
