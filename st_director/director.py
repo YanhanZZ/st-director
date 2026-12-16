@@ -16,6 +16,46 @@ from __future__ import annotations
 import hashlib
 import json
 
+INJECT_POSITIONS = ("tail_system", "before_last_user", "merge_first_system")
+
+
+def inject_system_messages(
+    messages: list, extra_texts: list[str], *, position: str = "tail_system"
+) -> list:
+    """按可配置策略将系统提示文本注入 messages（不原地修改入参）。
+
+    - `tail_system`：追加在末尾（默认，压过前面角色卡与预设指令）
+    - `before_last_user`：插在最后一条 user 消息之前（兼容要求末尾必须是 user 的模板）
+    - `merge_first_system`：合并进首条 system 消息，若无则插在索引 0（兼容只允许首位 system 的上游）
+    """
+    texts = [str(t) for t in extra_texts if t]
+    result = [dict(m) if isinstance(m, dict) else m for m in messages]
+    if not texts:
+        return result
+
+    mode = position if position in INJECT_POSITIONS else "tail_system"
+    if mode == "merge_first_system":
+        merged = "\n\n".join(texts)
+        for index, msg in enumerate(result):
+            if isinstance(msg, dict) and msg.get("role") == "system":
+                existing = msg.get("content")
+                if isinstance(existing, str):
+                    msg["content"] = f"{existing}\n\n{merged}" if existing else merged
+                    return result
+                if isinstance(existing, list):
+                    msg["content"] = [*existing, {"type": "text", "text": merged}]
+                    return result
+        result.insert(0, {"role": "system", "content": merged})
+        return result
+
+    extra_msgs = [{"role": "system", "content": text} for text in texts]
+    if mode == "before_last_user":
+        for index in range(len(result) - 1, -1, -1):
+            msg = result[index]
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                return [*result[:index], *extra_msgs, *result[index:]]
+    return [*result, *extra_msgs]
+
 
 def fingerprint(body: dict) -> str:
     """会话指纹：ST 不会传 conversation id，这里用开头两条消息做哈希。
@@ -99,7 +139,34 @@ def _detect_intent(body: dict, config) -> dict | None:
         return {"intent_error": f"{type(err).__name__}: {err}"}
 
 
-def before_request(*, body: dict, turn_id: str, config=None) -> dict:
+def resolve_scope(body: dict, config=None, header_scope: str = "") -> str:
+    """解析这一轮的角色 / 会话隔离命名空间。
+
+    优先级：
+    1. 显式请求头（`X-St-Director-Character` / `X-St-Director-Scope`）
+    2. 开启 `MEMORY_SCOPE_BY_CHARACTER` 时，按首条角色卡 system 消息做确定性哈希
+    3. 默认 `"default"`（完全兼容既有单角色用法）
+    """
+    explicit = " ".join(str(header_scope or "").split())
+    if explicit:
+        return explicit
+    if config is not None and getattr(config, "memory_scope_by_character", False):
+        messages = body.get("messages") if isinstance(body, dict) else None
+        for message in messages or []:
+            if not isinstance(message, dict) or message.get("role") != "system":
+                continue
+            content = message.get("content")
+            text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            if any(tag in text for tag in ("【长期记忆】", "【关系状态】", "【安全边界")):
+                continue
+            cleaned = text.strip()
+            if cleaned:
+                digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:12]
+                return f"persona:{digest}"
+    return "default"
+
+
+def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") -> dict:
     """转发前调用。返回 {"body": ..., "notes": [...]}；body 可以是改写后的请求体。
 
     记忆注入：把检索到的长期记忆作为一条 system 消息追加到请求末尾。
@@ -145,6 +212,10 @@ def before_request(*, body: dict, turn_id: str, config=None) -> dict:
         if not query.strip():
             return {"body": body, "notes": notes}
 
+        scope_val = resolve_scope(body, config, scope)
+        # 仅在显式隔离（非 default）时按 scope 过滤；default 沿用全库检索以兼容历史数据
+        query_scope = scope_val if scope_val != "default" else ""
+
         relationship_text = ""
         with MemoryStore(config.memory_db) as store:
             # 向量分数：算查询向量、和记忆向量比一遍。
@@ -168,6 +239,7 @@ def before_request(*, body: dict, turn_id: str, config=None) -> dict:
                     if keyword.strip()
                 ),
                 profile_facts=config.memory_profile_facts,
+                scope=query_scope,
             )
             text = render(selection, max_chars=config.memory_inject_max_chars)
             if getattr(config, "relationship_inject", False):
@@ -177,21 +249,25 @@ def before_request(*, body: dict, turn_id: str, config=None) -> dict:
 
                 relationship_text = (
                     render_relationship(
-                        store.get_relationship(),
+                        store.get_relationship(scope=scope_val),
                         max_chars=getattr(config, "relationship_max_chars", 220),
                     )
                     or ""
                 )
 
-        extra: list[dict] = []
+        extra_texts: list[str] = []
         if text:
-            extra.append({"role": "system", "content": text})
+            extra_texts.append(text)
         if relationship_text:
-            extra.append({"role": "system", "content": relationship_text})
-        if not extra:
+            extra_texts.append(relationship_text)
+        if not extra_texts:
             return {"body": body, "notes": notes}
 
-        body = {**body, "messages": [*messages, *extra]}
+        inject_pos = getattr(config, "inject_position", "tail_system")
+        body = {
+            **body,
+            "messages": inject_system_messages(messages, extra_texts, position=inject_pos),
+        }
         note = selection.as_note()
         note["chars"] = len(text or "")  # 记忆可能是 None（库里还没有东西），别让 len() 炸掉注入
         notes.append({"memory": note})
@@ -230,12 +306,6 @@ def after_response(*, request: dict, response: dict | None, notes: list) -> dict
     判定用确定性规则（`st_director/review.py`），不调模型：这一层每轮都要跑，
     而且结果要可复现、能进 CI。
     """
-    # server 已经在 _finalize 之前审过（还可能重试过），信号已经在 record["signals"] 里。
-    # 这里**不要**再审一遍：重试之后 record["response"] 已经是新的，
-    # 而 notes 里记的是重试前的结论，混在一起会互相覆盖。
-    if _already_reviewed(notes):
-        return {}
-
     content = ""
     tool_names: list[str] = []
     if isinstance(response, dict):
@@ -253,7 +323,7 @@ def after_response(*, request: dict, response: dict | None, notes: list) -> dict
         content = ""
 
     # 工具调用先记进信号：模型到底调了什么工具，是后面做 RL 奖励信号的原料。
-    # （工具本身由 ST 执行，代理只记不改——见 st_director/tools.py 的分工说明。）
+    # 放在 _already_reviewed 判断之前，避免 server 审过回复后漏记工具审计信号。
     tool_signal = {}
     if tool_names:
         tool_signal = {
@@ -261,6 +331,11 @@ def after_response(*, request: dict, response: dict | None, notes: list) -> dict
             "tool_names": tool_names,
             "tool_count": len(tool_names),
         }
+
+    # server 已经在 _finalize 之前审过（还可能重试过），信号已经在 record["signals"] 里。
+    # 这里**不要**再审一遍：避免重复执行审核或覆盖重试后的结论。
+    if _already_reviewed(notes):
+        return tool_signal
 
     if not content.strip():
         return tool_signal or {}

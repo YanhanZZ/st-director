@@ -88,28 +88,33 @@ def _parse_ts(value: str | None):
 
 
 def last_user_activity(config: Config, now: datetime) -> datetime | None:
-    """最近一次对话的时间。用来判断「用户是不是正在聊天」。"""
+    """最近一次对话的时间。用来判断「用户是不是正在聊天」。
+
+    按日志文件倒序扫描：最新有记录的那天找到最大时间戳即返回，
+    避免随着历史日志积累每分钟全量解析全部 JSONL。
+    """
     from .memory.runner import trajectory_files
 
-    latest = None
-    for path in trajectory_files(Path(config.log_dir)):
+    for path in reversed(trajectory_files(Path(config.log_dir))):
         try:
-            handle = path.open(encoding="utf-8")
+            lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
             continue
-        with handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                ts = _parse_ts(record.get("ts_start"))
-                if ts and (latest is None or ts > latest):
-                    latest = ts
-    return latest
+        latest_in_file = None
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ts = _parse_ts(record.get("ts_start"))
+            if ts and (latest_in_file is None or ts > latest_in_file):
+                latest_in_file = ts
+        if latest_in_file is not None:
+            return latest_in_file
+    return None
 
 
 def gate(config: Config, store: MemoryStore, now: datetime) -> tuple[bool, str]:

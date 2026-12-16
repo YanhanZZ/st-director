@@ -13,13 +13,18 @@ provenance 也完整——这对后面做 RL 的奖励计算很重要。
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 # kind 的合法取值，抽取提示词里用的就是这一套
 ALLOWED_KINDS = ("user_fact", "user_preference", "promise", "in_fiction", "world_fact")
+# 这两类属于角色/剧情上下文，多角色场景下按 scope 隔离；其余属于用户真实世界档案，跨角色共享
+SCOPED_FACT_KINDS = ("in_fiction", "world_fact")
+DEFAULT_SCOPE = "default"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS facts (
@@ -34,6 +39,7 @@ CREATE TABLE IF NOT EXISTS facts (
     confidence  REAL NOT NULL,
     status      TEXT NOT NULL DEFAULT 'active',
     note        TEXT,
+    scope       TEXT NOT NULL DEFAULT 'default',
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_facts_key ON facts (kind, subject, predicate);
@@ -46,6 +52,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     summary     TEXT NOT NULL,
     actors      TEXT NOT NULL,
     valence     REAL NOT NULL,
+    scope       TEXT NOT NULL DEFAULT 'default',
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_turn ON episodes (turn_id);
@@ -60,6 +67,7 @@ CREATE TABLE IF NOT EXISTS open_loops (
     status      TEXT NOT NULL DEFAULT 'open',
     closed_at   TEXT,
     note        TEXT,
+    scope       TEXT NOT NULL DEFAULT 'default',
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_open_loops_status ON open_loops (status);
@@ -89,6 +97,18 @@ CREATE TABLE IF NOT EXISTS relationship_state (
     updated_at  TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS relationship_scopes (
+    scope       TEXT PRIMARY KEY,
+    closeness   REAL NOT NULL DEFAULT 0.1,
+    trust       REAL NOT NULL DEFAULT 0.3,
+    tension     REAL NOT NULL DEFAULT 0.0,
+    mood        REAL NOT NULL DEFAULT 0.0,
+    stage       TEXT NOT NULL DEFAULT '初识',
+    turns       INTEGER NOT NULL DEFAULT 0,
+    last_ts     TEXT,
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS relationship_events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     turn_id     TEXT NOT NULL,
@@ -96,6 +116,7 @@ CREATE TABLE IF NOT EXISTS relationship_events (
     reasons     TEXT NOT NULL,
     deltas      TEXT NOT NULL,
     after       TEXT NOT NULL,
+    scope       TEXT NOT NULL DEFAULT 'default',
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_relationship_events_turn ON relationship_events (turn_id);
@@ -140,6 +161,12 @@ def normalize(text) -> str:
     return " ".join(str(text or "").split())
 
 
+def normalize_scope(scope: str | None) -> str:
+    """归一化角色 / 会话隔离命名空间；留空回退到 default。"""
+    cleaned = normalize(scope)
+    return cleaned if cleaned else DEFAULT_SCOPE
+
+
 @dataclass
 class AddResult:
     added: int = 0
@@ -147,13 +174,46 @@ class AddResult:
     conflicts: int = 0
 
 
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[tuple[str, int, int]] = set()
+
+
+def _db_identity(path: Path) -> tuple[str, int, int] | None:
+    if str(path) == ":memory:":
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (str(path.resolve()), st.st_dev, st.st_ino)
+
+
 class MemoryStore:
     def __init__(self, path: Path | str):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.path))
+        if str(path) != ":memory:":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.path), timeout=10.0)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA busy_timeout = 5000")
+
+        ident = _db_identity(self.path)
+        if ident is None or ident not in _INITIALIZED_DBS:
+            with _INIT_LOCK:
+                ident = _db_identity(self.path)
+                if ident is None or ident not in _INITIALIZED_DBS:
+                    self._init_schema()
+                    ident = _db_identity(self.path)
+                    if ident is not None:
+                        _INITIALIZED_DBS.add(ident)
+
+    def _init_schema(self) -> None:
+        try:
+            self.conn.execute("PRAGMA journal_mode = WAL")
+            self.conn.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.OperationalError:
+            pass
         self.conn.executescript(SCHEMA)
         # 向量表在 embedding 模块里定义——它是可选增强，
         # 不该让 memory 包依赖 embedding 包（反向依赖会绕成环）。
@@ -176,6 +236,10 @@ class MemoryStore:
             ("conflicts", "resolved_by", "resolved_by TEXT"),
             ("conflicts", "decision", "decision TEXT"),
             ("conflicts", "note", "note TEXT"),
+            ("facts", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
+            ("episodes", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
+            ("open_loops", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
+            ("relationship_events", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
         ):
             columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if column not in columns:
@@ -233,26 +297,36 @@ class MemoryStore:
 
     # ---------- 写入 ----------
 
-    def add_facts(self, turn_id: str, turn_ts: str, facts: list[dict]) -> AddResult:
+    def add_facts(
+        self, turn_id: str, turn_ts: str, facts: list[dict], *, scope: str = DEFAULT_SCOPE
+    ) -> AddResult:
         result = AddResult()
+        scope_val = normalize_scope(scope)
         for fact in facts:
             kind = fact["kind"]
             subject = normalize(fact["subject"])
             predicate = normalize(fact["predicate"])
             obj = normalize(fact["object"])
+            fact_scope = normalize_scope(fact.get("scope") or scope_val)
 
-            dup = self.conn.execute(
-                "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND object=?",
-                (kind, subject, predicate, obj),
-            ).fetchone()
+            if kind in SCOPED_FACT_KINDS:
+                dup = self.conn.execute(
+                    "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND object=? AND scope=?",
+                    (kind, subject, predicate, obj, fact_scope),
+                ).fetchone()
+            else:
+                dup = self.conn.execute(
+                    "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND object=?",
+                    (kind, subject, predicate, obj),
+                ).fetchone()
             if dup:
                 result.duplicates += 1
                 continue
 
             cursor = self.conn.execute(
                 """INSERT INTO facts
-                   (turn_id, turn_ts, kind, subject, predicate, object, statement, confidence, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (turn_id, turn_ts, kind, subject, predicate, object, statement, confidence, scope, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     turn_id,
                     turn_ts,
@@ -262,17 +336,24 @@ class MemoryStore:
                     obj,
                     normalize(fact.get("statement")) or f"{subject}{predicate}{obj}",
                     float(fact.get("confidence", 0.5)),
+                    fact_scope,
                     now_iso(),
                 ),
             )
             new_id = cursor.lastrowid
             result.added += 1
 
-            # 冲突：同 (kind, subject, predicate) 但取值不同
-            others = self.conn.execute(
-                "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND id != ? AND status='active'",
-                (kind, subject, predicate, new_id),
-            ).fetchall()
+            # 冲突：同 (kind, subject, predicate) 但取值不同；戏内事实仅在同一 scope 内判定冲突
+            if kind in SCOPED_FACT_KINDS:
+                others = self.conn.execute(
+                    "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND scope=? AND id != ? AND status='active'",
+                    (kind, subject, predicate, fact_scope, new_id),
+                ).fetchall()
+            else:
+                others = self.conn.execute(
+                    "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND id != ? AND status='active'",
+                    (kind, subject, predicate, new_id),
+                ).fetchall()
             for other in others:
                 a, b = sorted((new_id, other["id"]))
                 exists = self.conn.execute(
@@ -288,27 +369,33 @@ class MemoryStore:
         self.conn.commit()
         return result
 
-    def add_episodes(self, turn_id: str, turn_ts: str, episodes: list[dict]) -> int:
+    def add_episodes(
+        self, turn_id: str, turn_ts: str, episodes: list[dict], *, scope: str = DEFAULT_SCOPE
+    ) -> int:
         added = 0
+        scope_val = normalize_scope(scope)
         for episode in episodes:
             summary = normalize(episode.get("summary"))
             if not summary:
                 continue
+            ep_scope = normalize_scope(episode.get("scope") or scope_val)
             dup = self.conn.execute(
-                "SELECT 1 FROM episodes WHERE turn_id=? AND summary=?", (turn_id, summary)
+                "SELECT 1 FROM episodes WHERE turn_id=? AND summary=? AND scope=?",
+                (turn_id, summary, ep_scope),
             ).fetchone()
             if dup:
                 continue
             actors = episode.get("actors") or []
             self.conn.execute(
-                """INSERT INTO episodes (turn_id, turn_ts, summary, actors, valence, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO episodes (turn_id, turn_ts, summary, actors, valence, scope, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
                     turn_id,
                     turn_ts,
                     summary,
                     json.dumps([normalize(a) for a in actors], ensure_ascii=False),
                     float(episode.get("valence", 0.0)),
+                    ep_scope,
                     now_iso(),
                 ),
             )
@@ -316,24 +403,28 @@ class MemoryStore:
         self.conn.commit()
         return added
 
-    def add_open_loops(self, turn_id: str, turn_ts: str, loops: list[dict]) -> int:
-        """记一条待跟进的事。同一个人 + 同一件事只留一条（还开着的那条）。"""
+    def add_open_loops(
+        self, turn_id: str, turn_ts: str, loops: list[dict], *, scope: str = DEFAULT_SCOPE
+    ) -> int:
+        """记一条待跟进的事。同一个人 + 同一件事在同一个 scope 下只留一条（还开着的那条）。"""
         added = 0
+        scope_val = normalize_scope(scope)
         for loop in loops:
             subject = normalize(loop.get("subject"))
             intent = normalize(loop.get("intent"))
             if not (subject and intent):
                 continue
+            loop_scope = normalize_scope(loop.get("scope") or scope_val)
             dup = self.conn.execute(
-                "SELECT 1 FROM open_loops WHERE subject=? AND intent=? AND status='open'",
-                (subject, intent),
+                "SELECT 1 FROM open_loops WHERE subject=? AND intent=? AND status='open' AND scope=?",
+                (subject, intent, loop_scope),
             ).fetchone()
             if dup:
                 continue
             self.conn.execute(
-                """INSERT INTO open_loops (turn_id, turn_ts, subject, intent, due, status, created_at)
-                   VALUES (?, ?, ?, ?, ?, 'open', ?)""",
-                (turn_id, turn_ts, subject, intent, loop.get("due") or None, now_iso()),
+                """INSERT INTO open_loops (turn_id, turn_ts, subject, intent, due, status, scope, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'open', ?, ?)""",
+                (turn_id, turn_ts, subject, intent, loop.get("due") or None, loop_scope, now_iso()),
             )
             added += 1
         self.conn.commit()
@@ -341,13 +432,32 @@ class MemoryStore:
 
     # ---------- 关系 / 情绪状态 ----------
 
-    def get_relationship(self) -> dict:
-        """关系状态只有一行（单用户）。没有就返回一份初始值，不写库。"""
-        row = self.conn.execute("SELECT * FROM relationship_state WHERE id = 1").fetchone()
+    def get_relationship(self, scope: str = DEFAULT_SCOPE) -> dict:
+        """按 scope 取关系状态。default 走旧单行表以兼容存量库；非 default 走多角色隔离表。"""
+        scope_val = normalize_scope(scope)
+        if scope_val == DEFAULT_SCOPE:
+            row = self.conn.execute("SELECT * FROM relationship_state WHERE id = 1").fetchone()
+            if row:
+                return dict(row)
+            return {
+                "id": 1,
+                "scope": DEFAULT_SCOPE,
+                "closeness": 0.1,
+                "trust": 0.3,
+                "tension": 0.0,
+                "mood": 0.0,
+                "stage": "初识",
+                "turns": 0,
+                "last_ts": None,
+                "updated_at": None,
+            }
+        row = self.conn.execute(
+            "SELECT * FROM relationship_scopes WHERE scope = ?", (scope_val,)
+        ).fetchone()
         if row:
             return dict(row)
         return {
-            "id": 1,
+            "scope": scope_val,
             "closeness": 0.1,
             "trust": 0.3,
             "tension": 0.0,
@@ -358,58 +468,89 @@ class MemoryStore:
             "updated_at": None,
         }
 
-    def save_relationship(self, state: dict) -> None:
-        self.conn.execute(
-            """INSERT INTO relationship_state
-               (id, closeness, trust, tension, mood, stage, turns, last_ts, updated_at)
-               VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(id) DO UPDATE SET
-                 closeness  = excluded.closeness,
-                 trust      = excluded.trust,
-                 tension    = excluded.tension,
-                 mood       = excluded.mood,
-                 stage      = excluded.stage,
-                 turns      = excluded.turns,
-                 last_ts    = excluded.last_ts,
-                 updated_at = excluded.updated_at""",
-            (
-                float(state["closeness"]),
-                float(state["trust"]),
-                float(state["tension"]),
-                float(state["mood"]),
-                str(state["stage"]),
-                int(state["turns"]),
-                state.get("last_ts"),
-                now_iso(),
-            ),
+    def save_relationship(self, state: dict, *, scope: str = DEFAULT_SCOPE) -> None:
+        scope_val = normalize_scope(scope)
+        params = (
+            float(state["closeness"]),
+            float(state["trust"]),
+            float(state["tension"]),
+            float(state["mood"]),
+            str(state["stage"]),
+            int(state["turns"]),
+            state.get("last_ts"),
+            now_iso(),
         )
+        if scope_val == DEFAULT_SCOPE:
+            self.conn.execute(
+                """INSERT INTO relationship_state
+                   (id, closeness, trust, tension, mood, stage, turns, last_ts, updated_at)
+                   VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     closeness  = excluded.closeness,
+                     trust      = excluded.trust,
+                     tension    = excluded.tension,
+                     mood       = excluded.mood,
+                     stage      = excluded.stage,
+                     turns      = excluded.turns,
+                     last_ts    = excluded.last_ts,
+                     updated_at = excluded.updated_at""",
+                params,
+            )
+        else:
+            self.conn.execute(
+                """INSERT INTO relationship_scopes
+                   (scope, closeness, trust, tension, mood, stage, turns, last_ts, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(scope) DO UPDATE SET
+                     closeness  = excluded.closeness,
+                     trust      = excluded.trust,
+                     tension    = excluded.tension,
+                     mood       = excluded.mood,
+                     stage      = excluded.stage,
+                     turns      = excluded.turns,
+                     last_ts    = excluded.last_ts,
+                     updated_at = excluded.updated_at""",
+                (scope_val, *params),
+            )
         self.conn.commit()
 
     def add_relationship_event(
-        self, turn_id: str, turn_ts: str, reasons: list[str], deltas: dict, after: dict
+        self,
+        turn_id: str,
+        turn_ts: str,
+        reasons: list[str],
+        deltas: dict,
+        after: dict,
+        *,
+        scope: str = DEFAULT_SCOPE,
     ) -> None:
         """每次状态更新留一条 provenance：为什么变、变了多少、变成什么。"""
         self.conn.execute(
-            """INSERT INTO relationship_events (turn_id, turn_ts, reasons, deltas, after, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO relationship_events (turn_id, turn_ts, reasons, deltas, after, scope, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 turn_id,
                 turn_ts,
                 json.dumps(reasons, ensure_ascii=False),
                 json.dumps(deltas, ensure_ascii=False),
                 json.dumps(after, ensure_ascii=False),
+                normalize_scope(scope),
                 now_iso(),
             ),
         )
         self.conn.commit()
 
-    def list_relationship_events(self, limit: int = 50) -> list[dict]:
-        return [
-            dict(row)
-            for row in self.conn.execute(
+    def list_relationship_events(self, limit: int = 50, *, scope: str = "") -> list[dict]:
+        if scope and scope != "*":
+            rows = self.conn.execute(
+                "SELECT * FROM relationship_events WHERE scope=? ORDER BY id DESC LIMIT ?",
+                (normalize_scope(scope), limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
                 "SELECT * FROM relationship_events ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
-        ]
+        return [dict(row) for row in rows]
 
     # ---------- 主动行为 / 定时触达 ----------
 
@@ -531,6 +672,8 @@ class MemoryStore:
             return False
         if (a["kind"], a["subject"], a["predicate"]) != (b["kind"], b["subject"], b["predicate"]):
             return False
+        if a["kind"] in SCOPED_FACT_KINDS and a["scope"] != b["scope"]:
+            return False
         return a["object"] != b["object"]
 
     def _sync_conflicts_for(self, fact_id: int) -> None:
@@ -577,11 +720,18 @@ class MemoryStore:
         # 2) 改写属性之后可能撞上别的事实——这种冲突原来根本没被记录过
         if row["status"] != "active":
             return
-        others = self.conn.execute(
-            "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? "
-            "AND object != ? AND id != ? AND status='active'",
-            (row["kind"], row["subject"], row["predicate"], row["object"], fact_id),
-        ).fetchall()
+        if row["kind"] in SCOPED_FACT_KINDS:
+            others = self.conn.execute(
+                "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND scope=? "
+                "AND object != ? AND id != ? AND status='active'",
+                (row["kind"], row["subject"], row["predicate"], row["scope"], row["object"], fact_id),
+            ).fetchall()
+        else:
+            others = self.conn.execute(
+                "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? "
+                "AND object != ? AND id != ? AND status='active'",
+                (row["kind"], row["subject"], row["predicate"], row["object"], fact_id),
+            ).fetchall()
         for other in others:
             a, b = sorted((fact_id, other["id"]))
             conflict = self.conn.execute(
@@ -730,6 +880,10 @@ class MemoryStore:
             f"UPDATE facts SET {assignments} WHERE id=?", (*updates.values(), fact_id)
         )
         if cursor.rowcount:
+            # 内容变更后失效旧向量，避免混合召回继续使用改写前的向量
+            from ..embedding import delete_vectors_for
+
+            delete_vectors_for(self, "fact", fact_id)
             # 改写后如果和另一条活跃事实完全一样了，把另一条合并掉，
             # 否则面板里会出现两条一模一样的记忆
             row = self.conn.execute(
@@ -748,6 +902,7 @@ class MemoryStore:
                         "UPDATE facts SET status='retracted', note=? WHERE id=?",
                         (f"与 #{fact_id} 重复（用户改写后合并）", duplicate["id"]),
                     )
+                    delete_vectors_for(self, "fact", int(duplicate["id"]))
                     self._resolve_conflicts_for(duplicate["id"])
             self._resolve_conflicts_for(fact_id)
         self.conn.commit()
@@ -765,7 +920,14 @@ class MemoryStore:
 
     # ---------- 读取 ----------
 
-    def list_facts(self, kind: str = "", limit: int = 50, include_retracted: bool = True) -> list[dict]:
+    def list_facts(
+        self,
+        kind: str = "",
+        limit: int = 50,
+        include_retracted: bool = True,
+        *,
+        scope: str = "",
+    ) -> list[dict]:
         sql = "SELECT * FROM facts"
         params: list = []
         conditions = []
@@ -774,24 +936,43 @@ class MemoryStore:
             params.append(kind)
         if not include_retracted:
             conditions.append("status = 'active'")
+        if scope and scope != "*":
+            conditions.append(
+                "(kind NOT IN ('in_fiction', 'world_fact') OR scope = ?)"
+            )
+            params.append(normalize_scope(scope))
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
-    def list_episodes(self, limit: int = 200) -> list[dict]:
-        return [
-            dict(row)
-            for row in self.conn.execute("SELECT * FROM episodes ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        ]
+    def list_episodes(self, limit: int = 200, *, scope: str = "") -> list[dict]:
+        if scope and scope != "*":
+            rows = self.conn.execute(
+                "SELECT * FROM episodes WHERE scope = ? ORDER BY id DESC LIMIT ?",
+                (normalize_scope(scope), limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM episodes ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
 
-    def list_open_loops(self, status: str = "open", limit: int = 50) -> list[dict]:
+    def list_open_loops(
+        self, status: str = "open", limit: int = 50, *, scope: str = ""
+    ) -> list[dict]:
         sql = "SELECT * FROM open_loops"
         params: list = []
+        conditions = []
         if status:
-            sql += " WHERE status = ?"
+            conditions.append("status = ?")
             params.append(status)
+        if scope and scope != "*":
+            conditions.append("scope = ?")
+            params.append(normalize_scope(scope))
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         sql += " ORDER BY COALESCE(due, turn_ts) ASC, id DESC LIMIT ?"
         params.append(limit)
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]

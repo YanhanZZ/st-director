@@ -81,6 +81,7 @@ class Config:
     log_dir: Path
     log_prompts: bool
     director_enabled: bool
+    inject_position: str
     max_body_bytes: int
     memory_db: Path
     memory_model: str
@@ -92,6 +93,7 @@ class Config:
     memory_max_attempts: int
     memory_batch: int
     memory_inject: bool
+    memory_scope_by_character: bool
     memory_inject_max_chars: int
     memory_core_facts: int
     memory_profile_predicates: str
@@ -136,6 +138,7 @@ class Config:
     embedding_model: str
     embedding_base_url: str
     embedding_timeout_s: float
+    embedding_query_timeout_s: float
     embedding_weight: float
     embedding_episode_floor: float
     tool_routing_enabled: bool
@@ -160,6 +163,7 @@ class Config:
             "upstream_model": self.upstream_model or None,
             "proxy_key_required": bool(self.proxy_api_key),
             "director_enabled": self.director_enabled,
+            "inject_position": self.inject_position,
             "log_enabled": self.log_enabled,
             "log_prompts": self.log_prompts,
             "log_dir": str(self.log_dir),
@@ -171,6 +175,7 @@ class Config:
             "memory_extract_assistant": self.memory_extract_assistant,
             "memory_auto": self.memory_auto,
             "memory_inject": self.memory_inject,
+            "memory_scope_by_character": self.memory_scope_by_character,
             "memory_inject_max_chars": self.memory_inject_max_chars,
             "memory_min_score": self.memory_min_score,
             "memory_weights": list(self.memory_weights),
@@ -205,6 +210,7 @@ class Config:
             "intent_fallback_enabled": self.intent_fallback_enabled,
             "embedding_enabled": self.embedding_enabled,
             "embedding_model": self.embedding_model,
+            "embedding_query_timeout_s": self.embedding_query_timeout_s,
             "embedding_episode_floor": self.embedding_episode_floor,
             "tool_routing_enabled": self.tool_routing_enabled,
             "output_review_enabled": self.output_review_enabled,
@@ -235,6 +241,12 @@ def load_config() -> Config:
         log_dir=(ROOT / (env.get("LOG_DIR") or "logs")).resolve(),
         log_prompts=_bool(env.get("LOG_PROMPTS"), True),
         director_enabled=_bool(env.get("DIRECTOR_ENABLED"), False),
+        inject_position=(
+            pos
+            if (pos := (env.get("INJECT_POSITION") or "tail_system").strip().lower())
+            in ("tail_system", "before_last_user", "merge_first_system")
+            else "tail_system"
+        ),
         max_body_bytes=_num(env.get("MAX_BODY_BYTES"), 64 * 1024 * 1024),
         memory_db=(ROOT / (env.get("MEMORY_DB") or "data/memory.sqlite3")).resolve(),
         memory_model=env.get("MEMORY_MODEL") or "",
@@ -246,6 +258,9 @@ def load_config() -> Config:
         memory_max_attempts=_num(env.get("MEMORY_MAX_ATTEMPTS"), 3),
         memory_batch=_num(env.get("MEMORY_BATCH"), 2),
         memory_inject=_bool(env.get("MEMORY_INJECT"), True),
+        # 多角色隔离：开启后未传 X-St-Director-Character 请求头时，自动按首条 system 角色卡哈希隔离
+        # 戏内事实 / 事件 / 待办 / 关系状态；真实世界 user_fact / user_preference 仍跨角色共享。
+        memory_scope_by_character=_bool(env.get("MEMORY_SCOPE_BY_CHARACTER"), False),
         memory_inject_max_chars=_num(env.get("MEMORY_INJECT_MAX_CHARS"), 600),
         memory_core_facts=_num(env.get("MEMORY_CORE_FACTS"), 5),
         memory_profile_predicates=env.get("MEMORY_PROFILE_PREDICATES", "职业,城市,年龄,家人,宠物,学历,名字,身份"),
@@ -300,6 +315,9 @@ def load_config() -> Config:
         embedding_model=env.get("EMBEDDING_MODEL") or "bge-m3",
         embedding_base_url=env.get("EMBEDDING_BASE_URL") or "",
         embedding_timeout_s=_num(env.get("EMBEDDING_TIMEOUT_S"), 60.0),
+        # 热路径（每轮聊天检索）的查询向量短超时：本地单卡 Ollama 换模或繁忙时快速降级纯字面，
+        # 不把用户首字延迟拖到 60 秒；批量补向量仍走 embedding_timeout_s。
+        embedding_query_timeout_s=_num(env.get("EMBEDDING_QUERY_TIMEOUT_S"), 3.0),
         # 字面和向量各占多少权重。1.0 = 只有向量，0.0 = 只有字面。
         # 0.3 是实测出来的拐点：召回 0.81 -> 0.905，注入字符只多 13 个。
         embedding_weight=_num(env.get("EMBEDDING_WEIGHT"), 0.3),

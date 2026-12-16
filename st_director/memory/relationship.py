@@ -195,6 +195,7 @@ def update_from_turn(
     facts: list[dict] | None = None,
     episodes: list[dict] | None = None,
     now: datetime | None = None,
+    scope: str | None = None,
 ) -> dict:
     """一轮对话结束后更新关系状态。返回更新后的状态。
 
@@ -202,6 +203,7 @@ def update_from_turn(
     """
     from .extract import turn_texts
 
+    scope_val = scope or str((record.get("client") or {}).get("scope") or "default")
     user_text, _ = turn_texts(record)
     turn_ts = record.get("ts_start") or ""
     # 「隔了多久没说话」必须按这一轮自己的时间戳算，不能按墙上时钟：
@@ -210,7 +212,7 @@ def update_from_turn(
         now = _parse_ts(turn_ts) or datetime.now(timezone.utc)
     turn_ts = turn_ts or now.isoformat(timespec="seconds").replace("+00:00", "Z")
 
-    before = store.get_relationship()
+    before = store.get_relationship(scope=scope_val)
     before = {**INITIAL, **{k: v for k, v in before.items() if k in INITIAL or k in ("closeness", "trust", "tension", "mood", "stage", "turns", "last_ts")}}
     decayed, decay_reasons = _decay(before, now)
 
@@ -229,7 +231,7 @@ def update_from_turn(
         for key in ("closeness", "trust", "tension", "mood")
     }
     reasons = [*decay_reasons, *signals.reasons, "相处一轮（+0.004 亲近度，紧张 ×0.9）"]
-    store.save_relationship(after)
+    store.save_relationship(after, scope=scope_val)
     store.add_relationship_event(
         record.get("turn_id", ""),
         turn_ts,
@@ -237,6 +239,7 @@ def update_from_turn(
         deltas,
         {k: round(after[k], 4) if isinstance(after[k], float) else after[k] for k in
          ("closeness", "trust", "tension", "mood", "stage", "turns")},
+        scope=scope_val,
     )
     return after
 

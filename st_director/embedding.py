@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -103,7 +104,13 @@ def cosine(a: list[float], b: list[float]) -> float:
 # ---------- 调 embedding 模型 ----------
 
 
-def embed_texts(config: Config, texts: list[str], *, model: str | None = None) -> list[list[float]]:
+def embed_texts(
+    config: Config,
+    texts: list[str],
+    *,
+    model: str | None = None,
+    timeout: float | None = None,
+) -> list[list[float]]:
     """把文本变成向量。失败抛异常（调用方负责降级）。"""
     texts = [str(t or "") for t in texts]
     if not texts:
@@ -114,8 +121,9 @@ def embed_texts(config: Config, texts: list[str], *, model: str | None = None) -
 
     body = json.dumps({"model": name, "input": texts}, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    effective_timeout = getattr(config, "embedding_timeout_s", 60.0) if timeout is None else timeout
     try:
-        with urllib.request.urlopen(request, timeout=getattr(config, "embedding_timeout_s", 60.0)) as resp:
+        with urllib.request.urlopen(request, timeout=effective_timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.URLError as err:
         raise RuntimeError(f"embedding 模型不可用：{err}") from err
@@ -145,6 +153,41 @@ def _ollama_base(config: Config) -> str:
 
 # ---------- 记忆库里的向量 ----------
 
+_VECTOR_CACHE_LOCK = threading.Lock()
+_VECTOR_CACHE: dict[tuple[str, str, int | None], tuple[tuple[int, int, int, str], dict[tuple[str, int], list[float]]]] = {}
+_VECTOR_CACHE_MAX = 16
+
+
+def _cache_db_key(store) -> str | None:
+    path = getattr(store, "path", None)
+    if path is None or str(path) == ":memory:":
+        return None
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return str(path)
+
+
+def _vector_fingerprint(store, model: str) -> tuple[int, int, int, str]:
+    row = store.conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS max_id, "
+        "COALESCE(SUM(id), 0) AS sum_id, COALESCE(MAX(created_at), '') AS max_ts "
+        "FROM embeddings WHERE model=?",
+        (model,),
+    ).fetchone()
+    return (int(row["n"]), int(row["max_id"]), int(row["sum_id"]), str(row["max_ts"]))
+
+
+def clear_vector_cache(store=None) -> None:
+    """清空进程内向量缓存（指定 store 时只清该库）。"""
+    db_key = _cache_db_key(store) if store is not None else None
+    with _VECTOR_CACHE_LOCK:
+        if db_key is None:
+            _VECTOR_CACHE.clear()
+        else:
+            for key in [k for k in _VECTOR_CACHE if k[0] == db_key]:
+                _VECTOR_CACHE.pop(key, None)
+
 
 def save_vector(store, kind: str, ref_id: int, model: str, vector: list[float], now_iso: str) -> None:
     """把一条记忆的向量存起来。"""
@@ -153,13 +196,31 @@ def save_vector(store, kind: str, ref_id: int, model: str, vector: list[float], 
         "ON CONFLICT(kind, ref_id, model) DO UPDATE SET dim=?, vec=?, created_at=?",
         (kind, ref_id, model, len(vector), pack(vector), now_iso, len(vector), pack(vector), now_iso),
     )
+    clear_vector_cache(store)
+
+
+def delete_vectors_for(store, kind: str, ref_id: int) -> None:
+    """删除某条记忆的全部模型向量（用户改写事实时失效旧向量）。"""
+    store.conn.execute("DELETE FROM embeddings WHERE kind=? AND ref_id=?", (kind, ref_id))
+    clear_vector_cache(store)
 
 
 def load_vectors(store, model: str, dim: int | None = None) -> dict[tuple[str, int], list[float]]:
     """读出全部向量。key 是 (kind, ref_id)。
 
     维度对不上的直接跳过——换模型后旧向量不能用。
+    使用进程内缓存 + SQLite 摘要指纹，避免每轮对话重复反序列化全部 float32 blob。
     """
+    db_key = _cache_db_key(store)
+    cache_key = (db_key, model, dim) if db_key is not None else None
+    fp = _vector_fingerprint(store, model) if cache_key is not None else None
+
+    if cache_key is not None:
+        with _VECTOR_CACHE_LOCK:
+            cached = _VECTOR_CACHE.get(cache_key)
+            if cached is not None and cached[0] == fp:
+                return dict(cached[1])
+
     sql = "SELECT kind, ref_id, dim, vec FROM embeddings WHERE model=?"
     rows = store.conn.execute(sql, (model,)).fetchall()
     out: dict[tuple[str, int], list[float]] = {}
@@ -167,6 +228,12 @@ def load_vectors(store, model: str, dim: int | None = None) -> dict[tuple[str, i
         if dim is not None and row["dim"] != dim:
             continue
         out[(row["kind"], row["ref_id"])] = unpack(row["vec"])
+
+    if cache_key is not None and fp is not None:
+        with _VECTOR_CACHE_LOCK:
+            if len(_VECTOR_CACHE) >= _VECTOR_CACHE_MAX and cache_key not in _VECTOR_CACHE:
+                _VECTOR_CACHE.pop(next(iter(_VECTOR_CACHE)))
+            _VECTOR_CACHE[cache_key] = (fp, dict(out))
     return out
 
 

@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 
 from .config import Config
+from .tools import sanitize_tools_for_upstream
 
 CHAT_PATH = "/chat/completions"
 
@@ -36,7 +37,8 @@ def open_upstream(config: Config, body: dict, *, timeout: float | None = None):
     这里统一成 (resp, status) 交给调用方决定怎么透传。
     连接失败（DNS / 超时 / 被拒）会以 URLError 往上抛。
     """
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    clean_body = sanitize_tools_for_upstream(body)
+    data = json.dumps(clean_body, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if body.get("stream") else "application/json",
