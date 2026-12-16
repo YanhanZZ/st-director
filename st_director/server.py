@@ -301,6 +301,7 @@ class Handler(BaseHTTPRequestHandler):
                     request=record["request"],
                     response=record["response"],
                     notes=record["director"]["notes"],
+                    config=self.config,
                 )
                 if signals:
                     record["signals"] = {**(record.get("signals") or {}), **signals}
@@ -1192,6 +1193,7 @@ class Handler(BaseHTTPRequestHandler):
                 input_decision=input_decision,
                 previous_assistant=previous_assistant or None,
                 repetition_threshold=rep_threshold,
+                config=config,
             )
         except Exception as err:  # 审核出错不阻断
             record["director"]["notes"].append({"hook": "outputReview", "error": str(err)})
@@ -1254,6 +1256,7 @@ class Handler(BaseHTTPRequestHandler):
             input_decision=input_decision,
             previous_assistant=previous_assistant or None,
             repetition_threshold=rep_threshold,
+            config=config,
         )
         record["director"]["notes"].append(
             {"hook": "outputReview", "blocked": True, "kinds": result.kinds}
@@ -1324,6 +1327,7 @@ class Handler(BaseHTTPRequestHandler):
                 input_decision=input_decision,
                 previous_assistant=previous_assistant or None,
                 repetition_threshold=rep_threshold,
+                config=config,
             )
         except Exception:
             second = None

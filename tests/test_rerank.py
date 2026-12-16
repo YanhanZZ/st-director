@@ -127,6 +127,51 @@ class RerankBackendTest(unittest.TestCase):
         self.assertEqual(res.scores, {})
         self.assertIn("TimeoutError", res.error or "")
 
+    def test_decide_choice_zero_shot_via_cross_encoder_and_cache(self):
+        """非 Jev 后端（cohere/http/ollama）应自动通过 Cross-Encoder 零样本打分实现 Choice，并支持缓存。"""
+        calls: list[dict] = []
+
+        def fake_post(url, payload, **kwargs):
+            calls.append(payload)
+            return {
+                "results": [
+                    {"index": 0, "relevance_score": 0.18},
+                    {"index": 1, "relevance_score": 0.86},
+                    {"index": 2, "relevance_score": 0.31},
+                ]
+            }
+
+        # 即使 rerank_enabled=False，只要调用方传 enabled=True（如意图/审核独立开关），仍可使用后端
+        cfg = make_cfg(rerank_enabled=False, rerank_backend="cohere")
+        descs = {"倾诉": "讲述经历", "闲聊": "轻松寒暄", "求安慰": "寻求安抚"}
+        with mock.patch.object(rerank, "_post_json", side_effect=fake_post):
+            first = rerank.decide_choice(
+                cfg,
+                state={"text": "好晚了，该睡觉了"},
+                options=("倾诉", "闲聊", "求安慰"),
+                prompt="判断意图",
+                option_descriptions=descs,
+                enabled=True,
+            )
+            second = rerank.decide_choice(
+                cfg,
+                state={"text": "好晚了，该睡觉了"},
+                options=("倾诉", "闲聊", "求安慰"),
+                prompt="判断意图",
+                option_descriptions=descs,
+                enabled=True,
+            )
+
+        self.assertTrue(first.ok)
+        self.assertEqual(first.choice, "闲聊")
+        self.assertAlmostEqual(first.confidence, 0.86)
+        self.assertAlmostEqual(first.margin, 0.86 - 0.31)
+        self.assertEqual(first.backend, "cohere")
+        self.assertFalse(first.cached)
+        self.assertTrue(second.cached)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["documents"], ["讲述经历", "轻松寒暄", "寻求安抚"])
+
 
 class DirectorRagIntegrationTest(unittest.TestCase):
     def test_adaptive_rag_skips_embedding_on_greeting_but_keeps_core(self):

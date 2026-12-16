@@ -560,3 +560,110 @@ class FallbackSwitchTest(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertEqual(seen[1].get("chat_template_kwargs"), {"enable_thinking": False})
         self.assertEqual(seen[1].get("response_format"), {"type": "json_object"})
+
+
+class System1IntentTest(unittest.TestCase):
+    """验证 System-1 判别式意图兜底：置信度门槛、边际差门槛、零开销规则快路径、失败降级。"""
+
+    def test_system1_overrides_gray_zone_when_confident(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from st_director.intent import classify
+        from st_director.rerank import ChoiceResult
+
+        cfg = SimpleNamespace(
+            intent_enabled=True,
+            intent_system1_enabled=True,
+            intent_system1_min_confidence=0.60,
+            intent_fallback_enabled=False,
+        )
+        fake = ChoiceResult(
+            choice="闲聊",
+            confidence=0.88,
+            margin=0.55,
+            probabilities={"闲聊": 0.88, "倾诉": 0.33, "求安慰": 0.10},
+            backend="jev",
+        )
+        with mock.patch("st_director.rerank.decide_choice", return_value=fake):
+            res = classify(cfg, "好晚了，该睡觉了")
+
+        self.assertEqual(res.label, "闲聊")
+        self.assertEqual(res.source, "system1")
+        self.assertAlmostEqual(res.confidence, 0.88)
+        self.assertIn("System-1", res.reason)
+
+    def test_system1_low_confidence_or_narrow_margin_preserves_rule(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from st_director.intent import classify, classify_by_rule
+        from st_director.rerank import ChoiceResult
+
+        cfg = SimpleNamespace(
+            intent_enabled=True,
+            intent_system1_enabled=True,
+            intent_system1_min_confidence=0.65,
+            intent_fallback_enabled=False,
+        )
+        text = "我养了一只叫豆豆的猫，橘色的"
+        rule_label, _ = classify_by_rule(text)
+
+        # 置信度低于阈值：不覆写规则
+        low_conf = ChoiceResult(choice="闲聊", confidence=0.52, margin=0.20, backend="jev")
+        with mock.patch("st_director.rerank.decide_choice", return_value=low_conf):
+            res1 = classify(cfg, text)
+        self.assertEqual(res1.label, rule_label)
+        self.assertEqual(res1.source, "rule")
+
+        # Cross-Encoder 边际差过小（<0.05）：不盲目翻盘
+        narrow = ChoiceResult(
+            choice="闲聊",
+            confidence=0.72,
+            margin=0.02,
+            probabilities={"闲聊": 0.72, "倾诉": 0.70, "求安慰": 0.10},
+            backend="cohere",
+        )
+        with mock.patch("st_director.rerank.decide_choice", return_value=narrow):
+            res2 = classify(cfg, text)
+        self.assertEqual(res2.label, rule_label)
+        self.assertEqual(res2.source, "rule")
+
+    def test_rule_deterministic_input_never_calls_system1(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from st_director.intent import classify
+
+        cfg = SimpleNamespace(
+            intent_enabled=True,
+            intent_system1_enabled=True,
+            intent_system1_min_confidence=0.60,
+            intent_fallback_enabled=False,
+        )
+        with mock.patch(
+            "st_director.rerank.decide_choice",
+            side_effect=AssertionError("确定性规则命中的轮次不应调用 System-1"),
+        ):
+            res = classify(cfg, "今天北京天气怎么样？")
+        self.assertEqual(res.label, "提问")
+        self.assertEqual(res.source, "rule")
+
+    def test_system1_error_degrades_to_rule(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from st_director.intent import classify, classify_by_rule
+
+        cfg = SimpleNamespace(
+            intent_enabled=True,
+            intent_system1_enabled=True,
+            intent_system1_min_confidence=0.60,
+            intent_fallback_enabled=False,
+        )
+        text = "那正好，陪我聊两句。"
+        rule_label, _ = classify_by_rule(text)
+        with mock.patch("st_director.rerank.decide_choice", side_effect=TimeoutError("boom")):
+            res = classify(cfg, text)
+        self.assertEqual(res.label, rule_label)
+        self.assertEqual(res.source, "rule")

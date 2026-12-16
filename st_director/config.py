@@ -155,6 +155,8 @@ class Config:
     intent_enabled: bool
     intent_model: str
     intent_fallback_enabled: bool
+    intent_system1_enabled: bool
+    intent_system1_min_confidence: float
     embedding_enabled: bool
     embedding_model: str
     embedding_base_url: str
@@ -173,6 +175,8 @@ class Config:
     rerank_min_score: float
     tool_routing_enabled: bool
     output_review_enabled: bool
+    review_system1_enabled: bool
+    review_system1_min_confidence: float
     output_retry_enabled: bool
     output_retry_max: int
     output_repetition_threshold: float
@@ -262,6 +266,8 @@ class Config:
             "simulator_model": self.simulator_model or None,
             "intent_enabled": self.intent_enabled,
             "intent_fallback_enabled": self.intent_fallback_enabled,
+            "intent_system1_enabled": self.intent_system1_enabled,
+            "intent_system1_min_confidence": self.intent_system1_min_confidence,
             "embedding_enabled": self.embedding_enabled,
             "embedding_model": self.embedding_model,
             "embedding_query_timeout_s": self.embedding_query_timeout_s,
@@ -274,6 +280,8 @@ class Config:
             "rerank_weight": self.rerank_weight,
             "tool_routing_enabled": self.tool_routing_enabled,
             "output_review_enabled": self.output_review_enabled,
+            "review_system1_enabled": self.review_system1_enabled,
+            "review_system1_min_confidence": self.review_system1_min_confidence,
             "output_retry_enabled": self.output_retry_enabled,
             "output_repetition_threshold": self.output_repetition_threshold,
             "output_empty_retry_enabled": self.output_empty_retry_enabled,
@@ -407,6 +415,10 @@ def load_config() -> Config:
         # 所以**默认关闭**：走规则层，95% + 零延迟 + 零模型调用。
         # 换更强的模型并重录回放确认有正收益之后，再设 INTENT_FALLBACK_ENABLED=true 打开。
         intent_fallback_enabled=_bool(env.get("INTENT_FALLBACK_ENABLED"), False),
+        # System-1 意图兜底（复用 RERANK_BACKEND：jev Choice 或 Cross-Encoder 零样本分类），
+        # 默认关；开启后仅在置信度达阈值时覆写规则层，避免弱生成模型补坏规则结果。
+        intent_system1_enabled=_bool(env.get("INTENT_SYSTEM1_ENABLED"), False),
+        intent_system1_min_confidence=_num(env.get("INTENT_SYSTEM1_MIN_CONFIDENCE"), 0.60),
         # 向量召回：默认开。模型不可用时自动退回纯字面，检索照常工作。
         embedding_enabled=_bool(env.get("EMBEDDING_ENABLED"), True),
         embedding_model=env.get("EMBEDDING_MODEL") or "bge-m3",
@@ -434,6 +446,10 @@ def load_config() -> Config:
         # 工具路由：默认开。工具本身由 ST 注册和执行，代理只做分流和审计。
         tool_routing_enabled=_bool(env.get("TOOL_ROUTING_ENABLED"), True),
         output_review_enabled=_bool(env.get("OUTPUT_REVIEW_ENABLED"), True),
+        # System-1 输出审核灰区复核（soft 出戏/边界/微妙 AI 拒答/危机弱安抚复核），默认关；
+        # 绝不削弱 hard 红线规则，超时或置信度不足时保持规则层原判。
+        review_system1_enabled=_bool(env.get("REVIEW_SYSTEM1_ENABLED"), False),
+        review_system1_min_confidence=_num(env.get("REVIEW_SYSTEM1_MIN_CONFIDENCE"), 0.70),
         output_retry_enabled=_bool(env.get("OUTPUT_RETRY_ENABLED"), False),
         output_retry_max=max(1, _num(env.get("OUTPUT_RETRY_MAX"), 1)),
         # 多轮自复读检测阈值（0~1，与上一条助手回复的字符 3-gram 相似度达到该值视为 hard 复读；<=0 关闭）

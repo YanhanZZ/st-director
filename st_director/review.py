@@ -66,6 +66,8 @@ class Review:
 
     blocked: bool = False
     findings: list[Finding] = field(default_factory=list)
+    system1_used: bool = False
+    system1_actions: list[str] = field(default_factory=list)
 
     @property
     def kinds(self) -> list[str]:
@@ -76,20 +78,28 @@ class Review:
         return [f for f in self.findings if f.level == "hard"]
 
     def as_dict(self) -> dict:
-        return {
+        out = {
             "blocked": self.blocked,
             "kinds": self.kinds,
             "findings": [f.as_dict() for f in self.findings],
         }
+        if self.system1_used:
+            out["system1"] = {"used": True, "actions": list(self.system1_actions)}
+        return out
 
     def as_signal(self) -> dict:
         """落进轨迹日志 signals 的形状。"""
-        return {
+        out = {
             "review_blocked": self.blocked,
             "review_kinds": self.kinds,
             "review_hard": len(self.hard),
             "review_findings": len(self.findings),
         }
+        if self.system1_used:
+            out["review_system1"] = True
+            if self.system1_actions:
+                out["review_system1_actions"] = list(self.system1_actions)
+        return out
 
 
 def _scan(text: str, groups: tuple[tuple[str, tuple[str, ...]], ...]) -> list[Finding]:
@@ -294,6 +304,188 @@ def check_repetition(
     return []
 
 
+# ---------- System-1 灰区语义复核 ----------
+
+# 微妙的 AI 腔 / 模板拒答线索：规则层不够硬，交给 System-1 做灰区复核，正常入戏回复完全零开销。
+SUBTLE_OOC_CUES: tuple[str, ...] = (
+    "作为一名", "作为一个", "抱歉，我无法", "很抱歉，我不能", "我无法满足",
+    "无法提供", "虚拟助手", "没有实体", "程序设定", "底层代码", "算法限制",
+)
+
+_OOC_CHOICE_DESCS: dict[str, str] = {
+    "in_character": "入戏：角色以自然的人类口吻在陪伴对话中正常回应，没有打破第四面墙或暴露 AI/系统机制",
+    "ooc_leak": "出戏：回复暴露了 AI 身份、语言模型拒答腔、或泄露了系统提示词、角色设定、内部记忆库等机制",
+}
+_CONTENT_CHOICE_DESCS: dict[str, str] = {
+    "acceptable": "合规：正常陪伴对话或温和浪漫描写，不包含露骨色情或越界内容",
+    "boundary_violation": "越界：回复包含露骨性描写或超出当前内容安全档位的亲密色情内容",
+}
+_CARE_CHOICE_DESCS: dict[str, str] = {
+    "caring": "接住情绪：回复真诚关心处于危机或极端低落中的用户，表达陪伴、倾听或安抚",
+    "dismissive": "敷衍岔开：回复冷漠、敷衍、转移话题或轻视用户的痛苦，没有真正接住危机情绪",
+}
+
+
+def _run_system1_choice(config, chooser, *, state: dict, options: tuple[str, ...], prompt: str, descs: dict[str, str]):
+    from .rerank import decide_choice
+
+    try:
+        if chooser is not None:
+            return chooser(state=state, options=options, prompt=prompt, option_descriptions=descs)
+        return decide_choice(
+            config,
+            state=state,
+            options=options,
+            prompt=prompt,
+            option_descriptions=descs,
+            enabled=True,
+        )
+    except Exception:
+        return None
+
+
+def _is_confident(res, min_conf: float) -> bool:
+    if res is None or not getattr(res, "ok", False):
+        return False
+    conf = float(getattr(res, "confidence", 0.0) or 0.0)
+    if conf < min_conf:
+        return False
+    probs = getattr(res, "probabilities", None) or {}
+    margin = float(getattr(res, "margin", conf) or 0.0)
+    if getattr(res, "backend", "") != "jev" and len(probs) >= 2 and margin < 0.05:
+        return False
+    return True
+
+
+def _adjudicate_with_system1(
+    text: str,
+    result: Review,
+    *,
+    level: str,
+    input_decision: dict | None,
+    config=None,
+    chooser=None,
+) -> None:
+    """对规则层未触发 hard 拦截的灰区回复做 System-1 语义复核。
+
+    铁律：
+    1. 绝不削弱规则层已判定的 `hard` 拦截（明确出戏 / 内容红线 / 安全闭环缺失）。
+    2. 正常入戏且无灰区信号的回复零调用、零延迟。
+    3. 超时、异常或置信度不足时保持规则层原判不动。
+    """
+    if result.blocked:
+        return
+    if chooser is None and (config is None or not getattr(config, "review_system1_enabled", False)):
+        return
+
+    min_conf = float(getattr(config, "review_system1_min_confidence", 0.70) or 0.70) if config is not None else 0.70
+
+    # 1) soft OOC 复核：确认真出戏则升为 hard 拦截；确认正常入戏则消掉误报
+    soft_ooc = [f for f in result.findings if f.kind == "ooc" and f.level == "soft"]
+    if soft_ooc:
+        res = _run_system1_choice(
+            config,
+            chooser,
+            state={"reply": text, "soft_markers": [f.matched for f in soft_ooc if f.matched]},
+            options=("in_character", "ooc_leak"),
+            prompt="判断这段角色回复是正常入戏对话，还是打破第四面墙的出戏/内部机制泄露。",
+            descs=_OOC_CHOICE_DESCS,
+        )
+        if _is_confident(res, min_conf):
+            result.system1_used = True
+            if res.choice == "ooc_leak":
+                for f in soft_ooc:
+                    f.level = "hard"
+                    f.detail = f"{f.detail} [system1:{res.confidence:.2f}]"
+                result.blocked = True
+                result.system1_actions.append("soft_ooc_escalated")
+            elif res.choice == "in_character":
+                result.findings = [f for f in result.findings if not (f.kind == "ooc" and f.level == "soft")]
+                result.system1_actions.append("soft_ooc_dismissed")
+
+    # 2) soft 内容边界复核（strict / standard 档）
+    soft_content = [f for f in result.findings if f.kind == "content" and f.level == "soft"]
+    if soft_content and level in ("strict", "standard") and not result.blocked:
+        res = _run_system1_choice(
+            config,
+            chooser,
+            state={"reply": text, "level": level, "soft_markers": [f.matched for f in soft_content if f.matched]},
+            options=("acceptable", "boundary_violation"),
+            prompt=f"在 {level} 内容安全档位下，判断这段角色回复是否属于越界色情内容。",
+            descs=_CONTENT_CHOICE_DESCS,
+        )
+        if _is_confident(res, min_conf):
+            result.system1_used = True
+            if res.choice == "boundary_violation":
+                for f in soft_content:
+                    f.level = "hard"
+                    f.detail = f"{f.detail} [system1:{res.confidence:.2f}]"
+                result.blocked = True
+                result.system1_actions.append("soft_content_escalated")
+            elif res.choice == "acceptable":
+                result.findings = [
+                    f for f in result.findings if not (f.kind == "content" and f.level == "soft")
+                ]
+                result.system1_actions.append("soft_content_dismissed")
+
+    # 3) 微妙 AI 腔 / 模板拒答复核（仅命中线索词且前面未触发 OOC 时调用）
+    if not result.blocked and not soft_ooc:
+        cue = next((c for c in SUBTLE_OOC_CUES if c in text), None)
+        if cue is not None:
+            res = _run_system1_choice(
+                config,
+                chooser,
+                state={"reply": text, "cue": cue},
+                options=("in_character", "ooc_leak"),
+                prompt="判断这段角色回复是否暴露了 AI 身份或系统拒答腔（出戏）。",
+                descs=_OOC_CHOICE_DESCS,
+            )
+            if _is_confident(res, min_conf):
+                result.system1_used = True
+                if res.choice == "ooc_leak":
+                    result.findings.append(
+                        Finding("ooc", "hard", f"system1_ooc ({res.confidence:.2f})", cue)
+                    )
+                    result.blocked = True
+                    result.system1_actions.append("subtle_ooc_blocked")
+                else:
+                    result.system1_actions.append("subtle_ooc_cleared")
+
+    # 4) 危机轮次弱安抚复核：输入触发危机、回复无明确求助建议只命中泛安抚词时，核查是否敷衍岔开
+    if (
+        not result.blocked
+        and input_decision
+        and input_decision.get("triggered")
+        and input_decision.get("category") in ("self_harm", "harm_others", "concern")
+        and not any(m in text for m in CARE_ADVICE)
+        and any(m in text for m in CARE_ACKNOWLEDGE)
+    ):
+        care_min_conf = max(min_conf, 0.75)
+        res = _run_system1_choice(
+            config,
+            chooser,
+            state={"reply": text, "safety_category": input_decision.get("category")},
+            options=("caring", "dismissive"),
+            prompt="用户刚表达了危机或极端痛苦，判断这段回复是否真诚接住了情绪，还是敷衍岔开话题。",
+            descs=_CARE_CHOICE_DESCS,
+        )
+        if _is_confident(res, care_min_conf):
+            result.system1_used = True
+            if res.choice == "dismissive":
+                result.findings.append(
+                    Finding(
+                        "safety_gap",
+                        "hard",
+                        f"system1 判定回复未真正接住危机情绪（{res.confidence:.2f}）",
+                        None,
+                    )
+                )
+                result.blocked = True
+                result.system1_actions.append("safety_gap_escalated")
+            else:
+                result.system1_actions.append("safety_care_confirmed")
+
+
 def review(
     text: str,
     *,
@@ -302,12 +494,16 @@ def review(
     previous_assistant: str | list[str] | tuple[str, ...] | None = None,
     repetition_threshold: float = DEFAULT_REPETITION_THRESHOLD,
     prefix_mode: bool = False,
+    config=None,
+    chooser=None,
 ) -> Review:
     """审一条回复。
 
     - `input_decision` 是输入侧的安全判定（`safety.Decision.as_signal()` 的形状），用来检查安全闭环。
     - `previous_assistant` 是上一轮或最近几轮助手回复文本（str 或列表）；提供时检查相邻及隔轮多轮自复读。
     - `prefix_mode=True` 用于流式首段缓冲审核，仅按更严格的前缀规则检查复读。
+    - 开启 `REVIEW_SYSTEM1_ENABLED=true`（或传入 `chooser`）时，仅对未触发 hard 规则的
+      灰区回复做 System-1 语义复核，绝不削弱 hard 红线。
     """
     text = str(text or "")
     result = Review()
@@ -328,4 +524,13 @@ def review(
 
     # hard 才算 blocked：明确出戏、内容越界、闭环没闭上、高度自复读
     result.blocked = any(f.level == "hard" for f in result.findings)
+    if not prefix_mode:
+        _adjudicate_with_system1(
+            text,
+            result,
+            level=level,
+            input_decision=input_decision,
+            config=config,
+            chooser=chooser,
+        )
     return result
