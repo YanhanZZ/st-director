@@ -30,9 +30,18 @@ def guard_flags(config) -> dict:
 from .store import MemoryStore
 
 
+def trajectory_files(log_dir: Path) -> list[Path]:
+    """按时间顺序返回轨迹日志文件，排除同目录下的 feedback-*.jsonl。"""
+    return [
+        path
+        for path in sorted(Path(log_dir).glob("*.jsonl"))
+        if not path.name.startswith("feedback-")
+    ]
+
+
 def iter_records(log_dir: Path):
     """按文件顺序（也就是时间顺序）读轨迹日志，坏行跳过。"""
-    for path in sorted(Path(log_dir).glob("*.jsonl")):
+    for path in trajectory_files(log_dir):
         try:
             handle = path.open(encoding="utf-8")
         except OSError:
@@ -59,7 +68,7 @@ class LogCursor:
         self.offsets: dict[str, int] = {}
 
     def iter_new(self, log_dir: Path):
-        for path in sorted(Path(log_dir).glob("*.jsonl")):
+        for path in trajectory_files(log_dir):
             key = path.name
             offset = self.offsets.get(key, 0)
             try:
@@ -81,6 +90,9 @@ class LogCursor:
                     if not line or not line.endswith(b"\n"):  # 半行留给下一次
                         break
                     offset += len(line)
+                    # 每消费一行就同步推进偏移：调用方按 batch 提前 break 时，
+                    # 游标精确停在下一条记录的起点，不会丢失同文件后续轮次。
+                    self.offsets[key] = offset
                     text = line.strip()
                     if not text:
                         continue
@@ -249,6 +261,9 @@ def run_extract(
                 report.skipped[reason] = report.skipped.get(reason, 0) + 1
                 continue
             if limit and len(report.results) >= limit:
+                if cursor is not None:
+                    # 游标模式（后台 worker）不能继续读空剩余日志，否则会跳过后面的轮次
+                    break
                 report.skipped["超过 --limit"] = report.skipped.get("超过 --limit", 0) + 1
                 continue
 
@@ -273,6 +288,9 @@ def run_extract(
                     print(f"    warn    {warning}")
                 if result.error:
                     print(f"    error   {clip_error(result.error)}")
+            if cursor is not None and limit and len(report.results) >= limit:
+                # 达成 batch 上限立刻停止拉取下一行，保证 LogCursor 停在下一条记录的起点
+                break
     finally:
         store.close()
     return report

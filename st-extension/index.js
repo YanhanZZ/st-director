@@ -34,7 +34,9 @@ function el(tag, props = {}, children = []) {
         else node.setAttribute(key, value);
     }
     for (const child of [].concat(children)) {
-        node.append(child);
+        if (child !== null && child !== undefined && child !== false) {
+            node.append(child);
+        }
     }
     return node;
 }
@@ -57,14 +59,36 @@ async function api(path, options = {}) {
 
 // ---------- 反馈上报 ----------
 
+// 缓存助手消息编辑/删除前的原始正文，用于通过 sha1 关联到代理日志里的原始 turn_id。
+const assistantTextCache = new Map();
+
+function syncAssistantCache() {
+    assistantTextCache.clear();
+    const chat = getContext().chat || [];
+    for (let i = 0; i < chat.length; i += 1) {
+        const message = chat[i];
+        if (message && !message.is_user && typeof message.mes === 'string') {
+            assistantTextCache.set(i, message.mes);
+        }
+    }
+}
+
+function rememberAssistantMessage(messageId) {
+    const message = (getContext().chat || [])[messageId];
+    if (message && !message.is_user && typeof message.mes === 'string') {
+        assistantTextCache.set(messageId, message.mes);
+    }
+}
+
 async function report(action, messageId, extra = {}) {
     const cfg = settings();
     if (!cfg.enabled) return;
     const chat = getContext().chat || [];
     const message = chat[messageId];
+    const fallbackText = message && !message.is_user ? (message.mes || '') : '';
     const payload = {
         action,
-        assistant_text: message && !message.is_user ? (message.mes || '') : '',
+        assistant_text: fallbackText,
         source: 'st-extension',
         ...extra,
     };
@@ -79,6 +103,7 @@ function onSwiped(messageId) {
     if (!settings().reportSwipes) return;
     const message = (getContext().chat || [])[messageId];
     if (!message || message.is_user) return;
+    rememberAssistantMessage(messageId);
     report('swipe', messageId, {
         swipe_index: message.swipe_id ?? 0,
         swipe_count: Array.isArray(message.swipes) ? message.swipes.length : 1,
@@ -89,13 +114,21 @@ function onEdited(messageId) {
     if (!settings().reportEdits) return;
     const message = (getContext().chat || [])[messageId];
     if (!message || message.is_user) return;
-    report('edit', messageId);
+    // MESSAGE_EDITED 在编辑完成后触发，message.mes 已经是改后的内容；
+    // 优先用缓存的编辑前原文去匹配代理日志里的 response.content。
+    const originalText = assistantTextCache.get(messageId) || (message.mes || '');
+    rememberAssistantMessage(messageId);
+    report('edit', messageId, { assistant_text: originalText });
 }
 
 function onDeleted(messageId) {
     if (!settings().reportDeletes) return;
-    // 删除后拿不到正文，所以这条反馈关联不到具体轮次，但「用户删了一条」本身有价值
-    report('delete', messageId, { note: `message_id=${messageId}` });
+    const originalText = assistantTextCache.get(messageId) || '';
+    syncAssistantCache();
+    report('delete', messageId, {
+        assistant_text: originalText,
+        note: `message_id=${messageId}`,
+    });
 }
 
 // ---------- 工具 ----------
@@ -139,7 +172,11 @@ async function registerTools() {
                 const data = await response.json();
                 const current = data.current_condition && data.current_condition[0];
                 if (!current) return '没查到天气。';
-                const desc = (current.weather_desc || [])[0] || '未知';
+                const descEntry =
+                    (current.lang_zh && current.lang_zh[0])
+                    || (current.weatherDesc && current.weatherDesc[0])
+                    || (current.weather_desc && current.weather_desc[0]);
+                const desc = (typeof descEntry === 'string' ? descEntry : descEntry && descEntry.value) || '未知';
                 const temp = current.temp_C ?? '?';
                 const feels = current.FeelsLikeC ?? '?';
                 return `${city} 现在 ${desc}，${temp}°C（体感 ${feels}°C）。`;
@@ -188,11 +225,11 @@ async function registerTools() {
 }
 
 function guessCity() {
-    // 从当前对话里找「住在X」这类线索——没有就问用户。
+    // 从当前对话里找用户提过的「住在X」这类线索——没有就问用户。
     const chat = getContext().chat || [];
     for (let i = chat.length - 1; i >= 0; i -= 1) {
         const message = chat[i];
-        if (!message || message.is_user) continue;
+        if (!message || !message.is_user) continue;
         const match = /(?:住在|在)([\u4e00-\u9fff]{2,6})(?:市|区|县)?/.exec(String(message.mes || ''));
         if (match) return match[1];
     }
@@ -637,6 +674,13 @@ export async function init() {
         container.append(wrapper);
     }
 
+    syncAssistantCache();
+    if (event_types.CHAT_CHANGED) {
+        eventSource.on(event_types.CHAT_CHANGED, syncAssistantCache);
+    }
+    if (event_types.MESSAGE_RECEIVED) {
+        eventSource.on(event_types.MESSAGE_RECEIVED, rememberAssistantMessage);
+    }
     eventSource.on(event_types.MESSAGE_SWIPED, onSwiped);
     eventSource.on(event_types.MESSAGE_EDITED, onEdited);
     eventSource.on(event_types.MESSAGE_DELETED, onDeleted);

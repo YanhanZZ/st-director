@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..config import Config
-from .runner import iter_records
+from .runner import trajectory_files
 
 
 def content_sha1(text: str) -> str:
@@ -24,17 +24,31 @@ def content_sha1(text: str) -> str:
 
 
 def find_turn(log_dir: Path | str, assistant_text: str, limit: int = 500) -> dict | None:
-    """在最近的记录里找回复正文完全一致的那一轮。"""
+    """在最近的记录里找回复正文完全一致的那一轮（从新到旧扫描）。"""
+    if not assistant_text:
+        return None
     digest = content_sha1(assistant_text)
-    matched = None
-    for record in iter_records(Path(log_dir)):
-        content = (record.get("response") or {}).get("content") or ""
-        if content and content_sha1(content) == digest:
-            matched = record  # 取最后一条匹配的
-        limit -= 1
-        if limit <= 0:
-            break
-    return matched
+    remaining = limit
+    for path in reversed(trajectory_files(Path(log_dir))):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            content = (record.get("response") or {}).get("content") or ""
+            if content and content_sha1(content) == digest:
+                return record
+            remaining -= 1
+            if remaining <= 0:
+                return None
+    return None
 
 
 def append_feedback(config: Config, entry: dict) -> Path:

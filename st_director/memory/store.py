@@ -497,6 +497,16 @@ class MemoryStore:
         ).fetchone()
         return int(row["n"])
 
+    def has_delivered_pending(self, loop_id: int) -> bool:
+        """这条未闭合事件是否已有「已推送但用户尚未在 ST 处理」的待发消息。"""
+        row = self.conn.execute(
+            """SELECT 1 FROM proactive_messages
+               WHERE loop_id=? AND status='pending' AND delivered_at IS NOT NULL
+               LIMIT 1""",
+            (loop_id,),
+        ).fetchone()
+        return row is not None
+
     def last_proactive_ts(self) -> str | None:
         row = self.conn.execute(
             "SELECT created_at FROM proactive_messages ORDER BY id DESC LIMIT 1"

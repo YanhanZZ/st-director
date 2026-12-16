@@ -814,6 +814,15 @@ class WorkerTest(unittest.TestCase):
         with MemoryStore(self.config.memory_db) as store:
             self.assertEqual(store.stats()["turns_processed"], 2)
 
+    def test_batch_limit_does_not_drop_remaining_turns_across_cycles(self):
+        """超过 memory_batch 的轮次必须在后续周期继续抽完，不能被游标越过永久丢弃。"""
+        self.write(5)
+        run_worker(self.config, llm=stub_llm(GOOD_PAYLOAD), max_cycles=3)
+        with MemoryStore(self.config.memory_db) as store:
+            self.assertEqual(store.stats()["turns_processed"], 5)
+            for idx in range(5):
+                self.assertEqual(store.processed_status(f"t{idx}"), "extracted")
+
     def test_cursor_prevents_rescan(self):
         self.write(2)
         run_worker(self.config, llm=stub_llm(GOOD_PAYLOAD), max_cycles=1)
@@ -940,6 +949,52 @@ class RunnerTest(unittest.TestCase):
         self.assertIsNone(
             skip_reason(make_record(), include_preflight=False, since=None, store=None, retry_failed=False)
         )
+
+
+class FeedbackLookupTest(unittest.TestCase):
+    def test_find_turn_scans_most_recent_and_ignores_feedback_files(self):
+        """日志超过 limit 条时必须匹配最新轮次，且不能把 feedback-*.jsonl 算进配额。"""
+        from st_director.memory.feedback import find_turn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            # 先写一批旧的 feedback-*.jsonl（文件名按字典序在 trajectory-*.jsonl 之前）
+            (log_dir / "feedback-2026-12-01.jsonl").write_text(
+                "\n".join(json.dumps({"action": "swipe"}) for _ in range(10)) + "\n",
+                encoding="utf-8",
+            )
+            # 写 10 条旧轨迹 + 1 条最新轨迹，然后用 limit=3 查最新那条
+            traj = log_dir / "trajectory-2026-12-07.jsonl"
+            lines = [
+                json.dumps(make_record(turn_id=f"old-{i}", assistant=f"旧回复-{i}"), ensure_ascii=False)
+                for i in range(10)
+            ]
+            lines.append(
+                json.dumps(make_record(turn_id="latest-turn", assistant="最新回复正文"), ensure_ascii=False)
+            )
+            traj.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            found = find_turn(log_dir, "最新回复正文", limit=3)
+            self.assertIsNotNone(found)
+            self.assertEqual(found["turn_id"], "latest-turn")
+            # 超过 limit 窗口之外的旧记录不应被扫描到
+            self.assertIsNone(find_turn(log_dir, "旧回复-0", limit=3))
+
+    def test_find_turn_prefers_newest_when_duplicate_replies_exist(self):
+        from st_director.memory.feedback import find_turn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp)
+            (log_dir / "trajectory-2026-12-07.jsonl").write_text(
+                json.dumps(make_record(turn_id="older", assistant="好的呀"), ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            (log_dir / "trajectory-2026-12-08.jsonl").write_text(
+                json.dumps(make_record(turn_id="newer", assistant="好的呀"), ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            found = find_turn(log_dir, "好的呀", limit=10)
+            self.assertEqual(found["turn_id"], "newer")
 
 
 if __name__ == "__main__":

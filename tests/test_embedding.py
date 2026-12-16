@@ -317,6 +317,69 @@ class SilenceIsNotSuccessTest(unittest.TestCase):
             scores = vector_scores_for(store, "最近睡不好", config)
             self.assertIsInstance(scores, dict)
 
+    def test_extract_turn_saves_vectors_and_skips_already_vectorized(self):
+        """入库自动向量化不能因为 store.commit() 拼错或 id 比较写错而静默失败或重复计算。"""
+        import dataclasses
+        import tempfile
+        from unittest import mock
+
+        from st_director import embedding as emb_mod
+        from st_director.config import load_config
+        from st_director.memory.extract import extract_turn
+        from st_director.memory.store import MemoryStore
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "m.db"
+        cfg = dataclasses.replace(
+            load_config(), memory_db=db, embedding_enabled=True, embedding_model="bge-m3"
+        )
+        record = {
+            "turn_id": "turn-vec-1",
+            "ts_start": "2026-12-01T00:00:00.000Z",
+            "request": {"messages": [{"role": "user", "content": "我是插画师，今天面试很紧张"}]},
+            "response": {"content": "加油！"},
+        }
+        llm_out = json.dumps(
+            {
+                "facts": [
+                    {
+                        "kind": "user_fact",
+                        "subject": "用户",
+                        "predicate": "职业",
+                        "object": "插画师",
+                        "statement": "用户是插画师",
+                        "confidence": 0.9,
+                    }
+                ],
+                "episodes": [{"summary": "用户说今天面试很紧张", "actors": ["用户"], "valence": -0.3}],
+                "open_loops": [],
+            },
+            ensure_ascii=False,
+        )
+        calls: list[list[str]] = []
+
+        def fake_embed(config, texts, *, model=None):
+            calls.append(list(texts))
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+        with MemoryStore(db) as store:
+            with mock.patch.object(emb_mod, "embed_texts", side_effect=fake_embed):
+                first = extract_turn(store, record, llm=lambda _: llm_out, config=cfg)
+                self.assertEqual(first.status, "extracted")
+                self.assertFalse(
+                    any("向量化失败" in w for w in first.warnings),
+                    msg=f"自动向量化不应报错：{first.warnings}",
+                )
+                self.assertEqual(emb_mod.vector_count(store, "bge-m3"), 2)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(calls[0]), 2)
+
+                # 重跑同一轮（如 --force）：已有向量的 fact / episode 不应重复算
+                second = extract_turn(store, record, llm=lambda _: llm_out, config=cfg)
+                self.assertEqual(second.status, "extracted")
+                self.assertEqual(len(calls), 1)
+
 
 class FixtureTest(unittest.TestCase):
     def test_fixture_is_valid(self):
