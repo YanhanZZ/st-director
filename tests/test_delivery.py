@@ -97,6 +97,35 @@ class DeliverTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("macOS", detail)
 
+    def test_macos_notify_passes_text_via_argv_not_interpolation(self):
+        """正文中包含引号或 AppleScript 注入片段时，必须经由 argv 传参而非拼进脚本。"""
+        from unittest import mock
+
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append(list(cmd))
+
+        payload = {
+            "intent": '看"柯南" & (do shell script "id")',
+            "due": "2026-12-12",
+        }
+        with mock.patch.object(delivery.platform, "system", return_value="Darwin"):
+            with mock.patch.object(delivery.subprocess, "run", side_effect=fake_run):
+                ok, detail = delivery.notify_macos(payload)
+
+        self.assertTrue(ok)
+        self.assertEqual(detail, "osascript")
+        self.assertEqual(len(captured), 1)
+        cmd = captured[0]
+        self.assertIn("--", cmd)
+        sep = cmd.index("--")
+        script_args = cmd[:sep]
+        data_args = cmd[sep + 1 :]
+        # 脚本片段里不能包含用户正文
+        self.assertFalse(any("do shell script" in part or "柯南" in part for part in script_args))
+        self.assertEqual(data_args, ['看"柯南" & (do shell script "id")（原定 2026-12-12）'])
+
 
 class StoreDeliveryTest(unittest.TestCase):
     def setUp(self):
@@ -162,6 +191,33 @@ class WorkerDeliveryTest(unittest.TestCase):
             # webhook 连不上：不该抛异常，只是没标记送达
             self.assertIsNone(rows[0]["delivered_at"])
             self.assertTrue(any("送达失败" in r for r in reports), reports)
+
+    def test_worker_does_not_redeliver_already_delivered_pending_message(self):
+        """已送达但用户尚未在 ST 处理的 pending 消息，即使冷却过期也不能每轮重复推送。"""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # cooldown=0、max_nudges=2：模拟冷却已过期且未达 nudge 上限
+            cfg = config(
+                tmp,
+                proactive_cooldown_hours=0.0,
+                proactive_max_nudges=2,
+                proactive_webhook_url="http://example.invalid/hook",
+            )
+            with MemoryStore(cfg.memory_db) as store:
+                store.add_open_loops(
+                    "t", "2026-12-01T10:00:00Z", [{"subject": "用户", "intent": "周五面试", "due": date.today().isoformat()}]
+                )
+            delivered_calls: list[dict] = []
+
+            def fake_deliver(c, item):
+                delivered_calls.append(item)
+                return [{"via": "webhook", "ok": True, "detail": "HTTP 200"}]
+
+            with mock.patch("st_director.delivery.deliver", side_effect=fake_deliver):
+                proactive.run_worker(cfg, max_cycles=4)
+
+            self.assertEqual(len(delivered_calls), 1)
 
 
 if __name__ == "__main__":

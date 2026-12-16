@@ -428,29 +428,36 @@ def recent_intents(log_dir, limit: int = 20) -> list[dict]:
     意图是每轮算的，不落记忆库——只在轨迹日志的 signals 里。
     面板用它显示「这一轮它认为你在说什么」，方便用户判断分流对不对。
     """
+    from .memory.extract import content_to_text
     from .memory.runner import iter_records
 
     found: list[dict] = []
     for record in iter_records(log_dir):
         signals = record.get("signals")
-        if not isinstance(signals, dict) or "intent" not in signals:
+        intent_info = signals if isinstance(signals, dict) and "intent" in signals else None
+        if intent_info is None:
+            # 兼容历史日志：早先只写进了 director.notes，没同步到 signals
+            notes = (record.get("director") or {}).get("notes") or []
+            for note in notes:
+                if isinstance(note, dict) and "intent" in note:
+                    intent_info = note
+                    break
+        if intent_info is None:
             continue
         messages = (record.get("request") or {}).get("messages") or []
         user_text = ""
         for message in reversed(messages):
             if isinstance(message, dict) and message.get("role") == "user":
-                content = message.get("content")
-                if isinstance(content, str):
-                    user_text = content
+                user_text = content_to_text(message.get("content"))
                 break
         found.append(
             {
                 "turn_id": record.get("turn_id"),
                 "ts": record.get("ts_start"),
-                "intent": signals.get("intent"),
-                "source": signals.get("intent_source"),
-                "confidence": signals.get("intent_confidence"),
-                "reason": signals.get("intent_reason"),
+                "intent": intent_info.get("intent"),
+                "source": intent_info.get("intent_source"),
+                "confidence": intent_info.get("intent_confidence"),
+                "reason": intent_info.get("intent_reason"),
                 "user_text": user_text[:120],
             }
         )

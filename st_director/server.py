@@ -674,10 +674,16 @@ class Handler(BaseHTTPRequestHandler):
         else:
             request_record["summary"] = director.summarize_request(forward_body)
 
+        record_signals: dict | None = None
+        for note in notes:
+            if isinstance(note, dict) and "intent" in note:
+                record_signals = record_signals or {}
+                for key in ("intent", "intent_source", "intent_confidence", "intent_reason"):
+                    if key in note:
+                        record_signals[key] = note[key]
         if decision.action != "none":
-            record_signals = {"safety": decision.as_signal()}
-        else:
-            record_signals = None
+            record_signals = record_signals or {}
+            record_signals["safety"] = decision.as_signal()
 
         record = {
             "schema": SCHEMA,

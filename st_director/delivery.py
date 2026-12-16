@@ -86,9 +86,20 @@ def notify_macos(message: dict) -> tuple[bool, str]:
     due = message.get("due")
     if due:
         text = f"{text}（原定 {due}）"
-    script = f'display notification "{text}" with title "st-director"'
+    # 通过 argv 传给 AppleScript，避免把正文直接拼进脚本字符串导致引号截断或命令注入
+    cmd = [
+        "osascript",
+        "-e",
+        "on run argv",
+        "-e",
+        'display notification (item 1 of argv) with title "st-director"',
+        "-e",
+        "end run",
+        "--",
+        text,
+    ]
     try:
-        subprocess.run(["osascript", "-e", script], check=True, capture_output=True, timeout=10)
+        subprocess.run(cmd, check=True, capture_output=True, timeout=10)
         return True, "osascript"
     except Exception as err:
         return False, f"{type(err).__name__}: {err}"

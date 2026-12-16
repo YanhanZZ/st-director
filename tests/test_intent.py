@@ -288,6 +288,104 @@ class LogTest(unittest.TestCase):
             path.write_text(_json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
             self.assertEqual(recent_intents(tmp, limit=5), [])
 
+    def test_recent_intents_reads_legacy_director_notes(self):
+        """历史日志里意图只落在 director.notes 时，recent_intents 也能读出来。"""
+        import json as _json
+        import tempfile
+
+        from st_director.intent import recent_intents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trajectory-2026-12-08.jsonl"
+            record = {
+                "turn_id": "t-legacy",
+                "ts_start": "2026-12-08T10:00:00.000Z",
+                "request": {"messages": [{"role": "user", "content": "今天天气怎么样？"}]},
+                "director": {
+                    "enabled": False,
+                    "notes": [
+                        {
+                            "intent": "提问",
+                            "intent_source": "rule",
+                            "intent_confidence": None,
+                            "intent_reason": "疑问句式",
+                        }
+                    ],
+                },
+                "signals": None,
+            }
+            path.write_text(_json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+
+            items = recent_intents(tmp, limit=5)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["intent"], "提问")
+            self.assertEqual(items[0]["source"], "rule")
+
+    def test_server_writes_intent_into_record_signals(self):
+        """真实 server 路径必须把意图落进 record['signals']，面板接口才能读到。"""
+        import dataclasses
+        import io
+        import json as _json
+        import tempfile
+        from unittest import mock
+
+        from st_director.config import load_config
+        from st_director.intent import recent_intents
+        from st_director.server import Handler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            cfg = dataclasses.replace(
+                load_config(),
+                log_enabled=True,
+                log_dir=log_dir,
+                memory_db=Path(tmp) / "memory.sqlite3",
+                memory_inject=False,
+                intent_enabled=True,
+                intent_fallback_enabled=False,
+                output_review_enabled=False,
+                director_enabled=False,
+            )
+
+            class FakeResp:
+                headers = {"Content-Type": "application/json"}
+
+                def read(self):
+                    return _json.dumps(
+                        {
+                            "id": "chatcmpl-1",
+                            "model": "m",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "摸摸头"}, "finish_reason": "stop"}],
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+
+                def close(self):
+                    pass
+
+            handler = Handler.__new__(Handler)
+            handler.config = cfg
+            handler.client_address = ("127.0.0.1", 12345)
+            handler.headers = {}
+            handler.wfile = io.BytesIO()
+            handler._send_headers = lambda *a, **kw: None
+            handler._access = lambda *a, **kw: None
+
+            with mock.patch("st_director.server.open_upstream", return_value=(FakeResp(), 200)):
+                handler._handle_chat_inner(
+                    {"model": "st-director", "messages": [{"role": "user", "content": "我今天被老板骂了，好累啊"}]}
+                )
+
+            items = recent_intents(log_dir, limit=5)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["intent"], "倾诉")
+            self.assertEqual(items[0]["source"], "rule")
+            # 同时确认真的落在了 signals 里（而非仅靠 notes 兼容）
+            log_file = next(log_dir.glob("trajectory-*.jsonl"))
+            saved = _json.loads(log_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(saved["signals"]["intent"], "倾诉")
+            self.assertEqual(saved["signals"]["intent_source"], "rule")
+
 
 class GoldenSetTest(unittest.TestCase):
     def setUp(self):

@@ -92,6 +92,19 @@ class MarkerContractTest(unittest.TestCase):
     def test_extension_imports_tool_manager(self):
         self.assertIn("import { ToolManager }", self.source)
 
+    def test_el_skips_null_children(self):
+        self.assertIn("child !== null", self.source)
+
+    def test_guess_city_reads_user_messages(self):
+        self.assertIn("if (!message || !message.is_user) continue;", self.source)
+
+    def test_weather_parses_wttr_weather_desc_value(self):
+        self.assertIn("current.weatherDesc", self.source)
+        self.assertIn("descEntry.value", self.source)
+
+    def test_edit_feedback_uses_original_assistant_text_cache(self):
+        self.assertIn("assistantTextCache.get(messageId)", self.source)
+
 
 class DestructuringArityTest(unittest.TestCase):
     """解构的名字数必须等于 Promise.all 的条目数。

@@ -412,7 +412,7 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], lis
 # ---------- 单轮抽取 ----------
 
 
-def _vectorized_objects(store, kind: str, model: str) -> set:
+def _vectorized_ids(store, kind: str, model: str) -> set[int]:
     """已经算过向量的记忆 id。
 
     用来避免重复算——抽取器可能重跑同一轮（--force、失败重试）。
@@ -421,7 +421,7 @@ def _vectorized_objects(store, kind: str, model: str) -> set:
         rows = store.conn.execute(
             "SELECT ref_id FROM embeddings WHERE kind=? AND model=?", (kind, model)
         ).fetchall()
-        return {row["ref_id"] for row in rows}
+        return {int(row["ref_id"]) for row in rows}
     except Exception:
         return set()
 
@@ -486,17 +486,18 @@ def extract_turn(
 
             model = getattr(config, "embedding_model", "") or ""
             if model:
-                store.commit()  # 先把 id 落库，add_facts 返回的才是最终 id
-                new_facts = store.list_facts(limit=10000, include_retracted=False)
-                new_episodes = store.list_episodes(limit=10000)
-                # 只给这轮新加的算——老的已经有向量了
-                pending_facts = [
-                    row for row in new_facts
-                    if row["turn_id"] == turn_id and row["object"] not in _vectorized_objects(store, "fact", model)
-                ]
-                pending_episodes = [
-                    row for row in new_episodes if row["turn_id"] == turn_id
-                ]
+                existing_facts = _vectorized_ids(store, "fact", model)
+                existing_episodes = _vectorized_ids(store, "episode", model)
+                turn_facts = store.conn.execute(
+                    "SELECT id, statement FROM facts WHERE turn_id=? AND status='active'",
+                    (turn_id,),
+                ).fetchall()
+                turn_episodes = store.conn.execute(
+                    "SELECT id, summary FROM episodes WHERE turn_id=?",
+                    (turn_id,),
+                ).fetchall()
+                pending_facts = [row for row in turn_facts if int(row["id"]) not in existing_facts]
+                pending_episodes = [row for row in turn_episodes if int(row["id"]) not in existing_episodes]
                 texts = [row["statement"] for row in pending_facts] + [
                     row["summary"] for row in pending_episodes
                 ]
@@ -504,10 +505,10 @@ def extract_turn(
                     vectors = embed_texts(config, texts, model=model)
                     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
                     for row, vector in zip(pending_facts, vectors[: len(pending_facts)]):
-                        save_vector(store, "fact", row["id"], model, vector, now_iso)
-                    for row, vector in zip(pending_episodes, vectors[len(pending_facts):]):
-                        save_vector(store, "episode", row["id"], model, vector, now_iso)
-                    store.commit()
+                        save_vector(store, "fact", int(row["id"]), model, vector, now_iso)
+                    for row, vector in zip(pending_episodes, vectors[len(pending_facts) :]):
+                        save_vector(store, "episode", int(row["id"]), model, vector, now_iso)
+                    store.conn.commit()
         except Exception as err:  # 向量化失败不影响记忆写入
             warnings.append(f"向量化失败：{type(err).__name__}: {err}")
 

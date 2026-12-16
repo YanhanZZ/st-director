@@ -89,8 +89,10 @@ def _parse_ts(value: str | None):
 
 def last_user_activity(config: Config, now: datetime) -> datetime | None:
     """最近一次对话的时间。用来判断「用户是不是正在聊天」。"""
+    from .memory.runner import trajectory_files
+
     latest = None
-    for path in sorted(Path(config.log_dir).glob("*.jsonl")):
+    for path in trajectory_files(Path(config.log_dir)):
         try:
             handle = path.open(encoding="utf-8")
         except OSError:
@@ -177,6 +179,9 @@ def find_candidates(
             continue
         if store.nudge_count(int(loop["id"])) >= config.proactive_max_nudges:
             continue
+        if store.has_delivered_pending(int(loop["id"])):
+            # 已经推送过一次、正等用户在 ST 面板处理，避免冷却过期后每分钟重复推送
+            continue
         overdue = (today - due_date).days
         kind = "open_loop_overdue" if overdue > 0 else "open_loop_due"
         candidates.append(
@@ -212,6 +217,7 @@ def plan(
             return {"created": [], "skipped": [c.intent for c in candidates], "reason": why}
 
     created = []
+    created_at = now.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     for candidate in candidates[:1]:  # 一次只发一条，别刷屏
         message_id = store.add_proactive(
             loop_id=candidate.loop_id,
@@ -219,6 +225,7 @@ def plan(
             intent=candidate.intent,
             due=candidate.due,
             directive=candidate.directive,
+            created_at=created_at,
         )
         created.append({"id": message_id, **candidate.__dict__})
     return {
@@ -290,20 +297,29 @@ def run_worker(
                     result = plan(config, store)
                     if result["created"]:
                         item = result["created"][0]
-                        if on_report:
-                            on_report(f"[proactive] 排队一条主动消息：{item['intent']}（{item['reason']}）")
-                        # 真实送达：webhook / macOS 通知。失败只记一行，不影响主流程。
-                        try:
-                            from .delivery import deliver
+                        row = store.get_proactive(item["id"])
+                        if not (row and row.get("delivered_at")):
+                            if on_report:
+                                on_report(f"[proactive] 排队一条主动消息：{item['intent']}（{item['reason']}）")
+                            if config.proactive_draft and row and not row.get("draft"):
+                                try:
+                                    draft = draft_message(config, row)
+                                    store.set_proactive_draft(item["id"], draft)
+                                    item["draft"] = draft
+                                except Exception as err:
+                                    print(f"[proactive] 拟稿出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
+                            # 真实送达：webhook / macOS 通知。失败只记一行，不影响主流程。
+                            try:
+                                from .delivery import deliver
 
-                            for outcome in deliver(config, item):
-                                if outcome["ok"]:
-                                    store.mark_delivered(item["id"], outcome["via"], outcome["detail"])
-                                if on_report:
-                                    mark = "已送达" if outcome["ok"] else "送达失败"
-                                    on_report(f"[proactive] {mark}（{outcome['via']}）：{outcome['detail']}")
-                        except Exception as err:
-                            print(f"[proactive] 送达出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
+                                for outcome in deliver(config, item):
+                                    if outcome["ok"]:
+                                        store.mark_delivered(item["id"], outcome["via"], outcome["detail"])
+                                    if on_report:
+                                        mark = "已送达" if outcome["ok"] else "送达失败"
+                                        on_report(f"[proactive] {mark}（{outcome['via']}）：{outcome['detail']}")
+                            except Exception as err:
+                                print(f"[proactive] 送达出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
         except Exception as err:  # 崩了不能带走代理
             print(f"[proactive] 出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
         if max_cycles is not None:

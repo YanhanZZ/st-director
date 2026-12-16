@@ -234,7 +234,13 @@ class PlanTest(unittest.TestCase):
     def test_plan_is_idempotent_per_loop(self):
         add_loop(self.store, "周五面试", "2026-12-12")
         first = proactive.plan(self.config, self.store, now=self.now, today=date(2026, 12, 12))
-        second = proactive.plan(self.config, self.store, now=self.now, today=date(2026, 12, 12))
+        # 同一时刻立即再排会命中冷却（用传入的 now 落盘 created_at，不依赖墙上时钟）
+        cooled = proactive.plan(self.config, self.store, now=self.now, today=date(2026, 12, 12))
+        self.assertEqual(cooled["created"], [])
+        self.assertIn("冷却", cooled["reason"])
+        # 超过冷却且不在静默时段后再排（且尚未送达），返回同一条 pending，不重复建行
+        later = self.now + timedelta(hours=24)
+        second = proactive.plan(self.config, self.store, now=later, today=date(2026, 12, 13))
         self.assertEqual(first["created"][0]["id"], second["created"][0]["id"])
         self.assertEqual(len(self.store.list_proactive("pending")), 1)
 
