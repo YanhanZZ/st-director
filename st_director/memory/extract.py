@@ -124,6 +124,65 @@ def _is_ai_identity(subject: str, predicate: str, obj: str) -> bool:
     return any(marker in blob for marker in AI_IDENTITY_MARKERS)
 
 
+# 消费类动作映射：命中具体对象（「在看柯南」「正在听周杰伦」）时可先记为候选兴趣，
+# 重复提及达到阈值后再晋升为长期 user_preference；纯身体/情绪状态（「好困」「很累」）绝不进入候选。
+_ACTION_TO_VERB = {
+    "在看": "看", "正在看": "看",
+    "在听": "听", "正在听": "听", "播放": "听", "正在播放": "听",
+    "在玩": "玩", "正在玩": "玩",
+    "在读": "读", "正在读": "读",
+}
+_CONSUMPTION_RE = re.compile(
+    r"^(?:今天|昨天|刚才|刚刚|现在|最近|近期|这周|本周|今晚|这几天|这阵子)?(?:又|还|一直)?(?:正在|在)?(看|听|玩|读|追|画)(?:了|着|过|完)?(.+)$"
+)
+_GENERIC_INTEREST_TARGETS = {
+    "电影", "剧", "电视剧", "动漫", "动画", "歌", "歌曲", "音乐", "书", "小说", "游戏",
+    "视频", "东西", "节目", "漫画", "新闻", "帖子", "手机", "电视",
+}
+_DEICTIC_INTEREST_PREFIXES = ("这个", "那个", "这首", "那首", "这部", "那部", "一本", "一部", "一首", "一个")
+
+
+def detect_interest_candidate(fact: dict) -> dict | None:
+    """从被降级为瞬时状态的事实里识别「具象兴趣候选」（如「今天在看柯南」）。"""
+    if fact.get("subject") != "用户":
+        return None
+    if fact.get("kind") not in ("user_fact", "user_preference"):
+        return None
+    predicate = normalize(fact.get("predicate"))
+    obj = normalize(fact.get("object"))
+    verb = ""
+    target = ""
+    if predicate in _ACTION_TO_VERB:
+        verb = _ACTION_TO_VERB[predicate]
+        target = obj
+    elif predicate in TRANSIENT_PREDICATES or any(obj.startswith(p) for p in TRANSIENT_OBJECT_PREFIXES):
+        match = _CONSUMPTION_RE.match(obj)
+        if match:
+            verb = match.group(1)
+            target = match.group(2)
+    if not (verb and target):
+        return None
+    target = target.strip("《》「」『』“”\"'()（） 。，！!？?")
+    # 剥离「音乐『伯牙绝弦』」这类泛指类别前缀
+    for prefix in ("音乐", "歌曲", "电影", "动漫", "动画", "小说", "游戏", "漫画"):
+        if target.startswith(prefix) and len(target) > len(prefix) + 1:
+            target = target[len(prefix) :].strip("《》「」『』“”\"' ")
+    if not (2 <= len(target) <= 16):
+        return None
+    if target in _GENERIC_INTEREST_TARGETS:
+        return None
+    if any(target.startswith(p) for p in _DEICTIC_INTEREST_PREFIXES):
+        return None
+    if any(marker in target for marker in STATE_OBJECT_MARKERS):
+        return None
+    return {
+        "subject": "用户",
+        "predicate": f"常{verb}",
+        "object": target,
+        "statement": f"用户常{verb}{target}",
+    }
+
+
 MAX_FIELD_CHARS = 200
 MAX_SUMMARY_CHARS = 300
 # 上下文只有 2048 token 的话，摘录必须截短，否则连指令都放不下
@@ -353,9 +412,11 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], lis
             continue
         if _is_transient(fact["predicate"], fact["object"], fact["kind"]):
             warnings.append(f"facts[{index}] 是瞬时状态，降级为 episode：{fact['statement']}")
-            downgraded.append(
-                {"summary": fact["statement"], "actors": [fact["subject"]], "valence": 0.0}
-            )
+            ep = {"summary": fact["statement"], "actors": [fact["subject"]], "valence": 0.0}
+            candidate = detect_interest_candidate(fact)
+            if candidate is not None:
+                ep["_candidate"] = candidate
+            downgraded.append(ep)
             continue
         facts.append(fact)
 
@@ -474,6 +535,28 @@ def extract_turn(
     added = store.add_facts(turn_id, turn_ts, facts, scope=scope)
     episodes_added = store.add_episodes(turn_id, turn_ts, episodes, scope=scope)
     loops_added = store.add_open_loops(turn_id, turn_ts, loops, scope=scope) if loops else 0
+
+    promote_threshold = int(getattr(config, "memory_promote_threshold", 2)) if config is not None else 2
+    if promote_threshold > 0:
+        for ep in episodes:
+            cand = ep.get("_candidate")
+            if not isinstance(cand, dict):
+                continue
+            outcome = store.record_interest_candidate(
+                turn_id,
+                turn_ts,
+                subject=cand["subject"],
+                predicate=cand["predicate"],
+                obj=cand["object"],
+                statement=cand["statement"],
+                threshold=promote_threshold,
+                scope=scope,
+            )
+            if outcome.get("promoted"):
+                added.added += int(outcome.get("added") or 0)
+                warnings.append(
+                    f"候选兴趣重复提及 {outcome['mentions']} 次，已自动晋升为偏好：{cand['statement']}"
+                )
 
     # 向量化：写库之后立刻算，把向量一起存下来。
     # 放在这里是因为这是**唯一**会批量产生新记忆的地方——一次调用算几十条，

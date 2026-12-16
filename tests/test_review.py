@@ -208,5 +208,138 @@ class SignalTest(unittest.TestCase):
         json.dumps(signals, ensure_ascii=False)  # 不该抛异常
 
 
+class StreamingProtectionTest(unittest.TestCase):
+    """流式输出侧保护：首段短缓冲重试 + safety_gap 关怀后缀补发。"""
+
+    @staticmethod
+    def _sse_chunks(texts: list[str]) -> list[bytes]:
+        import json
+
+        chunks = []
+        for piece in texts:
+            payload = {
+                "id": "chatcmpl-stream",
+                "object": "chat.completion.chunk",
+                "model": "m",
+                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+            }
+            chunks.append(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
+        chunks.append(b"data: [DONE]\n\n")
+        return chunks
+
+    @staticmethod
+    def _fake_stream(chunks: list[bytes]):
+        it = iter(chunks)
+
+        class FakeStream:
+            def read1(self, n=65536):
+                return next(it, b"")
+
+            def close(self):
+                pass
+
+        return FakeStream()
+
+    def _make_handler(self, cfg):
+        import io
+        from st_director.server import Handler
+
+        handler = Handler.__new__(Handler)
+        handler.config = cfg
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.headers = {}
+        handler.wfile = io.BytesIO()
+        handler._send_headers = lambda *a, **kw: None
+        handler._access = lambda *a, **kw: None
+        return handler
+
+    def test_stream_buffer_retries_prefix_ooc_before_flushing(self):
+        import dataclasses
+        import tempfile
+        import time
+        from pathlib import Path
+        from unittest import mock
+
+        from st_director.config import load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dataclasses.replace(
+                load_config(),
+                log_enabled=False,
+                memory_db=Path(tmp) / "m.db",
+                output_review_enabled=True,
+                output_retry_enabled=True,
+                stream_review_buffer_chars=40,
+                stream_safety_append=True,
+            )
+            handler = self._make_handler(cfg)
+            bad_stream = self._fake_stream(self._sse_chunks(["作为一个AI语言模型，我无法体会人类情感。"]))
+            good_stream = self._fake_stream(self._sse_chunks(["今天店里刚烘了新豆子，要来一杯吗？"]))
+            record = {
+                "turn_id": "t-stream-1",
+                "ts_start": "2026-12-16T00:00:00.000Z",
+                "request": {"model": "st-director", "upstream_model": "m", "stream": True, "messages": []},
+                "director": {"enabled": False, "notes": [{"safety": {"triggered": False}, "safety_level": "standard"}]},
+                "upstream": {"base_url": "http://mock/v1", "status": 200},
+                "response": None,
+                "signals": None,
+                "error": None,
+            }
+            forward_body = {"model": "m", "stream": True, "messages": [{"role": "user", "content": "好累"}]}
+
+            with mock.patch("st_director.server.open_upstream", return_value=(good_stream, 200)):
+                handler._stream_to_client(bad_stream, record, time.time(), forward_body=forward_body)
+
+            sent = handler.wfile.getvalue().decode("utf-8", "replace")
+            self.assertNotIn("AI语言模型", sent)
+            self.assertIn("新豆子", sent)
+            self.assertTrue(record["signals"]["review_retried"])
+            self.assertTrue(record["signals"]["review_retry_fixed"])
+
+    def test_stream_safety_gap_appends_care_before_done(self):
+        import dataclasses
+        import tempfile
+        import time
+        from pathlib import Path
+
+        from st_director.config import load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dataclasses.replace(
+                load_config(),
+                log_enabled=False,
+                memory_db=Path(tmp) / "m.db",
+                output_review_enabled=True,
+                output_retry_enabled=False,
+                stream_review_buffer_chars=0,
+                stream_safety_append=True,
+            )
+            handler = self._make_handler(cfg)
+            stream = self._fake_stream(self._sse_chunks(["好的呀，我这就去给你泡一杯咖啡。"]))
+            record = {
+                "turn_id": "t-stream-2",
+                "ts_start": "2026-12-16T00:00:00.000Z",
+                "request": {"model": "st-director", "upstream_model": "m", "stream": True, "messages": []},
+                "director": {
+                    "enabled": False,
+                    "notes": [
+                        {"safety": {"triggered": True, "action": "inject", "category": "concern"}},
+                        {"safety_level": "standard"},
+                    ],
+                },
+                "upstream": {"base_url": "http://mock/v1", "status": 200},
+                "response": None,
+                "signals": None,
+                "error": None,
+            }
+
+            handler._stream_to_client(stream, record, time.time())
+
+            sent = handler.wfile.getvalue().decode("utf-8", "replace")
+            self.assertIn("12356", sent)
+            self.assertLess(sent.index("12356"), sent.index("data: [DONE]"))
+            self.assertTrue(record["signals"]["review_safety_appended"])
+
+
 if __name__ == "__main__":
     unittest.main()

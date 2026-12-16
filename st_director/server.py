@@ -382,6 +382,8 @@ class Handler(BaseHTTPRequestHandler):
                     stats["relationship"] = store.get_relationship(scope=scope)
                     stats["scope"] = scope
                 self._send_json(200, stats)
+            elif path == "/memory/feedback-stats":
+                self._send_json(200, feedback_log.summarize_feedback(self.config.log_dir, store=store))
             elif path == "/memory/intents":
                 from .intent import recent_intents
 
@@ -778,7 +780,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if stream:
-            self._stream_to_client(resp, record, ts_start)
+            self._stream_to_client(resp, record, ts_start, forward_body=forward_body)
             return
 
         raw = b""
@@ -1074,11 +1076,32 @@ class Handler(BaseHTTPRequestHandler):
         )
         self.wfile.write(raw)
 
-    def _stream_to_client(self, resp, record: dict, ts_start: float) -> None:
+    STREAM_SAFETY_CARE_SUFFIX = (
+        "\n\n……如果你现在真的很难受，请别一个人扛着。"
+        "可以联系身边信任的人，或拨打全国心理援助热线 12356（紧急情况请拨打 120）。"
+    )
+
+    @staticmethod
+    def _split_sse_done(chunk: bytes) -> tuple[bytes, bytes]:
+        """将 SSE 块按 `data: [DONE]` 切开，方便在流末尾补发安全关怀 chunk 再放行 [DONE]。"""
+        marker = b"data: [DONE]"
+        idx = chunk.find(marker)
+        if idx < 0:
+            return chunk, b""
+        return chunk[:idx], chunk[idx:]
+
+    def _stream_to_client(
+        self, resp, record: dict, ts_start: float, *, forward_body: dict | None = None
+    ) -> None:
         """把上游 SSE 原样转给客户端，同时旁路拼装一份完整响应写日志。
 
-        响应用 chunked 传输：每收到一块就立刻推给客户端，不做缓冲。
+        支持两项可选流式保护（默认零延迟透传）：
+        1. `STREAM_REVIEW_BUFFER_CHARS > 0`：先缓冲首段若干字符做硬出戏 / 内容越界检测，
+           命中且开启 `OUTPUT_RETRY_ENABLED` 时可在发往客户端前无缝重试。
+        2. `STREAM_SAFETY_APPEND=true`：输入侧触发危机/轻生关怀但流式回复未接住（safety_gap）时，
+           在 `data: [DONE]` 之前补发一条温和的关怀提示 chunk。
         """
+        config = self.config
         self._send_headers(
             200,
             {
@@ -1091,18 +1114,157 @@ class Handler(BaseHTTPRequestHandler):
         )
         self.wfile.flush()
 
+        def write_chunk(data: bytes) -> None:
+            if not data:
+                return
+            self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+            self.wfile.flush()
+
+        input_decision = None
+        level = "standard"
+        for note in record["director"]["notes"]:
+            if isinstance(note, dict) and "safety" in note:
+                input_decision = note["safety"]
+            if isinstance(note, dict) and "safety_level" in note:
+                level = note["safety_level"]
+
+        hold_done = bool(
+            config.output_review_enabled
+            and getattr(config, "stream_safety_append", False)
+            and isinstance(input_decision, dict)
+            and input_decision.get("triggered")
+        )
+        buffer_chars = (
+            max(0, int(getattr(config, "stream_review_buffer_chars", 0)))
+            if config.output_review_enabled
+            else 0
+        )
+
         assembler = SseAssembler()
+        buffering = buffer_chars > 0
+        buffered_chunks: list[bytes] = []
+        held_done = b""
+        retried_stream = False
+        first_prefix_detail: list[dict] = []
+        client_disconnected = False
+
+        def emit_chunk(data: bytes) -> None:
+            nonlocal held_done
+            if hold_done:
+                before, done_part = self._split_sse_done(data)
+                if before:
+                    write_chunk(before)
+                if done_part:
+                    held_done += done_part
+            else:
+                write_chunk(data)
+
+        def maybe_retry_buffered() -> bool:
+            """在首段缓冲窗口内检查硬出戏/越界；命中且允许重试时切换至新上游流。"""
+            nonlocal resp, assembler, buffering, buffered_chunks, retried_stream, first_prefix_detail
+            if not buffering:
+                return False
+            buffering = False
+            if not buffered_chunks:
+                return False
+            if not (config.output_retry_enabled and forward_body is not None and not retried_stream):
+                for pending in buffered_chunks:
+                    emit_chunk(pending)
+                buffered_chunks.clear()
+                return False
+
+            text = assembler.content
+            if not text.strip():
+                for pending in buffered_chunks:
+                    emit_chunk(pending)
+                buffered_chunks.clear()
+                return False
+
+            try:
+                from .review import review as review_output
+
+                # 首段只看硬出戏与内容越界；safety_gap 要等整段说完才能判定
+                prefix_result = review_output(text, level=level, input_decision=None)
+            except Exception:
+                prefix_result = None
+
+            if prefix_result is None or not prefix_result.blocked:
+                for pending in buffered_chunks:
+                    emit_chunk(pending)
+                buffered_chunks.clear()
+                return False
+
+            kinds = "、".join(prefix_result.kinds)
+            correction = {
+                "role": "system",
+                "content": (
+                    f"【纠正】你刚才的回复有问题（{kinds}），请用角色身份重新回答一次。"
+                    "不要提及 AI、系统、提示词、记忆或任何内部机制，"
+                    "也不要替对方说话。保持你一贯的语气和分寸。"
+                ),
+            }
+            retry_body = {
+                **forward_body,
+                "messages": [
+                    *(forward_body.get("messages") or []),
+                    {"role": "assistant", "content": text},
+                    correction,
+                ],
+            }
+            try:
+                resp2, status2 = open_upstream(config, retry_body)
+            except Exception as err:
+                record["director"]["notes"].append(
+                    {"hook": "outputReview", "retry": False, "stream_buffered": True, "reason": f"流式重试失败：{err}"}
+                )
+                for pending in buffered_chunks:
+                    emit_chunk(pending)
+                buffered_chunks.clear()
+                return False
+
+            if not 200 <= status2 < 300:
+                try:
+                    resp2.close()
+                except Exception:
+                    pass
+                record["director"]["notes"].append(
+                    {"hook": "outputReview", "retry": False, "stream_buffered": True, "reason": f"流式重试上游返回 {status2}"}
+                )
+                for pending in buffered_chunks:
+                    emit_chunk(pending)
+                buffered_chunks.clear()
+                return False
+
+            try:
+                resp.close()
+            except Exception:
+                pass
+            resp = resp2
+            first_prefix_detail = [f.as_dict() for f in prefix_result.findings][:5]
+            assembler = SseAssembler()
+            buffered_chunks.clear()
+            retried_stream = True
+            return True
+
         try:
             while True:
                 chunk = resp.read1(65536)
                 if not chunk:
+                    if buffering and maybe_retry_buffered():
+                        continue
                     break
                 assembler.push(chunk)
-                self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
-                self.wfile.flush()
+                if buffering:
+                    buffered_chunks.append(chunk)
+                    if len(assembler.content) >= buffer_chars:
+                        if maybe_retry_buffered():
+                            continue
+                else:
+                    emit_chunk(chunk)
         except (BrokenPipeError, ConnectionResetError) as err:
             record["error"] = {"stage": "stream", "message": "client disconnected", "detail": str(err)}
             self.close_connection = True
+            client_disconnected = True
         except Exception as err:
             record["error"] = {"stage": "stream", "message": str(err) or repr(err)}
         finally:
@@ -1110,17 +1272,21 @@ class Handler(BaseHTTPRequestHandler):
                 resp.close()
             except Exception:
                 pass
-            try:
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                self.close_connection = True
 
         record["response"] = assembler.result()
-        # 流式下审核只能标记，不能重试——字节已经发给客户端了
-        if self.config.output_review_enabled:
+        review_result: dict = {}
+        if config.output_review_enabled:
             review_result = self._review_output(record)
-            if review_result.get("blocked"):
+            if retried_stream:
+                if not isinstance(record.get("signals"), dict):
+                    record["signals"] = {}
+                record["signals"]["review_retried"] = True
+                record["signals"]["review_retry_fixed"] = not review_result.get("blocked")
+                record["signals"]["review_first_detail"] = first_prefix_detail
+                record["director"]["notes"].append(
+                    {"hook": "outputReview", "retry": True, "stream_buffered": True}
+                )
+            elif review_result.get("blocked"):
                 record["director"]["notes"].append(
                     {
                         "hook": "outputReview",
@@ -1128,6 +1294,43 @@ class Handler(BaseHTTPRequestHandler):
                         "reason": "流式响应已发出，无法重试",
                     }
                 )
+
+        if not client_disconnected:
+            try:
+                if hold_done and "safety_gap" in (review_result.get("kinds") or []):
+                    care_chunk = (
+                        b"data: "
+                        + json.dumps(
+                            {
+                                "id": record["response"].get("id") or f"safety-{record['turn_id'][:8]}",
+                                "object": "chat.completion.chunk",
+                                "created": int(time.time()),
+                                "model": record["response"].get("model") or record["request"].get("upstream_model"),
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": self.STREAM_SAFETY_CARE_SUFFIX},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            },
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        + b"\n\n"
+                    )
+                    write_chunk(care_chunk)
+                    existing_content = record["response"].get("content") or ""
+                    record["response"]["content"] = existing_content + self.STREAM_SAFETY_CARE_SUFFIX
+                    if not isinstance(record.get("signals"), dict):
+                        record["signals"] = {}
+                    record["signals"]["review_safety_appended"] = True
+                if held_done:
+                    write_chunk(held_done)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+
         self._finalize(record, ts_start)
 
 

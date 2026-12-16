@@ -229,6 +229,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     vectors_cmd.add_argument("--model", default="", help="用哪个 embedding 模型（换模型后重算用）")
     vectors_cmd.add_argument("--dry-run", action="store_true", help="只看会补哪些，不真写")
+
+    feedback_cmd = memory_commands.add_parser(
+        "feedback", help="统计用户反馈（swipe/edit/delete/记忆否认）并可选导出为评估负例草案"
+    )
+    feedback_cmd.add_argument("--export", default="", help="将用户否认的事实关联原对话后导出为评估集 JSON")
+    feedback_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出统计")
     return parser
 
 
@@ -262,6 +268,41 @@ def _cmd_explain(config, turn_id: str) -> int:
             print(f"  - {note}")
     else:
         print("诊断：这条记录看起来正常。")
+    return 0
+
+
+def cmd_memory_feedback(config, args) -> int:
+    """汇总用户反馈，并可选导出否认记忆为真实评估负例草案。"""
+    from .memory.feedback import export_feedback_cases, render_feedback_summary, summarize_feedback
+    from .memory.store import MemoryStore
+
+    with MemoryStore(config.memory_db) as store:
+        summary = summarize_feedback(config.log_dir, store=store)
+        exported = None
+        if getattr(args, "export", ""):
+            cases = export_feedback_cases(config.log_dir, store)
+            out_path = Path(args.export)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(
+                    {"version": 1, "source": "feedback", "cases": cases},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            exported = (str(out_path), len(cases))
+    if getattr(args, "json", False):
+        payload = dict(summary)
+        if exported is not None:
+            payload["exported_path"] = exported[0]
+            payload["exported_cases"] = exported[1]
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    print(render_feedback_summary(summary))
+    if exported is not None:
+        print(f"已导出 {exported[1]} 条真实否认负例草案 -> {exported[0]}")
     return 0
 
 
@@ -538,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:
             "conflicts": memory_runner.cmd_conflicts,
             "stats": memory_runner.cmd_stats,
             "vectors": cmd_memory_vectors,
+            "feedback": cmd_memory_feedback,
         }
         return handlers[args.memory_command](config, args)
     return run(config)

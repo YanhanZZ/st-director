@@ -114,6 +114,7 @@ class Config:
     memory_guard_object: bool
     memory_guard_habit: bool
     memory_guard_kind_repair: bool
+    memory_promote_threshold: int
     relationship_enabled: bool
     relationship_inject: bool
     relationship_max_chars: int
@@ -145,6 +146,8 @@ class Config:
     output_review_enabled: bool
     output_retry_enabled: bool
     output_retry_max: int
+    stream_review_buffer_chars: int
+    stream_safety_append: bool
     safety_mode: str
     safety_age_group: str
     safety_content_level: str
@@ -195,6 +198,7 @@ class Config:
             "memory_guard_example_leak": self.memory_guard_example_leak,
             "memory_guard_speech_act": self.memory_guard_speech_act,
             "memory_guard_subject": self.memory_guard_subject,
+            "memory_promote_threshold": self.memory_promote_threshold,
             "relationship_enabled": self.relationship_enabled,
             "relationship_inject": self.relationship_inject,
             "proactive_enabled": self.proactive_enabled,
@@ -215,6 +219,8 @@ class Config:
             "tool_routing_enabled": self.tool_routing_enabled,
             "output_review_enabled": self.output_review_enabled,
             "output_retry_enabled": self.output_retry_enabled,
+            "stream_review_buffer_chars": self.stream_review_buffer_chars,
+            "stream_safety_append": self.stream_safety_append,
             "safety_mode": self.safety_mode,
             "safety_age_group": self.safety_age_group,
             "safety_content_level": self.safety_content_level,
@@ -283,6 +289,8 @@ def load_config() -> Config:
         memory_guard_object=_bool(env.get("MEMORY_GUARD_OBJECT"), True),
         memory_guard_habit=_bool(env.get("MEMORY_GUARD_HABIT"), True),
         memory_guard_kind_repair=_bool(env.get("MEMORY_GUARD_KIND_REPAIR"), True),
+        # 瞬时消费行为（「今天在看柯南」）先降级为 episode 并记候选；重复提及达到该次数后自动晋升为 user_preference（<=0 关闭）
+        memory_promote_threshold=_num(env.get("MEMORY_PROMOTE_THRESHOLD"), 2),
         relationship_enabled=_bool(env.get("RELATIONSHIP_ENABLED"), True),
         relationship_inject=_bool(env.get("RELATIONSHIP_INJECT"), True),
         relationship_max_chars=_num(env.get("RELATIONSHIP_MAX_CHARS"), 220),
@@ -329,6 +337,11 @@ def load_config() -> Config:
         output_review_enabled=_bool(env.get("OUTPUT_REVIEW_ENABLED"), True),
         output_retry_enabled=_bool(env.get("OUTPUT_RETRY_ENABLED"), False),
         output_retry_max=max(1, _num(env.get("OUTPUT_RETRY_MAX"), 1)),
+        # 流式首段短缓冲字数：0=完全零延迟透传；>0（如 80）时先缓冲首段做硬出戏/越界检查，
+        # 命中且开启 OUTPUT_RETRY_ENABLED 时可在字节发给客户端前无缝重试。
+        stream_review_buffer_chars=max(0, _num(env.get("STREAM_REVIEW_BUFFER_CHARS"), 0)),
+        # 流式安全闭环兜底：输入侧触发危机/轻生关怀但流式回复未接住时，在 [DONE] 前补发关怀提示 chunk。
+        stream_safety_append=_bool(env.get("STREAM_SAFETY_APPEND"), True),
         safety_mode=(env.get("SAFETY_MODE") or "fixed").strip().lower(),
         safety_age_group=(env.get("SAFETY_AGE_GROUP") or "unknown").strip().lower(),
         safety_content_level=(env.get("SAFETY_CONTENT_LEVEL") or "standard").strip().lower(),
