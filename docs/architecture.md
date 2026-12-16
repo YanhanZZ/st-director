@@ -38,19 +38,19 @@
 
 ## 本仓库现在在哪
 
-Phase 0 已完成：
+已覆盖完整在线编排与离线记忆/评估闭环（~17800 行纯标准库代码 + 803 项离线单测）：
 
-- ST 能通过本代理正常对话（流式 / 非流式 / tool_calls）
-- 每一轮完整落盘（prompt、参数、拼装后的响应、耗时、错误）
-- 鉴权、CORS、上游错误透传
-- 23 项冒烟测试（`python -m unittest tests.test_smoke -v`）
+- **接入层（Phase 0）**：OpenAI 兼容代理（流式 / 非流式 / `tool_calls` 透传）、全量 JSONL 轨迹日志、鉴权、CORS、上游错误诊断与结构化 400/422 独立降级链（`upstream.open_structured_upstream`）
+- **记忆与状态层（Phase 1–2）**：空闲后台抽取 + 11 条确定性护栏 + `open_loops` 自动闭合、SQLite 混合召回（字面 + `bge-m3` 向量 + 可选 Adaptive RAG / 指代补全 / 1-Hop 图扩展 / System-1 二阶段 Rerank）、关系/情绪状态机、多角色 `scope` 隔离、主动行为与多通道送达
+- **离线整理与面板闭环**：后台离线记忆整理 ReAct Agent（`st-director memory consolidate`，支持 `rule`/`hybrid`/`react` 与 `--dry-run`），ST 扩展面板接入 `/memory/health` 健康徽标与一键整理、记忆纠错与冲突裁决
+- **运行时治理与 RL 评估**：安全边界、意图识别、工具路由、出戏检测、输出侧审核（含流式首段短缓冲与安全闭环兜底），九条离线评估基线 + SEED 两阶段 Agentic RL 管线
 
-两个留给后面的扩展点（都在 `st_director/director.py`）：
+两个核心扩展点（都在 `st_director/director.py`）：
 
-| 钩子 | 时机 | 之后放什么 |
+| 钩子 | 时机 | 做什么 |
 |---|---|---|
-| `before_request` | 转发给上游之前 | 检索记忆、注入世界状态与导演指令、必要时改写 `messages` |
-| `after_response` | 响应拼装完成、写日志之前 | 抽取事实、判定写入记忆、算奖励信号（返回值进 `signals`） |
+| `before_request` | 转发给上游之前 | 意图识别、安全检测、检索记忆、注入关系状态与导演指令、工具分流 |
+| `after_response` | 响应拼装完成、写日志之前 | 输出侧审核（出戏 / 内容边界 / 安全闭环）、工具调用审计、落盘 `signals` |
 
 代理本身不需要为这些改动。
 
@@ -163,8 +163,8 @@ Phase 0 已完成：
 python -m st_director eval intent
 ```
 
-28 个用例，规则层 26/28 = 92.9%，其中 9 条需要模型兜底。
-金标准里 several 条取自真实回放的用户原话，不是凭空编的。
+40 个用例，规则层 38/40 = 95.0%，其中 11 条需要模型兜底（1.7B 实测兜底后反而降至 37/40，因此模型兜底默认关闭，仅走规则层）。
+金标准里多条取自真实回放的用户原话，不是凭空编的。
 
 
 ## 工具路由（分支 3）
