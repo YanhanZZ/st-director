@@ -121,6 +121,10 @@ class Config:
     memory_guard_habit: bool
     memory_guard_kind_repair: bool
     memory_promote_threshold: int
+    memory_consolidate_model: str
+    memory_consolidate_max_steps: int
+    memory_consolidate_max_actions: int
+    memory_consolidate_stale_days: int
     relationship_enabled: bool
     relationship_inject: bool
     relationship_max_chars: int
@@ -219,6 +223,10 @@ class Config:
             "memory_guard_speech_act": self.memory_guard_speech_act,
             "memory_guard_subject": self.memory_guard_subject,
             "memory_promote_threshold": self.memory_promote_threshold,
+            "memory_consolidate_model": self.memory_consolidate_model or None,
+            "memory_consolidate_max_steps": self.memory_consolidate_max_steps,
+            "memory_consolidate_max_actions": self.memory_consolidate_max_actions,
+            "memory_consolidate_stale_days": self.memory_consolidate_stale_days,
             "relationship_enabled": self.relationship_enabled,
             "relationship_inject": self.relationship_inject,
             "proactive_enabled": self.proactive_enabled,
@@ -327,6 +335,11 @@ def load_config() -> Config:
         memory_guard_kind_repair=_bool(env.get("MEMORY_GUARD_KIND_REPAIR"), True),
         # 瞬时消费行为（「今天在看柯南」）先降级为 episode 并记候选；重复提及达到该次数后自动晋升为 user_preference（<=0 关闭）
         memory_promote_threshold=_num(env.get("MEMORY_PROMOTE_THRESHOLD"), 2),
+        # 后台离线记忆整理 ReAct Agent（默认由 CLI / API 手动触发，绝不阻塞线上对话）
+        memory_consolidate_model=env.get("MEMORY_CONSOLIDATE_MODEL") or "",
+        memory_consolidate_max_steps=max(1, _num(env.get("MEMORY_CONSOLIDATE_MAX_STEPS"), 8)),
+        memory_consolidate_max_actions=max(1, _num(env.get("MEMORY_CONSOLIDATE_MAX_ACTIONS"), 10)),
+        memory_consolidate_stale_days=max(1, _num(env.get("MEMORY_CONSOLIDATE_STALE_DAYS"), 14)),
         relationship_enabled=_bool(env.get("RELATIONSHIP_ENABLED"), True),
         relationship_inject=_bool(env.get("RELATIONSHIP_INJECT"), True),
         relationship_max_chars=_num(env.get("RELATIONSHIP_MAX_CHARS"), 220),

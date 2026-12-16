@@ -235,6 +235,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     feedback_cmd.add_argument("--export", default="", help="将用户否认的事实关联原对话后导出为评估集 JSON")
     feedback_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出统计")
+
+    consolidate_cmd = memory_commands.add_parser(
+        "consolidate", help="后台离线记忆整理（ReAct 代理 / 确定性规则）：去重、清理待办、裁决冲突与提炼偏好"
+    )
+    consolidate_cmd.add_argument("--dry-run", action="store_true", help="只预演整理计划，不修改记忆库")
+    consolidate_cmd.add_argument("--rule-only", action="store_true", help="只跑零模型确定性整理，不调 LLM")
+    consolidate_cmd.add_argument("--react-only", action="store_true", help="跳过规则预整理，直接跑纯 ReAct 循环")
+    consolidate_cmd.add_argument("--max-steps", type=int, default=0, help="ReAct 最大推理步数（0 = 用配置默认值 8）")
+    consolidate_cmd.add_argument("--max-actions", type=int, default=0, help="单次整理最大写操作次数（0 = 用配置默认值 10）")
+    consolidate_cmd.add_argument("--stale-days", type=int, default=0, help="待办超期多少天视为待清理（0 = 用配置默认值 14）")
+    consolidate_cmd.add_argument("--auto-drop-overdue", action="store_true", help="规则通道允许将超期过久的待办归档为 dropped")
+    consolidate_cmd.add_argument("--scope", default="", help="只整理指定角色 scope；留空表示全部")
+    consolidate_cmd.add_argument("--model", default="", help="指定整理代理使用的模型名")
+    consolidate_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出完整整理报告与步进轨迹")
     return parser
 
 
@@ -573,6 +587,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         return handlers[args.proactive_command](config, args)
     if args.command == "memory":
+        from .memory import consolidate as memory_consolidate
+
         handlers = {
             "extract": memory_runner.cmd_extract,
             "list": memory_runner.cmd_list,
@@ -580,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
             "stats": memory_runner.cmd_stats,
             "vectors": cmd_memory_vectors,
             "feedback": cmd_memory_feedback,
+            "consolidate": memory_consolidate.cmd_consolidate,
         }
         return handlers[args.memory_command](config, args)
     return run(config)
