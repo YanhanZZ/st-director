@@ -1076,5 +1076,127 @@ class StoreOptimizationAndScopeTest(unittest.TestCase):
             self.assertNotEqual(scope_a, scope_b)
 
 
+class FeedbackAnalyticsTest(unittest.TestCase):
+    def test_summarize_and_export_retracted_feedback_cases(self):
+        from st_director.memory.feedback import (
+            append_feedback,
+            export_feedback_cases,
+            render_feedback_summary,
+            summarize_feedback,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_dir = root / "logs"
+            log_dir.mkdir()
+            cfg = SimpleNamespace(log_dir=log_dir)
+            (log_dir / "trajectory-2026-12-08.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps(make_record(turn_id="t-good", user="今天喝了拿铁", assistant="不错呀"), ensure_ascii=False),
+                        json.dumps(make_record(turn_id="t-bad", user="我最近好困啊", assistant="早点睡"), ensure_ascii=False),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            append_feedback(cfg, {"action": "swipe", "turn_id": "t-bad", "matched": True, "swipe_count": 2})
+            append_feedback(cfg, {"action": "edit", "turn_id": None, "matched": False})
+
+            with MemoryStore(root / "memory.sqlite3") as store:
+                store.add_facts(
+                    "t-bad",
+                    "2026-12-08T10:00:00Z",
+                    [{"kind": "user_fact", "subject": "用户", "predicate": "状态", "object": "好困", "statement": "用户好困"}],
+                )
+                fact_id = store.list_facts(limit=10)[0]["id"]
+                store.retract_fact(fact_id, "用户在面板里否认")
+
+                summary = summarize_feedback(log_dir, store=store)
+                self.assertEqual(summary["total"], 2)
+                self.assertEqual(summary["matched"], 1)
+                self.assertEqual(summary["total_turns"], 2)
+                self.assertEqual(summary["multi_swipe_turns"], 1)
+                self.assertAlmostEqual(summary["clean_turn_rate"], 0.5)
+                self.assertEqual(summary["memory_feedback"]["retracted_facts"], 1)
+                self.assertIn("用户反馈统计", render_feedback_summary(summary))
+
+                cases = export_feedback_cases(log_dir, store)
+                self.assertEqual(len(cases), 1)
+                self.assertEqual(cases[0]["turn_id"], "t-bad")
+                self.assertEqual(cases[0]["user"], "我最近好困啊")
+                self.assertIn("好困", cases[0]["forbidden"])
+
+
+class InterestPromotionTest(unittest.TestCase):
+    def test_recurring_consumption_promotes_while_pure_state_never_promotes(self):
+        from st_director.memory.extract import detect_interest_candidate, extract_turn
+
+        # 具象消费行为可识别为候选；纯状态/泛指词不会成为候选
+        self.assertIsNotNone(
+            detect_interest_candidate(
+                {"kind": "user_fact", "subject": "用户", "predicate": "今天", "object": "在看柯南"}
+            )
+        )
+        self.assertIsNone(
+            detect_interest_candidate(
+                {"kind": "user_fact", "subject": "用户", "predicate": "今天", "object": "好困"}
+            )
+        )
+        self.assertIsNone(
+            detect_interest_candidate(
+                {"kind": "user_fact", "subject": "用户", "predicate": "在看", "object": "电影"}
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SimpleNamespace(memory_promote_threshold=2, embedding_enabled=False)
+            payload = json.dumps(
+                {
+                    "facts": [
+                        {
+                            "kind": "user_fact",
+                            "subject": "用户",
+                            "predicate": "今天",
+                            "object": "在看柯南",
+                            "statement": "用户今天在看柯南",
+                            "confidence": 0.8,
+                        }
+                    ],
+                    "episodes": [],
+                    "open_loops": [],
+                },
+                ensure_ascii=False,
+            )
+            with MemoryStore(Path(tmp) / "memory.sqlite3") as store:
+                # 第 1 次提及：保持降级为 episode，不直接进 facts，候选计数=1
+                r1 = extract_turn(
+                    store,
+                    make_record(turn_id="t-conan-1", user="今天在看柯南"),
+                    llm=lambda _: payload,
+                    config=cfg,
+                )
+                self.assertEqual(r1.status, "extracted")
+                self.assertEqual(store.list_facts(include_retracted=False), [])
+                cands = store.list_interest_candidates()
+                self.assertEqual(len(cands), 1)
+                self.assertEqual(cands[0]["mentions"], 1)
+                self.assertEqual(cands[0]["promoted"], 0)
+
+                # 第 2 次提及（不同 turn_id）：达到阈值 2，自动晋升为 user_preference
+                r2 = extract_turn(
+                    store,
+                    make_record(turn_id="t-conan-2", user="今晚又在看柯南"),
+                    llm=lambda _: payload,
+                    config=cfg,
+                )
+                self.assertEqual(r2.status, "extracted")
+                facts = store.list_facts(include_retracted=False)
+                self.assertEqual(len(facts), 1)
+                self.assertEqual(facts[0]["kind"], "user_preference")
+                self.assertEqual(facts[0]["object"], "柯南")
+                self.assertTrue(any("自动晋升为偏好" in w for w in r2.warnings))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

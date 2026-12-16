@@ -21,7 +21,7 @@ SillyTavern ──(OpenAI 兼容)──> st-director ──> 真实模型服务
 | | |
 |---|---|
 | 运行时 | ~11500 行纯标准库（代理 / 记忆 / 护栏 / 意图 / 工具路由 / 输出审核 / 评估 / 诊断），另有 ~6700 行测试 |
-| 测试 | 639 项，全部离线；CI 每次 push 跑测试 + 九条评估基线 |
+| 测试 | 766 项，全部离线；CI 每次 push 跑测试 + 九条评估基线 |
 | 评估集 | 61 个合成抽取用例 + **8 个真实对话用例** · 18 个检索查询 · 13 个冲突用例 · 10 个关系用例 · 12 个主动行为用例 · **33 个出戏检测用例** · **32 个输出侧审核用例** · **40 个意图识别用例** · **44 个工具路由用例** · 40 轮脚本化长程 · **16 轮 LLM 用户模拟器长程** |
 | 依赖 | 无（Python 3.11+），上游用本机 Ollama |
 
@@ -69,13 +69,10 @@ SillyTavern ──(OpenAI 兼容)──> st-director ──> 真实模型服务
 ## 快速开始
 
 ```bash
-cd /Users/yanhan/Programs/st-director
+cd st-director
 cp .env.example .env                          # 填 UPSTREAM_BASE_URL / UPSTREAM_API_KEY
-/Users/yanhan/anaconda3/bin/python -m st_director
+python3 -m st_director                        # 需要 Python 3.11+（版本不够时程序会自动提示）
 ```
-
-> 用绝对路径是因为本机的 `python3` 是 3.7 且基本不可用；`python` 指向 anaconda 的 3.11。
-> 版本不够时程序会直接报错并提示可用的解释器。
 
 看到 `st-director listening on http://127.0.0.1:8787` 就起来了。
 然后在 SillyTavern 里把接口指过来，详见 [docs/st-setup.md](docs/st-setup.md)。
@@ -83,8 +80,8 @@ cp .env.example .env                          # 填 UPSTREAM_BASE_URL / UPSTREAM
 想装成命令也可以（可选，需要 setuptools，不用联网）：
 
 ```bash
-/Users/yanhan/anaconda3/bin/python -m pip install -e . --no-build-isolation
-st-director            # 等价于 python -m st_director
+python3 -m pip install -e . --no-build-isolation
+st-director            # 等价于 python3 -m st_director
 st-director check      # 打印解析后的配置，不启动服务
 ```
 
@@ -101,10 +98,10 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 跑自带测试（不需要外网、不需要 key）：
 
 ```bash
-/Users/yanhan/anaconda3/bin/python -m unittest discover -s tests -t . -v
+python3 -m unittest discover -s tests -t . -v
 ```
 
-586 项，全部不联网（需要本地端口的用假上游）。CI 在每次 push 和 PR 时用 Python 3.11 / 3.12 跑一遍
+766 项，全部不联网（需要本地端口的用假上游）。CI 在每次 push 和 PR 时用 Python 3.11 / 3.12 跑一遍
 （`.github/workflows/ci.yml`，零依赖所以不需要 `pip install`）：
 
 - `test_smoke`（27）：非流式 / SSE / `tool_calls` 分片拼接 / 鉴权 / CORS / 上游错误透传 /
@@ -142,10 +139,6 @@ DuRecDial（中文，CC BY-NC-SA 4.0）已经接进转换器：分层抽样 + �
 （静默时段 / 冷却 / 用户正在聊天 / 单条最多提两次 / 关系紧张时不发）。
 **送达通道**：webhook（ntfy / Bark / 飞书 / 钉钉 / 企业微信 / 自建）和 macOS 桌面通知，
 默认全关；送达 ≠ 角色说了，也不改 `status`。详见 [docs/proactive.md](docs/proactive.md)。
-
-到点的未闭合事件会变成一条「导演指令」，由角色自己开口；默认带五个打扰规则
-（静默时段 / 冷却 / 用户正在聊天 / 单条最多提两次 / 关系紧张时不发）。详见
-[docs/proactive.md](docs/proactive.md)。
 
 ## 关系 / 情绪状态层
 
@@ -193,7 +186,13 @@ DuRecDial（中文，CC BY-NC-SA 4.0）已经接进转换器：分层抽样 + �
 | `PROXY_API_KEY` | 空 | 留空不校验；设了则 ST 里必须填同一个值 |
 | `LOG_ENABLED` / `LOG_DIR` | `true` / `logs` | 轨迹日志开关与目录（相对项目根目录） |
 | `LOG_PROMPTS` | `true` | `false` 时只记统计，不记完整 prompt（隐私开关） |
-| `DIRECTOR_ENABLED` | `false` | 打开后启用 `st_director/director.py` 的钩子（目前是空实现） |
+| `DIRECTOR_ENABLED` | `false` | 显式启用 `st_director/director.py` 钩子（意图 / 工具路由 / 记忆注入 / 输出审核也有各自独立开关） |
+| `INJECT_POSITION` | `tail_system` | system 提示注入位置：`tail_system` / `before_last_user` / `merge_first_system` |
+| `MEMORY_SCOPE_BY_CHARACTER` | `false` | 多角色隔离：按角色卡 system 提示哈希（或 `X-St-Director-Character` 头）隔离戏内事实、事件、待办与关系状态 |
+| `MEMORY_PROMOTE_THRESHOLD` | `2` | 具象瞬时消费行为（「今天在看柯南」）重复提及达此次数后自动晋升为 `user_preference`（`<=0` 关闭） |
+| `EMBEDDING_QUERY_TIMEOUT_S` | `3` | 热路径查询向量短超时（秒），超时快速降级纯字面 |
+| `STREAM_REVIEW_BUFFER_CHARS` | `0` | 流式首段短缓冲字数（`>0` 时可在发给客户端前拦截首段硬出戏并无缝重试） |
+| `STREAM_SAFETY_APPEND` | `true` | 流式回复遗漏危机关怀（`safety_gap`）时在 `[DONE]` 前自动补发关怀提示 |
 
 模型名解析优先级：`MODEL_MAP` 命中 → `UPSTREAM_MODEL` → 原样透传。
 
@@ -213,7 +212,7 @@ DuRecDial（中文，CC BY-NC-SA 4.0）已经接进转换器：分层抽样 + �
 ```
 st_director/server.py     HTTP 服务、路由、CORS、SSE 透传与拼装
 st_director/upstream.py   转发到真实模型服务、模型名映射
-st_director/director.py   Director 钩子（before_request / after_response），当前为空
+st_director/director.py   Director 钩子（意图识别 / 工具路由 / 记忆与关系注入 / 输出侧审核与工具审计）
 st_director/diagnose.py   把上游错误和异常响应翻译成可操作的提示
 st_director/doctor.py     自检：上游、模型、上下文长度、思考模型、落盘、策略
 st_director/safety.py     安全边界：危机检测、年龄门槛、内容边界
@@ -238,7 +237,7 @@ docs/                     接入说明、日志 schema、整体架构
 | `st-director doctor` | 自检：上游通不通、模型在不在、上下文多大、是不是思考模型、策略是否偏弱 |
 | `st-director explain [turn_id]` | 解释一条轨迹记录：为什么不成功、该怎么处理 |
 | `st-director safety` / `safety test` | 查看安全策略 / 用内置样例自测检测器 |
-| `st-director memory extract/list/conflicts/stats` | 记忆抽取与查看 |
+| `st-director memory extract/list/conflicts/stats/vectors/feedback` | 记忆抽取、查看、补向量、用户反馈统计与负例导出 |
 
 ## 诊断与自检
 
@@ -344,10 +343,10 @@ python tools/preflight_st_shape.py --skip long_prompt_40k --json report.json
 - 只做 `/v1/models` 和 `/v1/chat/completions`。`/v1/embeddings`、`/v1/completions`（旧式补全）还没接，
   所以 ST 的 Data Bank 向量化暂时仍要指向别的接口。
 - 不接受 chunked 的请求体（浏览器 `fetch` 不会这样发；真遇到会返回 411）。
-- 没有会话级状态：ST 每次都发全量历史，代理不区分"新会话"和"老会话"，
-  `conv_fingerprint` 只是用开头两条消息做的启发式归组。
-- 用户反馈信号（swipe / 编辑 / 删除）已经由 ST 扩展采集到 `logs/feedback-*.jsonl`，
-  但**还没有指标消费它们**；而且真实反馈目前只有个位数条。
+- 多角色隔离已通过 `scope` 支持（显式 `X-St-Director-Character` 请求头或 `MEMORY_SCOPE_BY_CHARACTER=true`），
+  但默认仍为单库全局视图以兼容既有配置。
+- 用户反馈信号（swipe / 编辑 / 删除 + 面板否认/裁决）已支持通过 `st-director memory feedback`
+  与 `GET /memory/feedback-stats` 汇总，并可用 `--export` 导出为真实评估负例草案；但线上真实反馈样本仍偏少。
 - 混合召回已接上（bge-m3）：召回 0.81 → 0.905，噪声 1 → 2，注入只多 4 个字符。
   **存量记忆要先补向量**（`python -m st_director memory vectors`），否则对老数据等于没开。
   但**向量的区分度有限**——「用户说面试很紧张」和「用户说和老板吵架了」的余弦只差 0.027，
@@ -357,7 +356,8 @@ python tools/preflight_st_shape.py --skip long_prompt_40k --json report.json
   「作为一个AI」「系统提示」这类明确说法，抓不住隐喻、反话和更隐晦的出戏。
 - 安全闭环检查能发现「模型没接住用户的轻生表达」，但**接住**的判定靠关键词，
   判定边界偏保守（宁可多报也不漏报）。
-- 输出侧重试**只对非流式有效**——ST 默认流式，字节已经发给客户端了收不回来。
+- 流式路径下默认零延迟透传（仅事后标记）；若需拦截首段硬出戏并自动重试，可设置 `STREAM_REVIEW_BUFFER_CHARS=80`
+  配合 `OUTPUT_RETRY_ENABLED=true`；危机关怀漏接（`safety_gap`）已默认通过 `STREAM_SAFETY_APPEND=true` 在流尾补发提示。
   上线前请核对危机话术里的热线号码（可用 `SAFETY_CRISIS_RESPONSE` 覆盖）。
 - **意图的模型兜底在 1.7B 上是负收益，所以默认关闭**：规则层 38/40（95.0%），
   加兜底后 **37/40（92.5%）**——补对 1 条、**补坏 2 条**

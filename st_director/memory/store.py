@@ -149,6 +149,23 @@ CREATE TABLE IF NOT EXISTS processed_turns (
     raw_output   TEXT,
     attempts     INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS interest_candidates (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject       TEXT NOT NULL,
+    predicate     TEXT NOT NULL,
+    object        TEXT NOT NULL,
+    statement     TEXT NOT NULL,
+    mentions      INTEGER NOT NULL DEFAULT 1,
+    first_turn_id TEXT NOT NULL,
+    last_turn_id  TEXT NOT NULL,
+    last_ts       TEXT NOT NULL,
+    promoted      INTEGER NOT NULL DEFAULT 0,
+    scope         TEXT NOT NULL DEFAULT 'default',
+    created_at    TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_interest_cand_key
+    ON interest_candidates (subject, predicate, object, scope);
 """
 
 
@@ -429,6 +446,89 @@ class MemoryStore:
             added += 1
         self.conn.commit()
         return added
+
+    def record_interest_candidate(
+        self,
+        turn_id: str,
+        turn_ts: str,
+        *,
+        subject: str,
+        predicate: str,
+        obj: str,
+        statement: str,
+        threshold: int = 2,
+        scope: str = DEFAULT_SCOPE,
+    ) -> dict:
+        """记录一条瞬时消费行为候选；重复提及达到 threshold 次后自动晋升为 user_preference。"""
+        subject = normalize(subject)
+        predicate = normalize(predicate)
+        obj = normalize(obj)
+        statement = normalize(statement) or f"{subject}{predicate}{obj}"
+        scope_val = normalize_scope(scope)
+        if not (subject and predicate and obj) or threshold <= 0:
+            return {"mentions": 0, "promoted": False, "added": 0}
+
+        existing = self.conn.execute(
+            "SELECT id, mentions, last_turn_id, promoted FROM interest_candidates "
+            "WHERE subject=? AND predicate=? AND object=? AND scope=?",
+            (subject, predicate, obj, scope_val),
+        ).fetchone()
+        if existing is None:
+            mentions = 1
+            promoted = 0
+            cursor = self.conn.execute(
+                """INSERT INTO interest_candidates
+                   (subject, predicate, object, statement, mentions, first_turn_id, last_turn_id, last_ts, promoted, scope, created_at)
+                   VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, ?, ?)""",
+                (subject, predicate, obj, statement, turn_id, turn_id, turn_ts, scope_val, now_iso()),
+            )
+            cand_id = int(cursor.lastrowid)
+        else:
+            cand_id = int(existing["id"])
+            promoted = int(existing["promoted"])
+            if existing["last_turn_id"] == turn_id:
+                mentions = int(existing["mentions"])
+            else:
+                mentions = int(existing["mentions"]) + 1
+                self.conn.execute(
+                    "UPDATE interest_candidates SET mentions=?, last_turn_id=?, last_ts=?, statement=? WHERE id=?",
+                    (mentions, turn_id, turn_ts, statement, cand_id),
+                )
+
+        added = 0
+        just_promoted = False
+        if not promoted and mentions >= threshold:
+            res = self.add_facts(
+                turn_id,
+                turn_ts,
+                [
+                    {
+                        "kind": "user_preference",
+                        "subject": subject,
+                        "predicate": predicate,
+                        "object": obj,
+                        "statement": statement,
+                        "confidence": 0.75,
+                    }
+                ],
+                scope=scope_val,
+            )
+            added = res.added
+            self.conn.execute("UPDATE interest_candidates SET promoted=1 WHERE id=?", (cand_id,))
+            just_promoted = True
+
+        self.conn.commit()
+        return {"mentions": mentions, "promoted": just_promoted, "added": added}
+
+    def list_interest_candidates(self, limit: int = 50, *, promoted: bool | None = None) -> list[dict]:
+        sql = "SELECT * FROM interest_candidates"
+        params: list = []
+        if promoted is not None:
+            sql += " WHERE promoted = ?"
+            params.append(1 if promoted else 0)
+        sql += " ORDER BY mentions DESC, id DESC LIMIT ?"
+        params.append(limit)
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
     # ---------- 关系 / 情绪状态 ----------
 
