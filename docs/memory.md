@@ -79,18 +79,51 @@ MEMORY_REASONING_EFFORT=none
 |---|---|
 | `MEMORY_INJECT` | `true` |
 | `MEMORY_INJECT_MAX_CHARS` | `600` |
-| `MEMORY_CORE_FACTS` | `3` |
+| `MEMORY_PROFILE_FACTS` | `5` |
+| `MEMORY_CORE_FACTS` | `5` |
 | `MEMORY_TOP_K` | `5` |
-| `MEMORY_OPEN_LOOPS` | `3` |
+| `MEMORY_OPEN_LOOPS` | `5` |
 | `MEMORY_HALF_LIFE_DAYS` | `30` |
-| `MEMORY_MIN_SCORE` | `0.15` |
+| `MEMORY_MIN_SCORE` | `0.35` |
+| `MEMORY_WEIGHTS` | `0.7,0.2,0.1` |
+
+### RAG 进阶与 System-1 二阶段重排
+
+在默认混合召回（字面 IDF 二元组 + `bge-m3` 向量）之上，提供四项默认关闭、按需开启的进阶能力（均在 `st_director/memory/retrieve.py` 与 `st_director/rerank.py`）：
+
+- **Adaptive RAG（`MEMORY_ADAPTIVE_RAG=true`）**：对纯寒暄短句（如「你好呀」「早安」）跳过查询向量计算、事件召回与重排，只保留核心档案和活跃未闭合事件，省延迟且降噪。
+- **指代补全（`MEMORY_CONTEXTUAL_QUERY=true`）**：当本轮消息包含代词或追问（「它」「那件事」「后来呢」）时，仅拼接前 1–2 轮**用户**消息辅助检索（不看助手回复，防幻觉回流）。
+- **1-Hop 实体图扩展（`MEMORY_GRAPH_EXPAND=true`，`MEMORY_GRAPH_BOOST=0.25`）**：纯 SQLite 三元组 1 跳邻接扩展，仅从高相关种子实体（`relevance >= 0.15` 或原句显式提及）出发扩散，避免把无关近期事实拉进来。
+- **二阶段重排（`RERANK_ENABLED=true`）**：对第一阶段混合召回的 Top-N（默认 15）候选做精排，兼容 `cohere`/`http`（vLLM/TEI/Jina/SiliconFlow `/v1/rerank`）、`ollama`（`/api/rerank`）与 `jev`（System-1 `Score`/`Choice` 原语），自带 64 条 LRU 缓存与 `2.5s` 短超时，不可用时静默退回第一阶段召回。
+
+### 待办（`open_loops`）自动闭合与 vLLM 400 独立降级
+
+- **自动闭合（`MEMORY_AUTO_CLOSE_LOOPS=true`）**：`extract_turn` 会对早于当前轮的同 `scope` 活跃待办执行确定性闭合检测（`detect_closed_loops`），区分完成（`done`）与取消（`dropped`），严防问句、假设愿望、将来计划、否定句与同轮误关；闭合为 `done` 时自动把 `loops_closed` 传给关系层提升 `trust`。
+- **结构化上游独立降级（`upstream.open_structured_upstream`）**：解决 vLLM 0.11 + Qwen3 拒收 `reasoning_effort="none"` 返回 400 时旧逻辑一次性丢弃 `response_format` 导致重新进入 `<think>` 烧光 token 的问题。只在 `400`/`422` 时按字段逐步独立降级（`reasoning_effort="none"` → 自动切换 `chat_template_kwargs={"enable_thinking": False}` 且**保留** `response_format`）；vLLM 用户也可直接设 `MEMORY_DISABLE_THINKING=true` 首轮生效。
+
+### 后台离线记忆整理 ReAct Agent
+
+解决单轮抽取无法处理的长期退化（语义近重复事实、后续事件已完成但未闭合的待办、超期滞留待办、可凭时间演进裁决的冲突与多事件偏好提炼），完全离线运行，**零热路径延迟、零角色出戏风险**：
+
+```bash
+python -m st_director memory consolidate --rule-only --dry-run   # 零模型预演（不改库）
+python -m st_director memory consolidate --dry-run               # 规则预整理 + ReAct 预演
+python -m st_director memory consolidate                         # 正式执行整理
+```
+
+- **三种模式**：`rule`（零模型确定性整理）、`react`（纯有界 ReAct 循环）、`hybrid`（默认：先跑规则预整理，若已健康则直接跳过 LLM）。
+- **安全与可逆护栏**：硬限制 `MEMORY_CONSOLIDATE_MAX_STEPS=8` 与 `MEMORY_CONSOLIDATE_MAX_ACTIONS=10`；绝不物理删行（只做带 provenance 备注的 `retract` / `close` / `adjudicate`）；禁止跨 `kind` 合并；`promote_fact` 强制校验真实存在的 `evidence_episode_ids` 且取值必须在引用事件摘要中有痕迹；防连续重复调用死循环。
+- **面板集成**：ST 扩展顶部「记忆健康与离线整理」区块已接入 `GET /memory/health` 健康徽标与 `POST /memory/consolidate` 预演检查 / 一键整理按钮。
 
 ### 记忆面板接口
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
 | GET | `/memory/stats` | 统计 |
+| GET | `/memory/health` | 零模型健康度盘点（重复事实对 / 已完成或超期待办 / 未决冲突） |
+| POST | `/memory/consolidate` | 触发离线记忆整理（默认 `mode="rule"`, `dry_run=true` 防误触） |
 | GET | `/memory/facts?kind=&limit=&include_retracted=` | 事实列表 |
+| POST | `/memory/facts` | 手动写入事实（ST 扩展 `st_remember` 工具走这里） |
 | POST | `/memory/facts/<id>/retract` | 用户否认，之后不再注入 |
 | POST | `/memory/facts/<id>/edit` | 用户改写（不动 provenance） |
 | GET | `/memory/open-loops?status=open` | 待跟进的事 |
@@ -98,6 +131,9 @@ MEMORY_REASONING_EFFORT=none
 | GET | `/memory/conflicts` | 待裁决冲突（带两边事实的完整信息） |
 | POST | `/memory/conflicts/<id>/resolve` | 人工裁决：`trust_a` / `trust_b` / `keep_both` / `drop_both` |
 | POST | `/memory/conflicts/<id>/reopen` | 把已裁决的冲突放回待处理 |
+| GET | `/memory/feedback-stats` | 汇总用户反馈统计（swipe / edit / delete / 面板否认） |
+| GET | `/memory/intents` | 最近轮次的意图判定记录 |
+| GET | `/memory/flagged` | 输出侧审核标记过的回复记录 |
 | POST | `/feedback` | 上报 swipe / 编辑 / 删除 |
 
 接口走同一套 CORS 和 `PROXY_API_KEY` 鉴权。ST 扩展见仓库的 `st-extension/`。
@@ -247,7 +283,7 @@ curl -X POST http://127.0.0.1:8787/memory/conflicts/1/resolve \
   `user_preference`（D 变体下 4 轮只抽到 1 条事实）。抽取器建议换成更强的模型，
   用 `MEMORY_MODEL` 单独指定。
 - **只看最后一轮**：跨轮的指代（"它""那件事"）可能抽错。
-- **不做去重合并**：完全相同的事实会跳过（`duplicates` 计数），但语义相近的不会合并。
+- **跨轮语义去重依赖离线整理**：单轮写入只跳过完全相同的四元组；语义相近事实的合并与超期待办清理需通过 `st-director memory consolidate` 或扩展面板「一键整理」触发。
 - **不注入**：记忆还没有被用起来，Phase 1 的价值是"数据先攒起来"。
 
 ## 下一步
