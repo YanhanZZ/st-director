@@ -202,5 +202,141 @@ class RenderTest(unittest.TestCase):
         self.assertLessEqual(len(text), 260)  # 允许最后一行略微超出，但整体被砍过
 
 
+class AdvancedRagTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = MemoryStore(Path(self.tmp.name) / "memory.sqlite3")
+        self.addCleanup(self.store.close)
+
+    def test_adaptive_rag_skips_episodes_on_greeting_but_keeps_core_and_loops(self):
+        from st_director.memory.retrieve import should_skip_retrieval
+
+        self.assertTrue(should_skip_retrieval("你好呀", intent="闲聊"))
+        self.assertTrue(should_skip_retrieval("晚安"))
+        self.assertFalse(should_skip_retrieval("周五面试准备得怎么样了？", intent="提问"))
+
+        self.store.add_facts(
+            "t1", ts(1),
+            [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "confidence": 0.9}],
+        )
+        self.store.add_open_loops("t1", ts(1), [{"subject": "用户", "intent": "周五面试"}])
+        self.store.add_episodes("t1", ts(1), [{"summary": "用户说今天加班很累", "valence": -0.8}])
+
+        rerank_called = []
+        sel = select(
+            self.store,
+            "你好呀",
+            now=NOW,
+            min_score=0.0,
+            adaptive_rag=True,
+            intent="闲聊",
+            rerank_fn=lambda q, docs: rerank_called.append(docs) or {},
+        )
+        self.assertTrue(sel.adaptive_skipped)
+        self.assertEqual(rerank_called, [])
+        self.assertEqual(len(sel.core), 1)
+        self.assertEqual(len(sel.open_loops), 1)
+        self.assertEqual(sel.episodes, [])
+
+    def test_contextualize_query_resolves_anaphora_without_reading_assistant(self):
+        from st_director.memory.retrieve import contextualize_query
+
+        messages = [
+            {"role": "user", "content": "我养了一只叫豆豆的橘猫"},
+            {"role": "assistant", "content": "你住在小巷子里吧"},  # 助手编造，绝不能进入检索查询
+            {"role": "user", "content": "它今天精神好点了吗"},
+        ]
+        expanded = contextualize_query(messages)
+        self.assertIn("豆豆", expanded)
+        self.assertNotIn("小巷子", expanded)
+
+        # 独立完整句不强行拼接旧话题，避免跑偏
+        standalone = contextualize_query(
+            [
+                {"role": "user", "content": "我养了一只叫豆豆的橘猫"},
+                {"role": "user", "content": "今天晚上打算去吃日式拉面和抹茶冰淇淋"},
+            ]
+        )
+        self.assertNotIn("豆豆", standalone)
+
+    def test_graph_expand_pulls_one_hop_entity_neighbors(self):
+        self.store.add_facts(
+            "t1",
+            ts(10),
+            [
+                {"kind": "user_fact", "subject": "用户", "predicate": "宠物", "object": "豆豆", "statement": "用户的宠物叫豆豆", "confidence": 0.9},
+                {"kind": "world_fact", "subject": "豆豆", "predicate": "品种", "object": "橘猫", "statement": "豆豆是一只橘猫", "confidence": 0.9},
+                {"kind": "world_fact", "subject": "橘猫", "predicate": "食性", "object": "爱吃冻干", "statement": "橘猫爱吃冻干", "confidence": 0.9},
+                {"kind": "world_fact", "subject": "无关实体", "predicate": "颜色", "object": "蓝色", "statement": "无关实体是蓝色", "confidence": 0.9},
+            ],
+        )
+        self.store.add_episodes(
+            "t2",
+            ts(5),
+            [{"summary": "带豆豆去宠物医院做体检", "actors": ["用户", "豆豆"], "valence": -0.2}],
+        )
+        sel = select(
+            self.store,
+            "豆豆最近还好吗",
+            now=NOW,
+            core_facts=0,
+            profile_facts=0,
+            min_score=0.35,
+            weights=(0.7, 0.2, 0.1),
+            graph_expand=True,
+            graph_boost=0.30,
+        )
+        texts = [p.text for p in sel.relevant] + [p.text for p in sel.episodes]
+        self.assertGreater(sel.graph_hits, 0)
+        self.assertTrue(any("爱吃冻干" in t for t in texts), texts)
+        self.assertTrue(any("宠物医院" in t for t in texts), texts)
+        self.assertFalse(any("无关实体" in t for t in texts), texts)
+
+    def test_two_stage_rerank_promotes_relevant_and_filters_noise(self):
+        self.store.add_episodes(
+            "t1",
+            ts(1),
+            [
+                {"summary": "用户说面试很紧张", "valence": -0.5},
+                {"summary": "用户说和老板吵架了", "valence": -0.5},
+            ],
+        )
+
+        def fake_rerank(query, docs):
+            return {idx: (0.95 if "老板" in doc else 0.05) for idx, doc in enumerate(docs)}
+
+        sel = select(
+            self.store,
+            "我工作上出了点问题",
+            now=NOW,
+            core_facts=0,
+            min_score=0.35,
+            rerank_fn=fake_rerank,
+            rerank_weight=0.7,
+            rerank_min_score=0.3,
+        )
+        self.assertTrue(sel.reranked)
+        self.assertEqual([p.text for p in sel.episodes], ["用户说和老板吵架了"])
+        self.assertAlmostEqual(sel.episodes[0].parts["rerank"], 0.95)
+
+    def test_rerank_failure_degrades_to_stage1(self):
+        self.store.add_episodes("t1", ts(1), [{"summary": "用户说面试很紧张", "valence": -0.5}])
+
+        def broken_rerank(query, docs):
+            raise RuntimeError("reranker down")
+
+        sel = select(
+            self.store,
+            "面试",
+            now=NOW,
+            core_facts=0,
+            min_score=0.1,
+            rerank_fn=broken_rerank,
+        )
+        self.assertFalse(sel.reranked)
+        self.assertEqual([p.text for p in sel.episodes], ["用户说面试很紧张"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
