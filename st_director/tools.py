@@ -120,18 +120,59 @@ def route_tools(tools: list[dict] | None, intent: str | None) -> ToolRoute:
     return route
 
 
+def _strip_marker(tool: dict) -> dict:
+    """转发给上游前剥离代理内部标记，避免严格 JSON Schema 校验的上游报 400。"""
+    func = tool.get("function")
+    if not isinstance(func, dict):
+        return tool
+    params = func.get("parameters")
+    if not isinstance(params, dict) or ALWAYS_MARKER not in params:
+        return tool
+    clean_params = {k: v for k, v in params.items() if k != ALWAYS_MARKER}
+    return {**tool, "function": {**func, "parameters": clean_params}}
+
+
+def _has_marker(tools: list[dict] | None) -> bool:
+    for tool in tools or []:
+        params = (tool.get("function") or {}).get("parameters") if isinstance(tool, dict) else None
+        if isinstance(params, dict) and ALWAYS_MARKER in params:
+            return True
+    return False
+
+
+def sanitize_tools_for_upstream(body: dict) -> dict:
+    """转发给上游前剥离代理内部标记（x_st_director_always），避免严格 JSON Schema 校验报 400。
+
+    不原地修改调用方传入的 dict；如果没有携带该标记则直接返回原对象。
+    """
+    tools = body.get("tools")
+    if not isinstance(tools, list) or not _has_marker(tools):
+        return body
+    return {**body, "tools": [_strip_marker(tool) for tool in tools]}
+
+
 def apply_route(body: dict, route: ToolRoute) -> dict:
     """把路由结果写回请求体。
 
     - 全开且没被过滤过 -> 不动（避免无谓的 diff）
-    - 全被过滤 -> 删掉 tools 和 tool_choice，否则上游会因为
-      「有 tool_choice 但没有 tools」报错
+    - 若 `tool_choice` 显式指向已被过滤掉的工具名，同步移除 `tool_choice` 防止上游 400
+    - 全被过滤 -> 删掉 tools 和 tool_choice，否则上游会因为「有 tool_choice 但没有 tools」报错
     """
     if not route.filtered:
         return body
     result = {**body}
     if route.kept:
         result["tools"] = route.kept
+        tool_choice = result.get("tool_choice")
+        if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+            chosen_name = (tool_choice.get("function") or {}).get("name")
+            kept_names = {
+                (tool.get("function") or {}).get("name")
+                for tool in route.kept
+                if isinstance(tool, dict)
+            }
+            if chosen_name and chosen_name not in kept_names:
+                result.pop("tool_choice", None)
     else:
         result.pop("tools", None)
         result.pop("tool_choice", None)

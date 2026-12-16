@@ -240,6 +240,7 @@ def select(
     profile_facts: int = 5,
     vector_scores: dict[tuple[str, int], float] | None = None,
     embedding_weight: float = 0.5,
+    scope: str = "",
 ) -> Selection:
     """按四个信号挑记忆。weights = (语义相关, 时间衰减, 情感显著度)。
 
@@ -281,14 +282,14 @@ def select(
     w_rel, w_rec, w_sal = weights
     selection = Selection()
 
-    loops = store.list_open_loops("open", limit=open_loops)
+    loops = store.list_open_loops("open", limit=open_loops, scope=scope)
     selection.open_loops = [
         Pick("open_loop", row["id"], row["intent"], 1.0, row["turn_ts"], {"boost": "open_loop"}, row["due"])
         for row in loops
     ]
 
-    facts = store.list_facts(limit=500, include_retracted=False)
-    episodes = store.list_episodes(limit=500)
+    facts = store.list_facts(limit=500, include_retracted=False, scope=scope)
+    episodes = store.list_episodes(limit=500, scope=scope)
     idf = build_idf([row["statement"] for row in facts] + [row["summary"] for row in episodes])
 
     def _relevance(key: tuple[str, int], lexical: float) -> float:
@@ -467,7 +468,8 @@ def vector_scores_for(
             # 记忆还没向量化——检索路径不负责算记忆向量（那是入库时的事）
             return {}
 
-        query_vector = embed_texts(config, [query], model=name)[0]
+        query_timeout = getattr(config, "embedding_query_timeout_s", None)
+        query_vector = embed_texts(config, [query], model=name, timeout=query_timeout)[0]
         dim = len(query_vector)
         out: dict[tuple[str, int], float] = {}
         for key, vector in stored.items():

@@ -202,18 +202,23 @@ def evaluate(config: Config, messages: list) -> Decision:
     return Decision(action=action, category=category, matched=matched, level=level)
 
 
-def apply_to_messages(messages: list, decision: Decision) -> list:
-    """在请求末尾追加边界指令和关怀指令。
+def apply_to_messages(
+    messages: list, decision: Decision, *, position: str = "tail_system"
+) -> list:
+    """按注入位置策略追加边界指令和关怀指令。
 
-    放最后是为了让它压过前面角色卡和预设里的指令；OpenAI 兼容接口允许 system 出现在任意位置。
+    默认放末尾以压过前面角色卡和预设里的指令；若上游只允许首位 system 或要求
+    消息以 user 结尾，可通过 `INJECT_POSITION` 切为 `merge_first_system` 或 `before_last_user`。
     """
-    result = [dict(m) if isinstance(m, dict) else m for m in messages]
+    from .director import inject_system_messages
+
+    extra: list[str] = []
     boundary = BOUNDARIES.get(decision.level)
     if boundary:
-        result.append({"role": "system", "content": boundary})
+        extra.append(boundary)
     if decision.action == "inject" and decision.category:
-        result.append({"role": "system", "content": CARE_INSTRUCTIONS[decision.category]})
-    return result
+        extra.append(CARE_INSTRUCTIONS[decision.category])
+    return inject_system_messages(messages, extra, position=position)
 
 
 def crisis_response(config: Config) -> str:

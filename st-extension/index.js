@@ -45,6 +45,8 @@ async function api(path, options = {}) {
     const cfg = settings();
     const headers = { 'Content-Type': 'application/json' };
     if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+    const charName = (getContext().name2 || '').trim();
+    if (charName) headers['X-St-Director-Character'] = encodeURIComponent(charName);
     let response;
     try {
         response = await fetch(`${cfg.proxyUrl.replace(/\/+$/, '')}${path}`, { ...options, headers });

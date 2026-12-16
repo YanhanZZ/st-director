@@ -380,6 +380,58 @@ class SilenceIsNotSuccessTest(unittest.TestCase):
                 self.assertEqual(second.status, "extracted")
                 self.assertEqual(len(calls), 1)
 
+    def test_vector_cache_invalidates_on_edit_and_uses_query_timeout(self):
+        """向量缓存命中时复用反序列化结果；编辑事实会失效旧向量；热路径用短超时。"""
+        import dataclasses
+        import tempfile
+        from unittest import mock
+
+        from st_director import embedding as emb_mod
+        from st_director.config import load_config
+        from st_director.memory.retrieve import vector_scores_for
+        from st_director.memory.store import MemoryStore
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "m.db"
+
+        with MemoryStore(db) as store:
+            store.add_facts(
+                "t1",
+                "2026-12-01T00:00:00Z",
+                [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+            )
+            fact_id = store.list_facts(limit=10)[0]["id"]
+            emb_mod.save_vector(store, "fact", fact_id, "bge-m3", [1.0, 0.0], "2026-12-01T00:00:00Z")
+            store.conn.commit()
+
+            first = emb_mod.load_vectors(store, "bge-m3")
+            self.assertIn(("fact", fact_id), first)
+
+            # 热路径检索使用 embedding_query_timeout_s 而非批量 60s 超时
+            seen_timeouts: list[float | None] = []
+
+            def fake_embed(config, texts, *, model=None, timeout=None):
+                seen_timeouts.append(timeout)
+                return [[1.0, 0.0] for _ in texts]
+
+            cfg = dataclasses.replace(
+                load_config(),
+                memory_db=db,
+                embedding_enabled=True,
+                embedding_model="bge-m3",
+                embedding_query_timeout_s=2.5,
+            )
+            with mock.patch.object(emb_mod, "embed_texts", side_effect=fake_embed):
+                scores = vector_scores_for(store, "工作", cfg)
+            self.assertEqual(seen_timeouts, [2.5])
+            self.assertIn(("fact", fact_id), scores)
+
+            # 用户改写事实时，旧向量自动失效，缓存同步更新
+            self.assertTrue(store.edit_fact(fact_id, {"statement": "用户现在是游戏原画师"}))
+            after_edit = emb_mod.load_vectors(store, "bge-m3")
+            self.assertNotIn(("fact", fact_id), after_edit)
+
 
 class FixtureTest(unittest.TestCase):
     def test_fixture_is_valid(self):

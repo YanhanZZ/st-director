@@ -997,5 +997,84 @@ class FeedbackLookupTest(unittest.TestCase):
             self.assertEqual(found["turn_id"], "newer")
 
 
+class StoreOptimizationAndScopeTest(unittest.TestCase):
+    def test_wal_enabled_and_schema_initialized_once_per_file(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "memory.sqlite3"
+            with MemoryStore(db) as first:
+                mode = first.conn.execute("PRAGMA journal_mode").fetchone()[0]
+                self.assertEqual(str(mode).lower(), "wal")
+            # 同一个库再次打开应命中进程内已初始化标记，不再重复执行 _init_schema
+            with mock.patch.object(MemoryStore, "_init_schema", side_effect=AssertionError("不应重复建表迁移")):
+                with MemoryStore(db) as second:
+                    self.assertEqual(second.stats()["facts"], 0)
+
+    def test_multi_character_scope_isolation(self):
+        """不同角色隔离戏内设定/事件/待办/关系状态，同时共享真实世界用户档案。"""
+        from st_director.director import resolve_scope
+        from st_director.memory import relationship as rel
+        from st_director.memory.retrieve import select
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with MemoryStore(Path(tmp) / "memory.sqlite3") as store:
+                # 共享真实用户事实
+                store.add_facts(
+                    "t1", "2026-12-01T10:00:00Z",
+                    [{"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师"}],
+                    scope="林夏",
+                )
+                # 角色 A / B 各自的戏内设定（同 predicate 不同取值不应跨角色冲突）
+                res_a = store.add_facts(
+                    "t2", "2026-12-01T10:01:00Z",
+                    [{"kind": "in_fiction", "subject": "用户", "predicate": "身份", "object": "咖啡馆常客", "statement": "用户是咖啡馆常客"}],
+                    scope="林夏",
+                )
+                res_b = store.add_facts(
+                    "t3", "2026-12-01T10:02:00Z",
+                    [{"kind": "in_fiction", "subject": "用户", "predicate": "身份", "object": "王国骑士", "statement": "用户是王国骑士"}],
+                    scope="骑士团长",
+                )
+                self.assertEqual(res_a.conflicts, 0)
+                self.assertEqual(res_b.conflicts, 0)
+
+                store.add_episodes("t2", "2026-12-01T10:01:00Z", [{"summary": "一起喝手冲咖啡", "actors": ["用户"], "valence": 0.5}], scope="林夏")
+                store.add_episodes("t3", "2026-12-01T10:02:00Z", [{"summary": "一起出征讨伐巨龙", "actors": ["用户"], "valence": 0.5}], scope="骑士团长")
+                store.add_open_loops("t2", "2026-12-01T10:01:00Z", [{"subject": "用户", "intent": "周末去咖啡馆", "due": "2026-12-12"}], scope="林夏")
+                store.add_open_loops("t3", "2026-12-01T10:02:00Z", [{"subject": "用户", "intent": "明天演武场比试", "due": "2026-12-12"}], scope="骑士团长")
+
+                # 角色 A 关系刷高，角色 B 仍应停留在初识
+                rel.update_from_turn(
+                    store,
+                    {"turn_id": "t2", "ts_start": "2026-12-01T10:01:00Z", "request": {"messages": [{"role": "user", "content": "谢谢你，你真好，抱抱"}]}, "response": {"content": "…"}, "client": {"scope": "林夏"}},
+                )
+                self.assertEqual(store.get_relationship("林夏")["turns"], 1)
+                self.assertEqual(store.get_relationship("骑士团长")["turns"], 0)
+                self.assertEqual(store.get_relationship("骑士团长")["stage"], "初识")
+
+                # 检索角色 B：应包含共享的「插画师」与角色 B 自己的戏内设定/待办/事件，但不包含角色 A 的内容
+                sel_b = select(store, "骑士 巨龙", min_score=0.0, scope="骑士团长")
+                texts_b = " ".join(p.text for p in sel_b.everything())
+                self.assertIn("插画师", texts_b)
+                self.assertIn("王国骑士", texts_b)
+                self.assertIn("演武场比试", texts_b)
+                self.assertNotIn("咖啡馆常客", texts_b)
+                self.assertNotIn("周末去咖啡馆", texts_b)
+                self.assertNotIn("手冲咖啡", texts_b)
+
+            # resolve_scope 优先级：显式 header > persona 哈希（开启开关时） > default
+            cfg_on = SimpleNamespace(memory_scope_by_character=True)
+            cfg_off = SimpleNamespace(memory_scope_by_character=False)
+            body_a = {"messages": [{"role": "system", "content": "你是林夏"}, {"role": "user", "content": "你好"}]}
+            body_b = {"messages": [{"role": "system", "content": "你是骑士团长"}, {"role": "user", "content": "你好"}]}
+            self.assertEqual(resolve_scope(body_a, cfg_off, "林夏"), "林夏")
+            self.assertEqual(resolve_scope(body_a, cfg_off), "default")
+            scope_a = resolve_scope(body_a, cfg_on)
+            scope_b = resolve_scope(body_b, cfg_on)
+            self.assertTrue(scope_a.startswith("persona:"))
+            self.assertNotEqual(scope_a, scope_b)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

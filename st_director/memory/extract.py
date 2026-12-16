@@ -470,9 +470,10 @@ def extract_turn(
             turn_id, "dry_run", facts, episodes, loops, warnings=warnings, record=record
         )
 
-    added = store.add_facts(turn_id, turn_ts, facts)
-    episodes_added = store.add_episodes(turn_id, turn_ts, episodes)
-    loops_added = store.add_open_loops(turn_id, turn_ts, loops) if loops else 0
+    scope = str((record.get("client") or {}).get("scope") or "default")
+    added = store.add_facts(turn_id, turn_ts, facts, scope=scope)
+    episodes_added = store.add_episodes(turn_id, turn_ts, episodes, scope=scope)
+    loops_added = store.add_open_loops(turn_id, turn_ts, loops, scope=scope) if loops else 0
 
     # 向量化：写库之后立刻算，把向量一起存下来。
     # 放在这里是因为这是**唯一**会批量产生新记忆的地方——一次调用算几十条，
@@ -518,7 +519,9 @@ def extract_turn(
         try:
             from .relationship import update_from_turn
 
-            relationship = update_from_turn(store, record, facts=facts, episodes=episodes)
+            relationship = update_from_turn(
+                store, record, facts=facts, episodes=episodes, scope=scope
+            )
         except Exception as err:  # 状态更新失败不能影响记忆写入
             warnings.append(f"关系状态更新失败：{type(err).__name__}: {err}")
     store.mark_processed(

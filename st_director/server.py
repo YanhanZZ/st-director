@@ -15,7 +15,7 @@ import time
 import urllib.error
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import diagnose, director, safety
 from .config import Config
@@ -344,6 +344,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- 记忆面板 / 反馈接口 ----------
 
+    def _header_scope(self) -> str:
+        raw = (
+            self.headers.get("X-St-Director-Character")
+            or self.headers.get("X-St-Director-Scope")
+            or ""
+        )
+        return unquote(raw).strip()
+
     def _handle_memory_get(self, path: str, query: dict) -> None:
         def first(key: str, default: str = "") -> str:
             values = query.get(key)
@@ -353,19 +361,27 @@ class Handler(BaseHTTPRequestHandler):
             limit = int(first("limit", "100"))
         except ValueError:
             limit = 100
+        scope = first("scope", "") or self._header_scope()
         with MemoryStore(self.config.memory_db) as store:
             if path == "/memory/facts":
                 include_retracted = first("include_retracted", "1") != "0"
                 self._send_json(
                     200,
-                    {"facts": store.list_facts(first("kind"), limit, include_retracted)},
+                    {"facts": store.list_facts(first("kind"), limit, include_retracted, scope=scope)},
                 )
             elif path == "/memory/open-loops":
-                self._send_json(200, {"open_loops": store.list_open_loops(first("status", "open"), limit)})
+                self._send_json(
+                    200,
+                    {"open_loops": store.list_open_loops(first("status", "open"), limit, scope=scope)},
+                )
             elif path == "/memory/conflicts":
                 self._send_json(200, {"conflicts": store.list_conflicts(True, limit)})
             elif path == "/memory/stats":
-                self._send_json(200, store.stats())
+                stats = store.stats()
+                if scope and scope != "*":
+                    stats["relationship"] = store.get_relationship(scope=scope)
+                    stats["scope"] = scope
+                self._send_json(200, stats)
             elif path == "/memory/intents":
                 from .intent import recent_intents
 
@@ -560,6 +576,7 @@ class Handler(BaseHTTPRequestHandler):
             confidence = float(body.get("confidence", 0.7))
         except (TypeError, ValueError):
             confidence = 0.7
+        scope = str(body.get("scope") or self._header_scope() or "default")
         result = store.add_facts(
             "tool:remember",
             now_iso(),
@@ -573,6 +590,7 @@ class Handler(BaseHTTPRequestHandler):
                     "confidence": min(1.0, max(0.0, confidence)),
                 }
             ],
+            scope=scope,
         )
         self._send_json(
             200,
@@ -630,6 +648,7 @@ class Handler(BaseHTTPRequestHandler):
 
         body = incoming
         notes: list = []
+        scope = director.resolve_scope(body, config, self._header_scope())
         # before_request 里做三件事：意图识别、工具路由、记忆注入。
         # 三者各自独立开关——意图识别和工具路由不该依赖记忆注入开不开
         # （记忆注入默认就是关的，挂在它下面等于这两个功能默认也是关的）。
@@ -640,7 +659,9 @@ class Handler(BaseHTTPRequestHandler):
             or config.tool_routing_enabled
         ):
             try:
-                result = director.before_request(body=body, turn_id=turn_id, config=config)
+                result = director.before_request(
+                    body=body, turn_id=turn_id, config=config, scope=scope
+                )
                 if result.get("body") is not None:
                     body = result["body"]
                 notes = list(result.get("notes") or [])
@@ -656,7 +677,9 @@ class Handler(BaseHTTPRequestHandler):
         decision = safety.evaluate(config, forward_body.get("messages") or [])
         if decision.action != "fixed":
             forward_body["messages"] = safety.apply_to_messages(
-                forward_body.get("messages") or [], decision
+                forward_body.get("messages") or [],
+                decision,
+                position=config.inject_position,
             )
         # 输入侧的判定结果留给输出侧审核：要知道「用户在表达轻生」才能检查
         # 模型的回复有没有接住（安全闭环）。
@@ -697,6 +720,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ua": self.headers.get("User-Agent"),
                 # 调用方可以带 X-St-Director-Source 标注自己（预检脚本、未来的 ST 扩展）
                 "source": self.headers.get("X-St-Director-Source"),
+                **({"scope": scope} if scope != "default" else {}),
             },
             "request": request_record,
             "director": {"enabled": config.director_enabled, "notes": notes},
@@ -822,8 +846,13 @@ class Handler(BaseHTTPRequestHandler):
         record["signals"].update(result.as_signal())
         if not result.findings:
             record["signals"]["review_clean"] = True
+            record["director"]["notes"].append({"hook": "outputReview", "blocked": False, "kinds": []})
             return result.as_dict()
         record["signals"]["review_detail"] = [f.as_dict() for f in result.findings][:5]
+        if not result.blocked:
+            record["director"]["notes"].append(
+                {"hook": "outputReview", "blocked": False, "kinds": result.kinds}
+            )
         return result.as_dict()
 
     def _maybe_retry(self, record: dict, forward_body: dict, raw: bytes, ts_start: float):

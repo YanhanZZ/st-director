@@ -120,6 +120,34 @@ class InjectionTest(unittest.TestCase):
         result = safety.apply_to_messages([{"role": "user", "content": "hi"}], safety.Decision(level="standard"))
         self.assertEqual(len(result), 2)
 
+    def test_inject_position_before_last_user(self):
+        messages = [
+            {"role": "system", "content": "角色卡"},
+            {"role": "user", "content": "hi"},
+        ]
+        result = safety.apply_to_messages(
+            messages, safety.Decision(level="standard"), position="before_last_user"
+        )
+        self.assertEqual(len(result), 3)
+        self.assertEqual(result[-1]["role"], "user")
+        self.assertEqual(result[1]["role"], "system")
+        self.assertIn("安全边界", result[1]["content"])
+
+    def test_inject_position_merge_first_system(self):
+        messages = [
+            {"role": "system", "content": "角色卡"},
+            {"role": "user", "content": "hi"},
+        ]
+        result = safety.apply_to_messages(
+            messages, safety.Decision(level="standard"), position="merge_first_system"
+        )
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["role"], "system")
+        self.assertIn("角色卡", result[0]["content"])
+        self.assertIn("安全边界", result[0]["content"])
+        # 不原地修改入参
+        self.assertEqual(messages[0]["content"], "角色卡")
+
 
 class CrisisResponseTest(unittest.TestCase):
     def test_default_contains_hotline(self):

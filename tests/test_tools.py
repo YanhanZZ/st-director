@@ -8,7 +8,7 @@ import json
 import unittest
 
 from st_director.director import after_response, before_request
-from st_director.tools import ALWAYS_MARKER, apply_route, route_tools
+from st_director.tools import ALWAYS_MARKER, apply_route, route_tools, sanitize_tools_for_upstream
 
 
 def weather_tool(always: bool = False) -> dict:
@@ -98,6 +98,35 @@ class ApplyRouteTest(unittest.TestCase):
         body = {"tools": [weather_tool()], "messages": []}
         apply_route(body, route_tools(body["tools"], "倾诉"))
         self.assertIn("tools", body)
+
+    def test_strips_internal_always_marker_without_mutating_input(self):
+        """转发给上游前必须剥离 x_st_director_always，防止严格 JSON Schema 上游报 400。"""
+        original = remember_tool()
+        body = {"tools": [weather_tool(), original], "messages": []}
+        sanitized = sanitize_tools_for_upstream(body)
+        forwarded = next(t for t in sanitized["tools"] if t["function"]["name"] == "st_remember")
+        self.assertNotIn(ALWAYS_MARKER, forwarded["function"]["parameters"])
+        # 不能原地修改调用方的 dict
+        self.assertTrue(original["function"]["parameters"].get(ALWAYS_MARKER))
+
+    def test_clears_tool_choice_when_target_tool_is_dropped(self):
+        body = {
+            "tools": [weather_tool(), remember_tool()],
+            "tool_choice": {"type": "function", "function": {"name": "st_get_weather"}},
+            "messages": [],
+        }
+        result = apply_route(body, route_tools(body["tools"], "倾诉"))
+        self.assertEqual([t["function"]["name"] for t in result["tools"]], ["st_remember"])
+        self.assertNotIn("tool_choice", result)
+
+    def test_keeps_tool_choice_when_target_tool_survives(self):
+        body = {
+            "tools": [weather_tool(), remember_tool()],
+            "tool_choice": {"type": "function", "function": {"name": "st_remember"}},
+            "messages": [],
+        }
+        result = apply_route(body, route_tools(body["tools"], "倾诉"))
+        self.assertEqual(result["tool_choice"]["function"]["name"], "st_remember")
 
 
 class HookTest(unittest.TestCase):
@@ -236,6 +265,24 @@ class AuditTest(unittest.TestCase):
             notes=[],
         )
         json.dumps(signals, ensure_ascii=False)
+
+    def test_tool_call_is_still_recorded_when_output_already_reviewed(self):
+        """server 已经审过回复时，after_response 不再重审，但仍必须记录 tool_called 审计信号。"""
+        signals = after_response(
+            request={},
+            response={
+                "content": "作为AI我查一下",
+                "tool_calls": [
+                    {"index": 0, "id": "c1", "type": "function",
+                     "function": {"name": "st_get_weather", "arguments": "{}"}},
+                ],
+            },
+            notes=[{"hook": "outputReview", "blocked": True, "kinds": ["ooc"]}],
+        )
+        self.assertTrue(signals.get("tool_called"))
+        self.assertEqual(signals.get("tool_names"), ["st_get_weather"])
+        # 不重复产出一套 review_* 信号覆盖 server 的审核结果
+        self.assertNotIn("review_blocked", signals)
 
 
 if __name__ == "__main__":
