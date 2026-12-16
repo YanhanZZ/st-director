@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -23,6 +24,167 @@ from datetime import datetime, timezone
 from .store import MemoryStore
 
 CORE_KINDS = ("user_fact", "user_preference")
+
+# Adaptive RAG：纯寒暄短句不需要向量/事件召回，只保留核心档案和未闭合事件即可
+_ADAPTIVE_GREETING_RE = re.compile(
+    r"^(你好|嗨|哈喽|哈啰|hi|hello|在吗|在么|早|早安|晚安|嗯+|哦+|哈+|嘿+|嘿嘿|好的|好呀|好哒|行|ok|拜拜|再见)"
+    r"[呀啊呢吧啦嘛噢喔咯]*[\s~!！。.？?]*$",
+    re.IGNORECASE,
+)
+
+# 上下文指代补全：当前话含代词或追问词时，从前 1-2 轮用户发言里补全检索主题（不看助手回复）
+_ANAPHORA_RE = re.compile(
+    r"(他|她|它|他们|她们|这件事|那件事|这事|那事|那个|这个|上次|之前|刚才|那次|后来|进展|搞定了|办完了|怎么样了|好点了吗|还行吗)"
+)
+_GENERIC_ENTITIES = frozenset(
+    {"用户", "助手", "对方", "自己", "我", "你", "他", "她", "它", "东西", "事情", "工作", "生活", "最近", "今天", "明天"}
+)
+
+
+def should_skip_retrieval(query: str, intent: str | None = None) -> bool:
+    """Adaptive RAG：判断这一轮是否纯寒暄短句，从而跳过向量检索 / 事件召回 / 重排。"""
+    text = str(query or "").strip()
+    if not text:
+        return True
+    if _ADAPTIVE_GREETING_RE.match(text):
+        return True
+    if intent == "闲聊" and len(text) <= 4 and "?" not in text and "？" not in text:
+        return True
+    return False
+
+
+def contextualize_query(
+    messages: list,
+    *,
+    max_prev_user_turns: int = 2,
+    max_context_chars: int = 80,
+) -> str:
+    """对话指代补全：当前轮含指代/追问且前文有用户消息时，拼接前 1-2 轮用户文本辅助检索。
+
+    **严格只看 user 消息，不看 assistant 消息**，延续项目「防幻觉自强化」铁律。
+    """
+    from .extract import content_to_text
+
+    user_texts: list[str] = []
+    for msg in messages or []:
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            text = content_to_text(msg.get("content")).strip()
+            if text:
+                user_texts.append(text)
+    if not user_texts:
+        return ""
+    current = user_texts[-1]
+    if len(user_texts) == 1:
+        return current
+    if should_skip_retrieval(current):
+        return current
+
+    needs_context = bool(_ANAPHORA_RE.search(current)) or len(current) <= 8
+    if not needs_context:
+        return current
+
+    prev_snippets: list[str] = []
+    budget = max_context_chars
+    for prev in reversed(user_texts[:-1]):
+        if len(prev_snippets) >= max_prev_user_turns or budget <= 0:
+            break
+        if should_skip_retrieval(prev):
+            continue
+        snippet = prev[:budget]
+        prev_snippets.append(snippet)
+        budget -= len(snippet) + 1
+    if not prev_snippets:
+        return current
+    prev_snippets.reverse()
+    return f"{current} {' '.join(prev_snippets)}"
+
+
+def _valid_entity(value: str) -> str | None:
+    text = "".join(str(value or "").split()).strip("《》「」『』“”\"'()（） 。，！!？?")
+    if len(text) < 2 or len(text) > 20:
+        return None
+    if text in _GENERIC_ENTITIES:
+        return None
+    return text
+
+
+def _apply_graph_expansion(
+    query: str,
+    facts: list[dict],
+    fact_picks: list[Pick],
+    episode_picks: list[Pick],
+    *,
+    min_score: float,
+    graph_boost: float,
+) -> int:
+    """轻量 1-Hop 实体图扩展：直接利用 SQLite facts 的 (subject, predicate, object) 三元组。
+
+    若查询或第一阶段命中的事实提到实体 E（如「豆豆」），自动沿三元组向 E 的一跳关联事实
+    与提及 E 的事件卡片注入有界加分，零外部依赖。返回获得图扩展加分的条目数。
+    """
+    if graph_boost <= 0 or not facts:
+        return 0
+
+    fact_entities: dict[int, set[str]] = {}
+    adjacency: dict[str, set[str]] = {}
+    all_entities: set[str] = set()
+
+    for row in facts:
+        ents: set[str] = set()
+        s_ent = _valid_entity(row.get("subject", ""))
+        o_ent = _valid_entity(row.get("object", ""))
+        if s_ent:
+            ents.add(s_ent)
+        if o_ent:
+            ents.add(o_ent)
+        if ents:
+            fact_entities[int(row["id"])] = ents
+            all_entities.update(ents)
+        if s_ent and o_ent and s_ent != o_ent:
+            adjacency.setdefault(s_ent, set()).add(o_ent)
+            adjacency.setdefault(o_ent, set()).add(s_ent)
+
+    if not all_entities:
+        return 0
+
+    # 种子实体：直接出现在查询中的实体 + 第一阶段真正语义/字面命中的事实中的实体
+    # 不能拿纯靠 recency/salience 过 min_score 的零相关事实当种子，否则无关实体会扩散
+    seed_entities: set[str] = {ent for ent in all_entities if ent in query}
+    for pick in fact_picks:
+        if pick.parts.get("relevance", 0.0) >= 0.15:
+            seed_entities.update(fact_entities.get(pick.id, ()))
+
+    if not seed_entities:
+        return 0
+
+    expanded_entities: set[str] = set(seed_entities)
+    for ent in seed_entities:
+        expanded_entities.update(adjacency.get(ent, ()))
+
+    hits = 0
+    for pick in fact_picks:
+        ents = fact_entities.get(pick.id)
+        if not ents:
+            continue
+        matched = sorted(ents & expanded_entities)
+        if not matched:
+            continue
+        # 已经靠字面/向量高分命中的条目不必重复强加，重点拉起一跳关联但字面弱的条目
+        if pick.parts.get("relevance", 0.0) < 0.15:
+            pick.score += graph_boost
+            pick.parts["graph_hop"] = matched[0]
+            hits += 1
+
+    for pick in episode_picks:
+        if pick.parts.get("relevance", 0.0) >= 0.15:
+            continue
+        matched = [ent for ent in sorted(expanded_entities) if ent in pick.text]
+        if matched:
+            pick.score += graph_boost
+            pick.parts["graph_hop"] = matched[0]
+            hits += 1
+
+    return hits
 
 
 def _bigrams(text: str) -> set[str]:
@@ -115,6 +277,9 @@ class Selection:
     relevant: list[Pick] = field(default_factory=list)
     episodes: list[Pick] = field(default_factory=list)
     open_loops: list[Pick] = field(default_factory=list)
+    adaptive_skipped: bool = False
+    reranked: bool = False
+    graph_hits: int = 0
 
     def everything(self) -> list[Pick]:
         return [*self.open_loops, *self.core, *self.relevant, *self.episodes]
@@ -124,12 +289,19 @@ class Selection:
 
     def as_note(self) -> dict:
         """写进轨迹日志的注入摘要，后面算「记忆命中率」要用。"""
-        return {
+        note: dict = {
             "open_loops": [p.id for p in self.open_loops],
             "core": [p.id for p in self.core],
             "relevant": [p.id for p in self.relevant],
             "episodes": [p.id for p in self.episodes],
         }
+        if self.adaptive_skipped:
+            note["adaptive_skipped"] = True
+        if self.reranked:
+            note["reranked"] = True
+        if self.graph_hits:
+            note["graph_hits"] = self.graph_hits
+        return note
 
 
 DEDUPE_THRESHOLD = 0.8
@@ -241,6 +413,14 @@ def select(
     vector_scores: dict[tuple[str, int], float] | None = None,
     embedding_weight: float = 0.5,
     scope: str = "",
+    adaptive_rag: bool = False,
+    intent: str | None = None,
+    graph_expand: bool = False,
+    graph_boost: float = 0.25,
+    rerank_fn=None,
+    rerank_top_n: int = 15,
+    rerank_weight: float = 0.6,
+    rerank_min_score: float = 0.0,
 ) -> Selection:
     """按四个信号挑记忆。weights = (语义相关, 时间衰减, 情感显著度)。
 
@@ -368,20 +548,21 @@ def select(
         pick.parts["boost"] = "profile" if pick.id in profile_ids else "recent"
 
     core_ids = {pick.id for pick in selection.core}
-    rest = [pick for pick in scored if pick.id not in core_ids and pick.score >= min_score]
-    rest.sort(key=lambda pick: pick.score, reverse=True)
     selection.core = _dedupe(selection.core, selection.open_loops, len(selection.core))
-    selection.relevant = _dedupe(rest[: top_k * 3], [*selection.open_loops, *selection.core], top_k)
 
-    episode_picks: list[Pick] = []
+    if adaptive_rag and should_skip_retrieval(query, intent=intent):
+        selection.adaptive_skipped = True
+        return selection
+
+    all_non_core = [pick for pick in scored if pick.id not in core_ids]
+
+    all_episode_picks: list[Pick] = []
     for row in episodes:
         rel = _relevance(("episode", row["id"]), relevance(query, row["summary"], idf))
         rec = recency(row["turn_ts"], now, half_life_days)
         sal = abs(float(row["valence"]))
         score = w_rel * rel + w_rec * rec + w_sal * sal
-        if score < min_score:
-            continue
-        episode_picks.append(
+        all_episode_picks.append(
             Pick(
                 "episode",
                 row["id"],
@@ -397,9 +578,64 @@ def select(
                 },
             )
         )
-    episode_picks.sort(key=lambda pick: pick.score, reverse=True)
+
+    if graph_expand:
+        selection.graph_hits = _apply_graph_expansion(
+            query,
+            facts,
+            all_non_core,
+            all_episode_picks,
+            min_score=min_score,
+            graph_boost=graph_boost,
+        )
+
+    all_non_core.sort(key=lambda pick: pick.score, reverse=True)
+    all_episode_picks.sort(key=lambda pick: pick.score, reverse=True)
+
+    # 二阶段 System-1 Rerank：对第一阶段候选池统一打分精排；失败或返回空时无缝退回第一阶段
+    if rerank_fn is not None and (all_non_core or all_episode_picks):
+        per_bucket = max(top_k * 2, (rerank_top_n + 1) // 2)
+        pool: list[Pick] = [*all_non_core[:per_bucket], *all_episode_picks[:per_bucket]]
+        pool.sort(key=lambda pick: pick.score, reverse=True)
+        pool = pool[: max(1, rerank_top_n)]
+        try:
+            rerank_map = rerank_fn(query, [pick.text for pick in pool]) or {}
+        except Exception:
+            rerank_map = {}
+        if rerank_map:
+            selection.reranked = True
+            w_rr = min(1.0, max(0.0, float(rerank_weight)))
+            for idx, pick in enumerate(pool):
+                if idx not in rerank_map:
+                    continue
+                r_score = float(rerank_map[idx])
+                pick.parts["rerank"] = round(r_score, 3)
+                pick.parts["stage1_score"] = round(pick.score, 3)
+                pick.score = (1.0 - w_rr) * pick.score + w_rr * r_score
+            all_non_core = [
+                p
+                for p in all_non_core
+                if p.score >= min_score
+                and (rerank_min_score <= 0.0 or p.parts.get("rerank", 1.0) >= rerank_min_score)
+            ]
+            all_episode_picks = [
+                p
+                for p in all_episode_picks
+                if p.score >= min_score
+                and (rerank_min_score <= 0.0 or p.parts.get("rerank", 1.0) >= rerank_min_score)
+            ]
+            all_non_core.sort(key=lambda pick: pick.score, reverse=True)
+            all_episode_picks.sort(key=lambda pick: pick.score, reverse=True)
+        else:
+            all_non_core = [p for p in all_non_core if p.score >= min_score]
+            all_episode_picks = [p for p in all_episode_picks if p.score >= min_score]
+    else:
+        all_non_core = [p for p in all_non_core if p.score >= min_score]
+        all_episode_picks = [p for p in all_episode_picks if p.score >= min_score]
+
+    selection.relevant = _dedupe(all_non_core[: top_k * 3], [*selection.open_loops, *selection.core], top_k)
     selection.episodes = _dedupe(
-        episode_picks[: top_k * 3],
+        all_episode_picks[: top_k * 3],
         [*selection.open_loops, *selection.core, *selection.relevant],
         top_k,
     )

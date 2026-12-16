@@ -194,6 +194,7 @@ def update_from_turn(
     *,
     facts: list[dict] | None = None,
     episodes: list[dict] | None = None,
+    loops_closed: int = 0,
     now: datetime | None = None,
     scope: str | None = None,
 ) -> dict:
@@ -216,7 +217,7 @@ def update_from_turn(
     before = {**INITIAL, **{k: v for k, v in before.items() if k in INITIAL or k in ("closeness", "trust", "tension", "mood", "stage", "turns", "last_ts")}}
     decayed, decay_reasons = _decay(before, now)
 
-    signals = detect(user_text, facts=facts, episodes=episodes)
+    signals = detect(user_text, facts=facts, episodes=episodes, loops_closed=loops_closed)
     after = apply_signals(decayed, signals)
 
     # 每次说话都算一次相处：涨一点点，同时让紧张自然降温

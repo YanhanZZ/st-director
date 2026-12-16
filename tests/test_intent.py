@@ -513,3 +513,50 @@ class FallbackSwitchTest(unittest.TestCase):
         result = classify(config, "今天天气不错")
         # 开着就会去调模型；模型不可用时降级成规则层，但理由里不会有「兜底已关闭」
         self.assertNotIn("兜底已关闭", result.reason)
+
+    def test_classify_with_model_preserves_json_mode_on_vllm_400(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from st_director.intent import classify_with_model
+
+        seen: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, data: bytes):
+                self._data = data
+
+            def read(self):
+                return self._data
+
+            def close(self):
+                pass
+
+        def fake_open(config, body):
+            seen.append(dict(body))
+            if "reasoning_effort" in body:
+                return _FakeResp(b"bad reasoning_effort"), 400
+            payload = {
+                "choices": [
+                    {"message": {"content": '{"intent": "倾诉", "confidence": 0.9}'}}
+                ]
+            }
+            return _FakeResp(json.dumps(payload, ensure_ascii=False).encode("utf-8")), 200
+
+        cfg = SimpleNamespace(
+            intent_model="qwen3",
+            model_ids=["qwen3"],
+            model_map={},
+            upstream_model="",
+            memory_reasoning_effort="none",
+            memory_json_mode=True,
+            memory_disable_thinking=False,
+        )
+        with mock.patch("st_director.upstream.open_upstream", side_effect=fake_open):
+            res = classify_with_model(cfg, "今天其实有点奇怪")
+
+        self.assertEqual(res.label, "倾诉")
+        self.assertEqual(res.source, "model")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[1].get("chat_template_kwargs"), {"enable_thinking": False})
+        self.assertEqual(seen[1].get("response_format"), {"type": "json_object"})

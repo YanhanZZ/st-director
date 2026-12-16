@@ -57,3 +57,74 @@ def open_upstream(config: Config, body: dict, *, timeout: float | None = None):
         return resp, resp.status
     except urllib.error.HTTPError as err:
         return err, err.code
+
+
+def open_structured_upstream(
+    config: Config,
+    body: dict,
+    *,
+    reasoning_effort: str = "",
+    json_mode: bool = True,
+    disable_thinking: bool = False,
+    timeout: float | None = None,
+    opener=None,
+):
+    """带独立降级链的结构化上游请求（用于记忆抽取 / 意图兜底等）。
+
+    不同上游对「关思考」和「JSON 模式」的字段支持互不相同：
+    - Ollama：认 reasoning_effort="none" + response_format
+    - vLLM 0.11 (Qwen3)：不认 reasoning_effort="none"（返回 400），
+      但认 chat_template_kwargs={"enable_thinking": False} + response_format
+    - OpenAI 官方：不认 reasoning_effort="none" 和 chat_template_kwargs，但认 response_format
+
+    只在 400 / 422（请求字段不被上游接受）时按字段逐步独立降级，避免一次把
+    reasoning_effort 和 response_format 全部丢掉导致 Qwen3 重新开启思考烧光 token：
+      1. 若 disable_thinking=True，首轮直接发 chat_template_kwargs={"enable_thinking": False}；
+         否则若 reasoning_effort 非空，首轮发 reasoning_effort。
+      2. 若 400/422 且含 reasoning_effort：只去掉 reasoning_effort（保留 response_format）；
+         若原值是 "none" 且未试过 chat_template_kwargs，则自动切换为
+         chat_template_kwargs={"enable_thinking": False} 重试。
+      3. 若 400/422 且含 chat_template_kwargs：只去掉 chat_template_kwargs（保留 response_format）。
+      4. 若 400/422 且含 response_format：最后才去掉 response_format 重试。
+      5. 401/403/429/5xx 等非参数错误不降级重试，直接返回。
+    """
+    call = opener or open_upstream
+    payload = dict(body)
+    tried_thinking_kwarg = False
+
+    if disable_thinking:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        tried_thinking_kwarg = True
+    elif reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
+
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    while True:
+        if timeout is None:
+            resp, status = call(config, payload)
+        else:
+            resp, status = call(config, payload, timeout=timeout)
+
+        if status not in (400, 422):
+            return resp, status
+
+        next_payload = dict(payload)
+        if "reasoning_effort" in next_payload:
+            dropped = next_payload.pop("reasoning_effort", None)
+            if dropped == "none" and not tried_thinking_kwarg:
+                next_payload["chat_template_kwargs"] = {"enable_thinking": False}
+                tried_thinking_kwarg = True
+        elif "chat_template_kwargs" in next_payload:
+            next_payload.pop("chat_template_kwargs", None)
+        elif "response_format" in next_payload:
+            next_payload.pop("response_format", None)
+        else:
+            return resp, status
+
+        try:
+            resp.close()
+        except Exception:
+            pass
+        payload = next_payload

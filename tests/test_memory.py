@@ -1198,5 +1198,276 @@ class InterestPromotionTest(unittest.TestCase):
                 self.assertTrue(any("自动晋升为偏好" in w for w in r2.warnings))
 
 
+class StructuredUpstreamFallbackTest(unittest.TestCase):
+    """验证 extract.call_llm / open_structured_upstream 按字段独立降级（vLLM / OpenAI / 最小兼容上游）。"""
+
+    @staticmethod
+    def _fake_resp(payload: dict | str):
+        raw = (
+            payload.encode("utf-8")
+            if isinstance(payload, str)
+            else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        )
+
+        class _Resp:
+            def __init__(self, data: bytes):
+                self._data = data
+                self.closed = False
+
+            def read(self):
+                return self._data
+
+            def close(self):
+                self.closed = True
+
+        return _Resp(raw)
+
+    @staticmethod
+    def _ok_body(content: str = '{"facts":[]}'):
+        return {"choices": [{"message": {"role": "assistant", "content": content}}]}
+
+    def test_vllm_400_switches_to_enable_thinking_and_keeps_json_mode(self):
+        """vLLM 0.11 拒收 reasoning_effort='none' 时，应切换到 enable_thinking=False 且保留 response_format。"""
+        from unittest import mock
+
+        from st_director.memory.extract import call_llm
+
+        seen: list[dict] = []
+
+        def fake_open(config, body):
+            seen.append(dict(body))
+            if "reasoning_effort" in body:
+                return self._fake_resp("unsupported reasoning_effort"), 400
+            return self._fake_resp(self._ok_body()), 200
+
+        cfg = SimpleNamespace(
+            memory_reasoning_effort="none",
+            memory_json_mode=True,
+            memory_disable_thinking=False,
+        )
+        with mock.patch("st_director.memory.extract.open_upstream", side_effect=fake_open):
+            out = call_llm(cfg, [{"role": "user", "content": "hi"}], model="qwen3")
+
+        self.assertEqual(out, '{"facts":[]}')
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0].get("reasoning_effort"), "none")
+        self.assertEqual(seen[0].get("response_format"), {"type": "json_object"})
+        # 第二次：reasoning_effort 已去掉，切为 enable_thinking=False，且 response_format 完好保留
+        self.assertNotIn("reasoning_effort", seen[1])
+        self.assertEqual(seen[1].get("chat_template_kwargs"), {"enable_thinking": False})
+        self.assertEqual(seen[1].get("response_format"), {"type": "json_object"})
+
+    def test_openai_400_drops_thinking_kwarg_and_keeps_json_mode(self):
+        """OpenAI 官方同时拒收 reasoning_effort='none' 和 chat_template_kwargs 时，仍保留 response_format。"""
+        from unittest import mock
+
+        from st_director.memory.extract import call_llm
+
+        seen: list[dict] = []
+
+        def fake_open(config, body):
+            seen.append(dict(body))
+            if "reasoning_effort" in body or "chat_template_kwargs" in body:
+                return self._fake_resp("unknown parameter"), 400
+            return self._fake_resp(self._ok_body()), 200
+
+        cfg = SimpleNamespace(
+            memory_reasoning_effort="none",
+            memory_json_mode=True,
+            memory_disable_thinking=False,
+        )
+        with mock.patch("st_director.memory.extract.open_upstream", side_effect=fake_open):
+            out = call_llm(cfg, [{"role": "user", "content": "hi"}], model="gpt-4o-mini")
+
+        self.assertEqual(out, '{"facts":[]}')
+        self.assertEqual(len(seen), 3)
+        self.assertNotIn("reasoning_effort", seen[2])
+        self.assertNotIn("chat_template_kwargs", seen[2])
+        self.assertEqual(seen[2].get("response_format"), {"type": "json_object"})
+
+    def test_disable_thinking_flag_sends_chat_template_kwargs_first(self):
+        """MEMORY_DISABLE_THINKING=true 首轮直接发 chat_template_kwargs，不发 reasoning_effort。"""
+        from unittest import mock
+
+        from st_director.memory.extract import call_llm
+
+        seen: list[dict] = []
+
+        def fake_open(config, body):
+            seen.append(dict(body))
+            return self._fake_resp(self._ok_body()), 200
+
+        cfg = SimpleNamespace(
+            memory_reasoning_effort="none",
+            memory_json_mode=True,
+            memory_disable_thinking=True,
+        )
+        with mock.patch("st_director.memory.extract.open_upstream", side_effect=fake_open):
+            call_llm(cfg, [{"role": "user", "content": "hi"}], model="qwen3")
+
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("reasoning_effort", seen[0])
+        self.assertEqual(seen[0].get("chat_template_kwargs"), {"enable_thinking": False})
+        self.assertEqual(seen[0].get("response_format"), {"type": "json_object"})
+
+    def test_non_400_errors_do_not_trigger_fallback(self):
+        """401 / 500 等非参数错误不应浪费重试，必须直接报错。"""
+        from unittest import mock
+
+        from st_director.memory.extract import LLMError, call_llm
+
+        calls = 0
+
+        def fake_open(config, body):
+            nonlocal calls
+            calls += 1
+            return self._fake_resp("unauthorized"), 401
+
+        cfg = SimpleNamespace(
+            memory_reasoning_effort="none",
+            memory_json_mode=True,
+            memory_disable_thinking=False,
+        )
+        with mock.patch("st_director.memory.extract.open_upstream", side_effect=fake_open):
+            with self.assertRaises(LLMError):
+                call_llm(cfg, [{"role": "user", "content": "hi"}], model="m")
+
+        self.assertEqual(calls, 1)
+
+
+class OpenLoopsAutoCloseTest(unittest.TestCase):
+    """验证未闭合待办（open_loops）的确定性自动闭合逻辑与防误关护栏。"""
+
+    def test_detect_closed_loops_done_and_dropped(self):
+        from st_director.memory.extract import detect_closed_loops
+
+        loops = [
+            {"id": 1, "intent": "周五去面试"},
+            {"id": 2, "intent": "下周二去医院体检"},
+            {"id": 3, "intent": "考驾照科目三"},
+            {"id": 4, "intent": "提交毕业论文"},
+        ]
+
+        res1 = detect_closed_loops("周五的面试终于结束了，感觉发挥还不错！", loops)
+        self.assertEqual([(i, s) for i, s, _ in res1], [(1, "done")])
+
+        res2 = detect_closed_loops("下周体检取消了，临时改到下个月再看", loops)
+        self.assertEqual([(i, s) for i, s, _ in res2], [(2, "dropped")])
+
+        res3 = detect_closed_loops("科目三终于考过了！太开心了", loops)
+        self.assertEqual([(i, s) for i, s, _ in res3], [(3, "done")])
+
+        res4 = detect_closed_loops("今天终于把毕业论文交完了", loops)
+        self.assertEqual([(i, s) for i, s, _ in res4], [(4, "done")])
+
+        # 混合分句：前句陈述完成、后句提问，仍应闭合前句待办
+        res5 = detect_closed_loops("周五的面试结束了，顺便问下你明天有空吗？", loops)
+        self.assertEqual([(i, s) for i, s, _ in res5], [(1, "done")])
+
+    def test_detect_closed_loops_rejects_questions_future_and_negations(self):
+        from st_director.memory.extract import detect_closed_loops
+
+        loops = [
+            {"id": 1, "intent": "周五去面试"},
+            {"id": 2, "intent": "提交毕业论文"},
+            {"id": 3, "intent": "下周二去医院体检"},
+        ]
+        safe_utterances = [
+            "我周五面试，你觉得我能过吗",
+            "周五面试结束了吗？",
+            "要是周五面试顺利通过了就好了",
+            "打算明天把毕业论文交了",
+            "毕业论文还没交呢，愁死了",
+            "周五的面试没通过，有点难过",
+            "下周体检居然没取消，还得早起",
+            "今天工作好累，终于搞定了",  # 无关主题
+        ]
+        for text in safe_utterances:
+            self.assertEqual(detect_closed_loops(text, loops), [], msg=f"不应误关: {text}")
+
+    def test_extract_turn_auto_closes_prior_loop_and_updates_relationship(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with MemoryStore(Path(tmp) / "memory.sqlite3") as store:
+                # 第 1 轮创建待办「周五面试」
+                p1 = {
+                    "facts": [],
+                    "episodes": [],
+                    "open_loops": [{"subject": "用户", "intent": "周五面试", "due": "2026-12-12"}],
+                }
+                r1 = extract_turn(
+                    store,
+                    make_record(turn_id="t-open", user="我周五要去面试，好紧张"),
+                    llm=stub_llm(p1),
+                )
+                self.assertEqual(r1.open_loops_added, 1)
+                self.assertEqual(r1.open_loops_closed, 0)
+                trust_before = store.get_relationship()["trust"]
+
+                # 第 2 轮汇报完成：自动闭合 + 关系 trust 提升
+                r2 = extract_turn(
+                    store,
+                    make_record(turn_id="t-done", user="周五的面试终于结束了！"),
+                    llm=stub_llm({"facts": [], "episodes": [], "open_loops": []}),
+                )
+                self.assertEqual(r2.open_loops_closed, 1)
+                self.assertEqual(store.list_open_loops("open"), [])
+                done_rows = store.list_open_loops("done")
+                self.assertEqual(len(done_rows), 1)
+                self.assertEqual(done_rows[0]["intent"], "周五面试")
+                self.assertIn("自动闭合", done_rows[0]["note"] or "")
+                self.assertGreater(store.get_relationship()["trust"], trust_before)
+
+    def test_extract_turn_never_closes_same_turn_loop_and_respects_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with MemoryStore(Path(tmp) / "memory.sqlite3") as store:
+                p1 = {
+                    "facts": [],
+                    "episodes": [],
+                    "open_loops": [{"subject": "用户", "intent": "周五面试"}],
+                }
+                # 同轮里带「搞定了」不能把本轮刚抽出的待办当场关掉
+                r1 = extract_turn(
+                    store,
+                    make_record(turn_id="t-same", user="我周五面试，简历已经搞定了"),
+                    llm=stub_llm(p1),
+                )
+                self.assertEqual(r1.open_loops_added, 1)
+                self.assertEqual(r1.open_loops_closed, 0)
+                self.assertEqual(len(store.list_open_loops("open")), 1)
+
+                # MEMORY_AUTO_CLOSE_LOOPS=false 时关闭自动闭合
+                cfg_off = SimpleNamespace(memory_auto_close_loops=False, embedding_enabled=False)
+                r2 = extract_turn(
+                    store,
+                    make_record(turn_id="t-off", user="周五面试结束了"),
+                    llm=stub_llm({"facts": [], "episodes": [], "open_loops": []}),
+                    config=cfg_off,
+                )
+                self.assertEqual(r2.open_loops_closed, 0)
+                self.assertEqual(len(store.list_open_loops("open")), 1)
+
+    def test_extract_turn_auto_close_respects_scope_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with MemoryStore(Path(tmp) / "memory.sqlite3") as store:
+                rec_a = make_record(turn_id="t-a1", user="我周五要面试")
+                rec_a["client"] = {"scope": "char_a"}
+                extract_turn(
+                    store,
+                    rec_a,
+                    llm=stub_llm(
+                        {"facts": [], "episodes": [], "open_loops": [{"subject": "用户", "intent": "周五面试"}]}
+                    ),
+                )
+                rec_b = make_record(turn_id="t-b1", user="周五面试结束了")
+                rec_b["client"] = {"scope": "char_b"}
+                r_b = extract_turn(
+                    store,
+                    rec_b,
+                    llm=stub_llm({"facts": [], "episodes": [], "open_loops": []}),
+                )
+                self.assertEqual(r_b.open_loops_closed, 0)
+                self.assertEqual(len(store.list_open_loops("open", scope="char_a")), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

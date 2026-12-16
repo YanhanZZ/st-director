@@ -86,7 +86,9 @@ class Config:
     memory_db: Path
     memory_model: str
     memory_reasoning_effort: str
+    memory_disable_thinking: bool
     memory_json_mode: bool
+    memory_auto_close_loops: bool
     memory_extract_assistant: bool
     memory_auto: bool
     memory_poll_seconds: float
@@ -103,6 +105,10 @@ class Config:
     memory_half_life_days: float
     memory_min_score: float
     memory_weights: tuple[float, float, float]
+    memory_adaptive_rag: bool
+    memory_contextual_query: bool
+    memory_graph_expand: bool
+    memory_graph_boost: float
     memory_guard_grounding: bool
     memory_guard_grounding_facts: bool
     memory_guard_grounding_loops: bool
@@ -142,6 +148,15 @@ class Config:
     embedding_query_timeout_s: float
     embedding_weight: float
     embedding_episode_floor: float
+    rerank_enabled: bool
+    rerank_backend: str
+    rerank_base_url: str
+    rerank_api_key: str
+    rerank_model: str
+    rerank_timeout_s: float
+    rerank_top_n: int
+    rerank_weight: float
+    rerank_min_score: float
     tool_routing_enabled: bool
     output_review_enabled: bool
     output_retry_enabled: bool
@@ -174,7 +189,9 @@ class Config:
             "memory_db": str(self.memory_db),
             "memory_model": self.memory_model or None,
             "memory_reasoning_effort": self.memory_reasoning_effort or None,
+            "memory_disable_thinking": self.memory_disable_thinking,
             "memory_json_mode": self.memory_json_mode,
+            "memory_auto_close_loops": self.memory_auto_close_loops,
             "memory_extract_assistant": self.memory_extract_assistant,
             "memory_auto": self.memory_auto,
             "memory_inject": self.memory_inject,
@@ -186,6 +203,9 @@ class Config:
             "memory_profile_facts": self.memory_profile_facts,
             "memory_top_k": self.memory_top_k,
             "memory_open_loops": self.memory_open_loops,
+            "memory_adaptive_rag": self.memory_adaptive_rag,
+            "memory_contextual_query": self.memory_contextual_query,
+            "memory_graph_expand": self.memory_graph_expand,
             "memory_poll_seconds": self.memory_poll_seconds,
             "memory_guard_grounding": self.memory_guard_grounding,
             "memory_guard_grounding_facts": self.memory_guard_grounding_facts,
@@ -216,6 +236,12 @@ class Config:
             "embedding_model": self.embedding_model,
             "embedding_query_timeout_s": self.embedding_query_timeout_s,
             "embedding_episode_floor": self.embedding_episode_floor,
+            "rerank_enabled": self.rerank_enabled,
+            "rerank_backend": self.rerank_backend,
+            "rerank_model": self.rerank_model,
+            "rerank_key_set": bool(self.rerank_api_key),
+            "rerank_top_n": self.rerank_top_n,
+            "rerank_weight": self.rerank_weight,
             "tool_routing_enabled": self.tool_routing_enabled,
             "output_review_enabled": self.output_review_enabled,
             "output_retry_enabled": self.output_retry_enabled,
@@ -257,7 +283,12 @@ def load_config() -> Config:
         memory_db=(ROOT / (env.get("MEMORY_DB") or "data/memory.sqlite3")).resolve(),
         memory_model=env.get("MEMORY_MODEL") or "",
         memory_reasoning_effort=env.get("MEMORY_REASONING_EFFORT", "none"),
+        # vLLM (Qwen3 等) 直接通过 chat_template_kwargs={"enable_thinking": False} 关思考，
+        # 开启后首轮即走该字段，无需先踩一次 reasoning_effort="none" 的 400。
+        memory_disable_thinking=_bool(env.get("MEMORY_DISABLE_THINKING"), False),
         memory_json_mode=_bool(env.get("MEMORY_JSON_MODE"), True),
+        # 确定性规则自动闭合未完成事件（如「周五面试结束了」/「下周体检取消了」）
+        memory_auto_close_loops=_bool(env.get("MEMORY_AUTO_CLOSE_LOOPS"), True),
         memory_extract_assistant=_bool(env.get("MEMORY_EXTRACT_ASSISTANT"), False),
         memory_auto=_bool(env.get("MEMORY_AUTO"), True),
         memory_poll_seconds=_num(env.get("MEMORY_POLL_SECONDS"), 20.0),
@@ -276,6 +307,11 @@ def load_config() -> Config:
         memory_half_life_days=_num(env.get("MEMORY_HALF_LIFE_DAYS"), 30.0),
         memory_min_score=_num(env.get("MEMORY_MIN_SCORE"), 0.35),
         memory_weights=_parse_weights(env.get("MEMORY_WEIGHTS"), (0.7, 0.2, 0.1)),
+        # RAG 进阶开关（默认关以保持既有基线一致，按需在 .env 开启）
+        memory_adaptive_rag=_bool(env.get("MEMORY_ADAPTIVE_RAG"), False),
+        memory_contextual_query=_bool(env.get("MEMORY_CONTEXTUAL_QUERY"), False),
+        memory_graph_expand=_bool(env.get("MEMORY_GRAPH_EXPAND"), False),
+        memory_graph_boost=_num(env.get("MEMORY_GRAPH_BOOST"), 0.25),
         memory_guard_grounding=_bool(env.get("MEMORY_GUARD_GROUNDING"), True),
         # 事实的痕迹检查默认关：会误杀同义词（「母亲」对「我妈」），
         # 实测 P 0.85 -> 0.92 但 R 0.79 -> 0.73，不划算（见 docs/eval.md 的消融）
@@ -332,6 +368,16 @@ def load_config() -> Config:
         # 事件卡片（episodes）的向量门槛。它们的句式雷同（「用户说X了」），
         # bge-m3 分不清「句式像、内容不像」的，得卡一道。
         embedding_episode_floor=_num(env.get("EMBEDDING_EPISODE_FLOOR"), 0.70),
+        # System-1 重排与判别后端（cohere / http / ollama / jev），默认关，不可用时无缝退回第一阶段召回
+        rerank_enabled=_bool(env.get("RERANK_ENABLED"), False),
+        rerank_backend=(env.get("RERANK_BACKEND") or "cohere").strip().lower(),
+        rerank_base_url=env.get("RERANK_BASE_URL") or "",
+        rerank_api_key=env.get("RERANK_API_KEY") or "",
+        rerank_model=env.get("RERANK_MODEL") or "bge-reranker-v2-m3",
+        rerank_timeout_s=_num(env.get("RERANK_TIMEOUT_S"), 2.5),
+        rerank_top_n=max(1, _num(env.get("RERANK_TOP_N"), 15)),
+        rerank_weight=_num(env.get("RERANK_WEIGHT"), 0.6),
+        rerank_min_score=_num(env.get("RERANK_MIN_SCORE"), 0.0),
         # 工具路由：默认开。工具本身由 ST 注册和执行，代理只做分流和审计。
         tool_routing_enabled=_bool(env.get("TOOL_ROUTING_ENABLED"), True),
         output_review_enabled=_bool(env.get("OUTPUT_REVIEW_ENABLED"), True),

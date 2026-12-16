@@ -329,7 +329,7 @@ def _parse_intent(text: str) -> tuple[str | None, float | None]:
 
 def classify_with_model(config, text: str) -> Intent:
     """模型兜底。失败时降级到规则层的猜测，不阻断对话。"""
-    from .upstream import open_upstream, resolve_model
+    from .upstream import open_structured_upstream, resolve_model
 
     rule_label, rule_reason = classify_by_rule(text)
     fallback = Intent(label=rule_label, source="default", reason=f"模型不可用，用规则结果（{rule_reason}）")
@@ -350,23 +350,16 @@ def classify_with_model(config, text: str) -> Intent:
             "stream": False,
         }
         effort = getattr(config, "memory_reasoning_effort", "none")
-        if effort:
-            # 必须带：不带的话模型会把推理过程当正文写，content 全空。
-            # 这条在抽取器那边已经踩过一次（docs/eval.md 的 JSON 模式一节）。
-            body["reasoning_effort"] = effort
-        if getattr(config, "memory_json_mode", True):
-            body["response_format"] = {"type": "json_object"}
+        json_mode = bool(getattr(config, "memory_json_mode", True))
+        disable_thinking = bool(getattr(config, "memory_disable_thinking", False))
 
-        resp, status = open_upstream(config, body)
-        if status >= 400:
-            try:
-                resp.close()
-            except Exception:
-                pass
-            # 有些上游不认 reasoning_effort / response_format，去掉重试一次
-            body.pop("reasoning_effort", None)
-            body.pop("response_format", None)
-            resp, status = open_upstream(config, body)
+        resp, status = open_structured_upstream(
+            config,
+            body,
+            reasoning_effort=effort,
+            json_mode=json_mode,
+            disable_thinking=disable_thinking,
+        )
         if status >= 400:
             try:
                 resp.close()

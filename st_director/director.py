@@ -200,27 +200,47 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
 
     try:
         from .memory.extract import content_to_text
-        from .memory.retrieve import render, select, vector_scores_for
+        from .memory.retrieve import (
+            contextualize_query,
+            render,
+            select,
+            should_skip_retrieval,
+            vector_scores_for,
+        )
         from .memory.store import MemoryStore
 
         messages = body.get("messages") or []
-        query = ""
+        raw_query = ""
         for message in reversed(messages):
             if isinstance(message, dict) and message.get("role") == "user":
-                query = content_to_text(message.get("content"))
+                raw_query = content_to_text(message.get("content"))
                 break
-        if not query.strip():
+        if not raw_query.strip():
             return {"body": body, "notes": notes}
+
+        intent_label = intent_note.get("intent") if intent_note else None
+        adaptive_rag = bool(getattr(config, "memory_adaptive_rag", False))
+        skip_heavy = adaptive_rag and should_skip_retrieval(raw_query, intent=intent_label)
+        query = (
+            contextualize_query(messages)
+            if (not skip_heavy and getattr(config, "memory_contextual_query", False))
+            else raw_query
+        )
 
         scope_val = resolve_scope(body, config, scope)
         # 仅在显式隔离（非 default）时按 scope 过滤；default 沿用全库检索以兼容历史数据
         query_scope = scope_val if scope_val != "default" else ""
 
+        rerank_fn = None
+        if not skip_heavy and getattr(config, "rerank_enabled", False):
+            from .rerank import rerank_scores
+
+            rerank_fn = lambda q, docs: rerank_scores(config, q, docs)
+
         relationship_text = ""
         with MemoryStore(config.memory_db) as store:
-            # 向量分数：算查询向量、和记忆向量比一遍。
-            # 模型不可用时返回空 dict——检索照常退回纯字面。
-            vectors = vector_scores_for(store, query, config)
+            # Adaptive RAG 命中纯寒暄时跳过查询向量计算，省去单卡 embedding 开销
+            vectors = {} if skip_heavy else vector_scores_for(store, query, config)
 
             selection = select(
                 store,
@@ -240,6 +260,14 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                 ),
                 profile_facts=config.memory_profile_facts,
                 scope=query_scope,
+                adaptive_rag=adaptive_rag,
+                intent=intent_label,
+                graph_expand=bool(getattr(config, "memory_graph_expand", False)),
+                graph_boost=float(getattr(config, "memory_graph_boost", 0.25)),
+                rerank_fn=rerank_fn,
+                rerank_top_n=int(getattr(config, "rerank_top_n", 15)),
+                rerank_weight=float(getattr(config, "rerank_weight", 0.6)),
+                rerank_min_score=float(getattr(config, "rerank_min_score", 0.0)),
             )
             text = render(selection, max_chars=config.memory_inject_max_chars)
             if getattr(config, "relationship_inject", False):

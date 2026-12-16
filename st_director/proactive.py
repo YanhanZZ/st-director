@@ -281,7 +281,7 @@ def draft_message(config: Config, message: dict, *, llm=None) -> str:
         return llm(messages).strip()
 
     model = resolve_model(config, config.proactive_model or (config.model_ids[-1] if config.model_ids else None))
-    return call_llm(config, messages, model=model, max_tokens=200).strip()
+    return call_llm(config, messages, model=model, max_tokens=200, json_mode=False).strip()
 
 
 def run_worker(

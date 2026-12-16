@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 
 from ..config import Config
-from ..upstream import open_upstream, resolve_model
+from ..upstream import open_structured_upstream, open_upstream, resolve_model
 from .guards import apply_guards
 from .store import ALLOWED_KINDS, normalize
 
@@ -205,6 +205,7 @@ class TurnResult:
     episodes: list[dict] = field(default_factory=list)
     open_loops: list[dict] = field(default_factory=list)
     open_loops_added: int = 0
+    open_loops_closed: int = 0
     added: int = 0
     duplicates: int = 0
     conflicts: int = 0
@@ -276,6 +277,7 @@ def call_llm(
     model: str,
     max_tokens: int = 400,
     temperature: float = 0.0,
+    json_mode: bool | None = None,
 ) -> str:
     """调一次上游。
 
@@ -289,24 +291,18 @@ def call_llm(
         "max_tokens": max_tokens,
         "stream": False,
     }
-    effort = config.memory_reasoning_effort
-    if effort:
-        body["reasoning_effort"] = effort
-    if config.memory_json_mode:
-        # JSON 模式：让上游约束输出必须是 JSON。靠提示词求模型「只输出 JSON」不可靠——
-        # qwen3:4b 会先把推理过程当正文写几百字，400 token 用完都轮不到 JSON。
-        body["response_format"] = {"type": "json_object"}
+    effort = getattr(config, "memory_reasoning_effort", "none")
+    use_json = config.memory_json_mode if json_mode is None else bool(json_mode)
+    disable_thinking = bool(getattr(config, "memory_disable_thinking", False))
 
-    resp, status = open_upstream(config, body)
-    if status >= 400 and (effort or config.memory_json_mode):
-        # 有些上游不认这两个字段（比如 OpenAI 官方的 reasoning_effort 没有 none），去掉再试一次
-        try:
-            resp.close()
-        except Exception:
-            pass
-        body.pop("reasoning_effort", None)
-        body.pop("response_format", None)
-        resp, status = open_upstream(config, body)
+    resp, status = open_structured_upstream(
+        config,
+        body,
+        reasoning_effort=effort,
+        json_mode=use_json,
+        disable_thinking=disable_thinking,
+        opener=open_upstream,
+    )
 
     try:
         raw = resp.read()
@@ -470,6 +466,173 @@ def parse_extraction(text: str) -> tuple[list[dict], list[dict], list[dict], lis
     return facts, episodes, loops, warnings
 
 
+# ---------- 待办（open_loops）自动闭合 ----------
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?\n；;])")
+_CLAUSE_SPLIT_RE = re.compile(r"[，,、]+")
+_LOOP_TIME_RE = re.compile(
+    r"(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}[日号]?|\d{1,2}月\d{1,2}[日号]?"
+    r"|今天|明天|后天|大后天|本周|这周|下周[一二三四五六日天]?|下个月|月底|年底"
+    r"|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]"
+    r"|早上|上午|中午|下午|晚上|今晚|明早|明晚|最近|近期|抽空|有空)"
+)
+_LOOP_FILLER_PREFIX_RE = re.compile(
+    r"^(?:的|要去|准备去|打算去|计划去|想要去|需要去|准备|打算|计划|需要|想要"
+    r"|去|要|想|跟|和|找|给|把|帮|做个|做一次|进行|参加|提交|完成|处理|约|安排|考)+"
+)
+_GENERIC_TOPIC_TERMS = frozenset({
+    "事情", "东西", "一下", "那个", "这个", "计划", "安排", "工作", "时间",
+    "问题", "地方", "时候", "结果", "准备", "打算", "自己", "大家", "对方",
+    "妈妈", "爸爸", "父母", "家人", "朋友", "同事", "老板", "老师", "对象",
+    "男友", "女友", "老公", "老婆", "孩子", "室友", "客户",
+})
+_QUESTION_CLAUSE_RE = re.compile(
+    r"(?:[?？]$|[吗嘛呢]$|过了吗|完了吗|结束了吗|取消了吗|能不能|会不会|有没有|是不是|是否|怎么才能|你觉得|觉得我能)"
+)
+_HYPOTHETICAL_PREFIX_RE = re.compile(r"(?:如果|要是|假如|万一)")
+_FUTURE_WISH_RE = re.compile(
+    r"(?:打算|准备|将要|计划|想要|希望|要是|如果|假如|万一|怕|担心|争取|尽量|就好了|的话|该多好|明天去|后天去|下周去)"
+)
+_DONE_NEGATION_RE = re.compile(
+    r"(?:还没|尚未|没来得及|没有完成|没做完|没写完|没交|没办完|没搞定|没考完|没面完|没看完|没结束|没通过|未完成|未通过|不能|不行|别)"
+)
+_DROPPED_NEGATION_RE = re.compile(
+    r"(?:没取消|没有取消|不会取消|别取消|没放弃|没有放弃|不会放弃|别放弃|没推掉|没黄)"
+)
+_DROPPED_MARKERS = (
+    "取消了", "被取消", "临时取消", "不去了", "不办了", "不考了", "不面了",
+    "不做了", "不交了", "放弃了", "黄了", "泡汤了", "推掉了", "没去成",
+    "鸽了", "作废了", "告吹了", "算了不去", "不打算去",
+    "cancelled", "canceled", "dropped",
+)
+_DONE_MARKERS = (
+    "办完了", "办好了", "办妥了", "搞定了", "做完了", "写完了", "交完了",
+    "交上去了", "已经交了", "终于交了", "结束了", "考完了", "考过了",
+    "面完了", "面试完了", "面过了", "看完了", "体检完了", "通过了",
+    "顺利通过", "顺利结束", "顺利完成", "顺利过了", "终于过了", "已经过了",
+    "完成了", "已经完成", "做成了", "拿到了", "成功了", "去过了",
+    "告一段落", "尘埃落定", "解决了", "处理完了", "买到了", "买好了",
+    "订好了", "约好了", "出差回来", "旅游回来", "旅行回来", "面试回来",
+    "体检回来", "复查回来", "finished", "completed", "passed",
+)
+_DONE_REGEX = re.compile(
+    r"(?:(?:面试|考试|科目[一二三四]|答辩|审核|审批|复试|初试|笔试|驾照|四六级|雅思|托福).{0,4}过了"
+    r"|刚从.{1,10}回来)"
+)
+
+
+def _extract_loop_core(intent: str) -> str:
+    cleaned = re.sub(r"[，,。！？!?、：:；;\"'“”‘’()（）《》「」]", "", str(intent or "")).strip()
+    cleaned = _LOOP_TIME_RE.sub("", cleaned).strip()
+    cleaned = _LOOP_FILLER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _topic_matches(sentence: str, core: str) -> bool:
+    if not core or len(core) < 2 or core in _GENERIC_TOPIC_TERMS:
+        return False
+    sent_norm = sentence.lower()
+    core_norm = core.lower()
+    if core_norm in sent_norm:
+        return True
+    compact_core = re.sub(r"\s+", "", core_norm)
+    compact_sent = re.sub(r"\s+", "", sent_norm)
+    if len(compact_core) >= 4:
+        bigrams = {compact_core[i : i + 2] for i in range(len(compact_core) - 1)}
+        if bigrams:
+            hits = sum(1 for bg in bigrams if bg in compact_sent)
+            if hits / len(bigrams) >= 0.45:
+                return True
+        suffix = compact_core[-2:]
+        if (
+            len(suffix) == 2
+            and suffix not in _GENERIC_TOPIC_TERMS
+            and all("\u4e00" <= ch <= "\u9fff" for ch in suffix)
+            and suffix in compact_sent
+        ):
+            return True
+    elif len(compact_core) == 3:
+        suffix = compact_core[-2:]
+        if (
+            suffix not in _GENERIC_TOPIC_TERMS
+            and all("\u4e00" <= ch <= "\u9fff" for ch in suffix)
+            and suffix in compact_sent
+        ):
+            return True
+    return False
+
+
+def _sentence_closure_signal(sentence: str) -> tuple[str, str] | None:
+    """检查单句内是否存在明确的完成（done）或取消（dropped）信号。
+
+    保守优先：问句、假设/愿望、将来计划、明确否定一律不触发闭合，避免误关活跃待办。
+    """
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(sentence) if c.strip()]
+    if not clauses:
+        return None
+    if any(_HYPOTHETICAL_PREFIX_RE.search(c) for c in clauses):
+        return None
+
+    done_hit: str | None = None
+    for clause in clauses:
+        if _QUESTION_CLAUSE_RE.search(clause):
+            continue
+        if _FUTURE_WISH_RE.search(clause):
+            continue
+        clause_lower = clause.lower()
+        if not _DROPPED_NEGATION_RE.search(clause):
+            for marker in _DROPPED_MARKERS:
+                if marker in clause_lower:
+                    return ("dropped", marker)
+        if not _DONE_NEGATION_RE.search(clause) and done_hit is None:
+            for marker in _DONE_MARKERS:
+                if marker in clause_lower:
+                    done_hit = marker
+                    break
+            if done_hit is None:
+                m = _DONE_REGEX.search(clause)
+                if m:
+                    done_hit = m.group(0)
+    if done_hit is not None:
+        return ("done", done_hit)
+    return None
+
+
+def detect_closed_loops(user_text: str, open_loops: list[dict]) -> list[tuple[int, str, str]]:
+    """确定性检测本轮用户消息是否明确完成了某些未闭合待办。
+
+    返回 [(loop_id, status, reason), ...]，其中 status 为 "done" 或 "dropped"。
+    """
+    text = str(user_text or "").strip()
+    if not text or not open_loops:
+        return []
+
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    if not sentences:
+        return []
+
+    matched_ids: set[int] = set()
+    closures: list[tuple[int, str, str]] = []
+    for sentence in sentences:
+        signal = _sentence_closure_signal(sentence)
+        if signal is None:
+            continue
+        status, marker = signal
+        for loop in open_loops:
+            loop_id = loop.get("id")
+            if loop_id is None:
+                continue
+            loop_id_int = int(loop_id)
+            if loop_id_int in matched_ids:
+                continue
+            intent = str(loop.get("intent") or "").strip()
+            core = _extract_loop_core(intent)
+            if _topic_matches(sentence, core):
+                matched_ids.add(loop_id_int)
+                closures.append((loop_id_int, status, f"「{intent}」命中「{marker}」"))
+    return closures
+
+
 # ---------- 单轮抽取 ----------
 
 
@@ -535,6 +698,26 @@ def extract_turn(
     added = store.add_facts(turn_id, turn_ts, facts, scope=scope)
     episodes_added = store.add_episodes(turn_id, turn_ts, episodes, scope=scope)
     loops_added = store.add_open_loops(turn_id, turn_ts, loops, scope=scope) if loops else 0
+
+    loops_closed = 0
+    loops_done = 0
+    auto_close = (
+        bool(getattr(config, "memory_auto_close_loops", True)) if config is not None else True
+    )
+    if auto_close and user_text:
+        # 只检查早于当前轮的未闭合待办，绝不把本轮刚抽出的待办当场关掉
+        prior_loops = [
+            row
+            for row in store.list_open_loops("open", limit=100, scope=scope)
+            if row.get("turn_id") != turn_id
+        ]
+        for loop_id, close_status, reason in detect_closed_loops(user_text, prior_loops):
+            note = f"自动闭合（{turn_id or 'turn'}：{reason}）"
+            if store.close_open_loop(loop_id, close_status, note):
+                loops_closed += 1
+                if close_status == "done":
+                    loops_done += 1
+                warnings.append(f"自动闭合待办 #{loop_id}（{close_status}）：{reason}")
 
     promote_threshold = int(getattr(config, "memory_promote_threshold", 2)) if config is not None else 2
     if promote_threshold > 0:
@@ -603,7 +786,12 @@ def extract_turn(
             from .relationship import update_from_turn
 
             relationship = update_from_turn(
-                store, record, facts=facts, episodes=episodes, scope=scope
+                store,
+                record,
+                facts=facts,
+                episodes=episodes,
+                loops_closed=loops_done,
+                scope=scope,
             )
         except Exception as err:  # 状态更新失败不能影响记忆写入
             warnings.append(f"关系状态更新失败：{type(err).__name__}: {err}")
@@ -622,6 +810,7 @@ def extract_turn(
         episodes,
         loops,
         open_loops_added=loops_added,
+        open_loops_closed=loops_closed,
         added=added.added,
         duplicates=added.duplicates,
         conflicts=added.conflicts,

@@ -65,6 +65,7 @@ def evaluate_queries(
     params: dict,
     loop_intents: list[str],
     vector_map: dict | None = None,
+    rerank_fn=None,
 ) -> dict:
     """在一份已经写好的记忆库上跑所有查询并算指标。扫参数时复用同一个库。
 
@@ -97,6 +98,13 @@ def evaluate_queries(
             weights=tuple(params.get("weights", (0.5, 0.3, 0.2))),
             profile_predicates=tuple(params.get("profile_predicates", ())),
             profile_facts=params.get("profile_facts", 5),
+            adaptive_rag=bool(params.get("adaptive_rag", False)),
+            graph_expand=bool(params.get("graph_expand", False)),
+            graph_boost=float(params.get("graph_boost", 0.25)),
+            rerank_fn=rerank_fn,
+            rerank_top_n=int(params.get("rerank_top_n", 15)),
+            rerank_weight=float(params.get("rerank_weight", 0.6)),
+            rerank_min_score=float(params.get("rerank_min_score", 0.0)),
         )
         text = render(selection, max_chars=params.get("max_chars", 600)) or ""
         chars_total += len(text)
