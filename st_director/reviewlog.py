@@ -52,3 +52,107 @@ def flagged_turns(log_dir: Path | str, limit: int = 50) -> list[dict]:
         )
     found.reverse()
     return found[:limit]
+
+
+def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
+    """捞出最近若干轮的实时诊断摘要，供 ST 扩展面板顶部「本轮诊断」展示。"""
+    records = list(iter_records(Path(log_dir)))
+    recent = list(reversed(records))[: max(1, int(limit or 5))]
+    items: list[dict] = []
+
+    for record in recent:
+        request = record.get("request") or {}
+        response = record.get("response") or {}
+        signals = record.get("signals") if isinstance(record.get("signals"), dict) else {}
+        notes = (record.get("director") or {}).get("notes") or []
+
+        memory_meta = None
+        compress_meta = None
+        for note in notes:
+            if not isinstance(note, dict):
+                continue
+            if "memory" in note and isinstance(note["memory"], dict):
+                m = note["memory"]
+                memory_meta = {
+                    "chars": int(m.get("chars") or 0),
+                    "core": len(m.get("core") or []),
+                    "relevant": len(m.get("relevant") or []),
+                    "episodes": len(m.get("episodes") or []),
+                    "open_loops": len(m.get("open_loops") or []),
+                    "adaptive_skipped": bool(m.get("adaptive_skipped")),
+                    "contextual_used": bool(m.get("contextual_query_used")),
+                    "graph_hits": int(m.get("graph_hits") or 0),
+                    "reranked": bool(m.get("reranked")),
+                }
+            if "context_compress" in note and isinstance(note["context_compress"], dict):
+                cc = note["context_compress"]
+                compress_meta = {
+                    "compressed_messages": int(cc.get("compressed_messages") or 0),
+                    "saved_chars": int(cc.get("saved_chars") or 0),
+                    "summary_chars": int(cc.get("summary_chars") or 0),
+                }
+
+        content = response.get("content") or ""
+        reasoning = response.get("reasoning_content") or ""
+        tool_calls = response.get("tool_calls") or []
+        finish_reason = response.get("finish_reason")
+        error_obj = record.get("error")
+        error_msg = None
+        if isinstance(error_obj, dict):
+            error_msg = str(error_obj.get("message") or error_obj.get("stage") or "error")
+        elif error_obj:
+            error_msg = str(error_obj)
+
+        review_blocked = bool(signals.get("review_blocked"))
+        review_kinds = list(signals.get("review_kinds") or [])
+        review_retried = bool(signals.get("review_retried"))
+        review_retry_fixed = bool(signals.get("review_retry_fixed"))
+        first_detail = signals.get("review_first_detail") or []
+        first_kinds = sorted(
+            {str(item.get("kind")) for item in first_detail if isinstance(item, dict) and item.get("kind")}
+        )
+        empty_retried = bool(signals.get("empty_reply_retried"))
+        empty_fixed = bool(signals.get("empty_reply_retry_fixed"))
+        safety_appended = bool(signals.get("review_safety_appended"))
+
+        if error_msg or (not str(content).strip() and not tool_calls):
+            status = "error"
+        elif (
+            finish_reason == "length"
+            or review_blocked
+            or review_retried
+            or empty_retried
+            or safety_appended
+        ):
+            status = "warn"
+        else:
+            status = "ok"
+
+        items.append(
+            {
+                "turn_id": record.get("turn_id"),
+                "ts": record.get("ts_start"),
+                "model": response.get("model") or request.get("upstream_model") or request.get("model") or "",
+                "duration_ms": record.get("duration_ms"),
+                "finish_reason": finish_reason,
+                "content_chars": len(str(content)),
+                "reasoning_chars": len(str(reasoning)),
+                "tool_calls": len(tool_calls) if isinstance(tool_calls, list) else 0,
+                "intent": signals.get("intent"),
+                "intent_source": signals.get("intent_source"),
+                "memory": memory_meta,
+                "context_compress": compress_meta,
+                "review_blocked": review_blocked,
+                "review_kinds": review_kinds,
+                "review_retried": review_retried,
+                "review_retry_fixed": review_retry_fixed,
+                "review_first_kinds": first_kinds,
+                "empty_reply_retried": empty_retried,
+                "empty_reply_retry_fixed": empty_fixed,
+                "safety_appended": safety_appended,
+                "error": error_msg,
+                "status": status,
+            }
+        )
+
+    return items

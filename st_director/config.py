@@ -85,6 +85,9 @@ class Config:
     log_prompts: bool
     director_enabled: bool
     inject_position: str
+    context_max_history_chars: int
+    context_keep_recent_turns: int
+    context_summary_max_chars: int
     max_body_bytes: int
     memory_db: Path
     memory_model: str
@@ -195,6 +198,9 @@ class Config:
             "proxy_key_required": bool(self.proxy_api_key),
             "director_enabled": self.director_enabled,
             "inject_position": self.inject_position,
+            "context_max_history_chars": self.context_max_history_chars,
+            "context_keep_recent_turns": self.context_keep_recent_turns,
+            "context_summary_max_chars": self.context_summary_max_chars,
             "log_enabled": self.log_enabled,
             "log_prompts": self.log_prompts,
             "log_dir": str(self.log_dir),
@@ -304,6 +310,10 @@ def load_config() -> Config:
             in ("tail_system", "before_last_user", "merge_first_system")
             else "tail_system"
         ),
+        # 长对话滚动上下文压缩（0=关闭；>0 时将超过该字数的较早对话压成紧凑「前情提要」）
+        context_max_history_chars=max(0, _num(env.get("CONTEXT_MAX_HISTORY_CHARS"), 0)),
+        context_keep_recent_turns=max(1, _num(env.get("CONTEXT_KEEP_RECENT_TURNS"), 6)),
+        context_summary_max_chars=max(80, _num(env.get("CONTEXT_SUMMARY_MAX_CHARS"), 500)),
         max_body_bytes=_num(env.get("MAX_BODY_BYTES"), 64 * 1024 * 1024),
         memory_db=(ROOT / (env.get("MEMORY_DB") or "data/memory.sqlite3")).resolve(),
         memory_model=env.get("MEMORY_MODEL") or "",

@@ -176,6 +176,24 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
     供后面的路由用——**不改台词、不改记忆、不动工具通路**。
     """
     notes: list[dict] = []
+    # 长对话滚动上下文压缩：在记忆注入之前处理，把超预算的早期轮次压成紧凑「前情提要」
+    try:
+        max_hist = int(getattr(config, "context_max_history_chars", 0) or 0) if config is not None else 0
+        if max_hist > 0 and isinstance(body.get("messages"), list):
+            from .context import compress_history
+
+            compressed_msgs, compress_meta = compress_history(
+                body["messages"],
+                max_history_chars=max_hist,
+                keep_recent_turns=int(getattr(config, "context_keep_recent_turns", 6) or 6),
+                summary_max_chars=int(getattr(config, "context_summary_max_chars", 500) or 500),
+            )
+            if compress_meta is not None:
+                body = {**body, "messages": compressed_msgs}
+                notes.append({"context_compress": compress_meta})
+    except Exception as err:  # 压缩出错不能影响对话
+        notes.append({"hook": "contextCompress", "error": str(err)})
+
     intent_note = _detect_intent(body, config)
     if intent_note is not None:
         notes.append(intent_note)
@@ -299,6 +317,8 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
         }
         note = selection.as_note()
         note["chars"] = len(text or "")  # 记忆可能是 None（库里还没有东西），别让 len() 炸掉注入
+        if query != raw_query:
+            note["contextual_query_used"] = True
         notes.append({"memory": note})
         if relationship_text:
             notes.append({"relationship": {"chars": len(relationship_text)}})
