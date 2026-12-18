@@ -1250,9 +1250,15 @@ def run_consolidate(
 
 def cmd_consolidate(config, args) -> int:
     """CLI 入口：`st-director memory consolidate`。"""
-    mode = "rule" if getattr(args, "rule_only", False) else (
-        "react" if getattr(args, "react_only", False) else "hybrid"
-    )
+    explicit_mode = str(getattr(args, "mode", "") or "").strip().lower()
+    if explicit_mode in ("rule", "hybrid", "react"):
+        mode = explicit_mode
+    elif getattr(args, "rule_only", False):
+        mode = "rule"
+    elif getattr(args, "react_only", False):
+        mode = "react"
+    else:
+        mode = "hybrid"
     max_steps = int(getattr(args, "max_steps", 0) or getattr(config, "memory_consolidate_max_steps", 8))
     max_actions = int(getattr(args, "max_actions", 0) or getattr(config, "memory_consolidate_max_actions", 10))
     stale_days = int(getattr(args, "stale_days", 0) or getattr(config, "memory_consolidate_stale_days", 14))

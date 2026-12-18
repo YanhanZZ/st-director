@@ -365,9 +365,14 @@ class Handler(BaseHTTPRequestHandler):
         with MemoryStore(self.config.memory_db) as store:
             if path == "/memory/facts":
                 include_retracted = first("include_retracted", "1") != "0"
+                strict_scope = bool(scope and scope != "*" and getattr(self.config, "memory_scope_strict", False))
                 self._send_json(
                     200,
-                    {"facts": store.list_facts(first("kind"), limit, include_retracted, scope=scope)},
+                    {
+                        "facts": store.list_facts(
+                            first("kind"), limit, include_retracted, scope=scope, strict_scope=strict_scope
+                        )
+                    },
                 )
             elif path == "/memory/episodes":
                 include_archived = first("include_archived", "0") == "1"
@@ -677,6 +682,7 @@ class Handler(BaseHTTPRequestHandler):
                 }
             ],
             scope=scope,
+            strict_scope=bool(getattr(self.config, "memory_scope_strict", False)),
         )
         self._send_json(
             200,

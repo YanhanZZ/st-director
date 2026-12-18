@@ -68,6 +68,7 @@ def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
 
         memory_meta = None
         compress_meta = None
+        anticliche_meta = None
         for note in notes:
             if not isinstance(note, dict):
                 continue
@@ -90,6 +91,13 @@ def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
                     "compressed_messages": int(cc.get("compressed_messages") or 0),
                     "saved_chars": int(cc.get("saved_chars") or 0),
                     "summary_chars": int(cc.get("summary_chars") or 0),
+                }
+            if "anti_cliche" in note and isinstance(note["anti_cliche"], dict):
+                ac = note["anti_cliche"]
+                anticliche_meta = {
+                    "triggered": bool(ac.get("triggered")),
+                    "similarity": float(ac.get("similarity") or 0.0),
+                    "opening_similarity": float(ac.get("opening_similarity") or 0.0),
                 }
 
         content = response.get("content") or ""
@@ -142,6 +150,7 @@ def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
                 "intent_source": signals.get("intent_source"),
                 "memory": memory_meta,
                 "context_compress": compress_meta,
+                "anti_cliche": anticliche_meta,
                 "review_blocked": review_blocked,
                 "review_kinds": review_kinds,
                 "review_retried": review_retried,
