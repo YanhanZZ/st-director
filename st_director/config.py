@@ -165,6 +165,7 @@ class Config:
     output_review_enabled: bool
     output_retry_enabled: bool
     output_retry_max: int
+    output_repetition_threshold: float
     stream_review_buffer_chars: int
     stream_safety_append: bool
     safety_mode: str
@@ -253,6 +254,7 @@ class Config:
             "tool_routing_enabled": self.tool_routing_enabled,
             "output_review_enabled": self.output_review_enabled,
             "output_retry_enabled": self.output_retry_enabled,
+            "output_repetition_threshold": self.output_repetition_threshold,
             "stream_review_buffer_chars": self.stream_review_buffer_chars,
             "stream_safety_append": self.stream_safety_append,
             "safety_mode": self.safety_mode,
@@ -396,7 +398,9 @@ def load_config() -> Config:
         output_review_enabled=_bool(env.get("OUTPUT_REVIEW_ENABLED"), True),
         output_retry_enabled=_bool(env.get("OUTPUT_RETRY_ENABLED"), False),
         output_retry_max=max(1, _num(env.get("OUTPUT_RETRY_MAX"), 1)),
-        # 流式首段短缓冲字数：0=完全零延迟透传；>0（如 80）时先缓冲首段做硬出戏/越界检查，
+        # 多轮自复读检测阈值（0~1，与上一条助手回复的字符 3-gram 相似度达到该值视为 hard 复读；<=0 关闭）
+        output_repetition_threshold=max(0.0, min(1.0, _num(env.get("OUTPUT_REPETITION_THRESHOLD"), 0.72))),
+        # 流式首段短缓冲字数：0=完全零延迟透传；>0（如 80）时先缓冲首段做硬出戏/越界/复读检查，
         # 命中且开启 OUTPUT_RETRY_ENABLED 时可在字节发给客户端前无缝重试。
         stream_review_buffer_chars=max(0, _num(env.get("STREAM_REVIEW_BUFFER_CHARS"), 0)),
         # 流式安全闭环兜底：输入侧触发危机/轻生关怀但流式回复未接住时，在 [DONE] 前补发关怀提示 chunk。

@@ -875,20 +875,112 @@ class Handler(BaseHTTPRequestHandler):
         record["response"] = extract_response(parsed) if isinstance(parsed, dict) else None
 
         # 输出侧审核 + 可选重试。必须在把响应发给客户端**之前**做完：
-        # 流式路径做不到这一点（字节已经发出去了），所以只有非流式能重试。
+        # 流式路径只能在首段缓冲窗口内重试（见 _stream_to_client）。
         if config.output_review_enabled:
-            review_result = self._review_output(record)
+            prev_assistant = self._last_assistant_text(forward_body.get("messages"))
+            review_result = self._review_output(record, previous_assistant=prev_assistant)
             if review_result.get("blocked"):
-                raw, record = self._maybe_retry(record, forward_body, raw, ts_start)
+                raw, record = self._maybe_retry(
+                    record, forward_body, raw, ts_start, previous_assistant=prev_assistant
+                )
 
         self._finalize(record, ts_start)
         self._send_bytes(status, raw, resp.headers.get("Content-Type"))
 
-    def _review_output(self, record: dict) -> dict:
+    @staticmethod
+    def _last_assistant_text(messages: list | None) -> str:
+        """从对话上下文里提取上一条助手回复文本（用于多轮自复读检测）。
+
+        只看最后一条 `user` 消息之前的最近一条非空 `assistant` 消息，
+        避免把 ST 续写（Continue / prefill）末尾的 `assistant` 当作上一轮回复。
+        """
+        if not isinstance(messages, list) or not messages:
+            return ""
+        last_user_idx = -1
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                last_user_idx = idx
+                break
+        search_end = last_user_idx if last_user_idx >= 0 else len(messages)
+        for idx in range(search_end - 1, -1, -1):
+            msg = messages[idx]
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            raw_content = msg.get("content")
+            if isinstance(raw_content, str):
+                text = raw_content.strip()
+            elif isinstance(raw_content, list):
+                parts = [
+                    str(item.get("text") or "")
+                    for item in raw_content
+                    if isinstance(item, dict) and item.get("type") == "text"
+                ]
+                text = "".join(parts).strip()
+            else:
+                text = ""
+            if text:
+                return text
+        return ""
+
+    @staticmethod
+    def _build_retry_body(
+        forward_body: dict,
+        first_content: str,
+        kinds: list[str],
+        *,
+        position: str = "tail_system",
+    ) -> dict:
+        """构造输出审核未通过时的重试请求体。
+
+        - 含 `repetition` 时给出明确的防复读纠正指令，并把重试请求的 `presence_penalty`
+          至少抬高到 0.8 以跳出复读吸引子；若仅因 `repetition` 触发，不把刚复读出的坏回复
+          再拼进 assistant 历史，避免在上下文里把复读模板再强化一遍。
+        - 其他问题（ooc / content / safety_gap）沿用「原消息 + 坏回复 + 纠正指令」结构。
+        """
+        kinds_text = "、".join(kinds)
+        has_repetition = "repetition" in kinds
+        if has_repetition:
+            correction_text = (
+                f"【纠正】你刚才的回复与上一轮高度重复（{kinds_text}），没有回应对方最新这句话。"
+                "请直接针对对方最新内容，用角色身份重新自然回复一次，换一种全新的表达与动作描写，"
+                "绝不要照抄或复述上一轮的句子。不要提及 AI、系统、提示词、记忆或任何内部机制，"
+                "也不要替对方说话。保持你一贯的语气和分寸。"
+            )
+        else:
+            correction_text = (
+                f"【纠正】你刚才的回复有问题（{kinds_text}），请用角色身份重新回答一次。"
+                "不要提及 AI、系统、提示词、记忆或任何内部机制，"
+                "也不要替对方说话。保持你一贯的语气和分寸。"
+            )
+
+        base_messages = list(forward_body.get("messages") or [])
+        if has_repetition and kinds == ["repetition"]:
+            messages = director.inject_system_messages(
+                base_messages, [correction_text], position=position
+            )
+        else:
+            messages = [
+                *base_messages,
+                {"role": "assistant", "content": first_content},
+                {"role": "system", "content": correction_text},
+            ]
+
+        retry_body = {**forward_body, "messages": messages}
+        if has_repetition:
+            try:
+                cur_pp = float(retry_body.get("presence_penalty") or 0.0)
+            except (TypeError, ValueError):
+                cur_pp = 0.0
+            if cur_pp < 0.8:
+                retry_body["presence_penalty"] = 0.8
+        return retry_body
+
+    def _review_output(self, record: dict, *, previous_assistant: str | None = None) -> dict:
         """输出侧审核。只检测，不改台词。
 
         两条路径都要过这一关：流式和非流式。非流式还能重试（见 _maybe_retry），
-        流式不行——字节已经发给客户端了。
+        流式在开启 STREAM_REVIEW_BUFFER_CHARS 时可在首段窗口内重试。
 
         返回审核结果；出错时返回空结果，审核失败不能阻断对话。
         """
@@ -898,8 +990,11 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(content, str) or not content.strip():
             return {}
 
+        if previous_assistant is None:
+            previous_assistant = self._last_assistant_text((record.get("request") or {}).get("messages"))
+
         try:
-            from .review import review as review_output
+            from .review import DEFAULT_REPETITION_THRESHOLD, review as review_output
 
             input_decision = None
             level = "standard"
@@ -909,7 +1004,16 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(note, dict) and "safety_level" in note:
                     level = note["safety_level"]
 
-            result = review_output(content, level=level, input_decision=input_decision)
+            rep_threshold = float(
+                getattr(config, "output_repetition_threshold", DEFAULT_REPETITION_THRESHOLD)
+            )
+            result = review_output(
+                content,
+                level=level,
+                input_decision=input_decision,
+                previous_assistant=previous_assistant or None,
+                repetition_threshold=rep_threshold,
+            )
         except Exception as err:  # 审核出错不阻断
             record["director"]["notes"].append({"hook": "outputReview", "error": str(err)})
             return {}
@@ -930,14 +1034,22 @@ class Handler(BaseHTTPRequestHandler):
             )
         return result.as_dict()
 
-    def _maybe_retry(self, record: dict, forward_body: dict, raw: bytes, ts_start: float):
+    def _maybe_retry(
+        self,
+        record: dict,
+        forward_body: dict,
+        raw: bytes,
+        ts_start: float,
+        *,
+        previous_assistant: str | None = None,
+    ):
         """输出侧审核不通过时，重新请求一次上游。
 
         只在**非流式**下有意义：流式的字节已经发给客户端了，收不回来。
-        所以流式路径只审核、只记信号，不重试。
+        流式若要重试需配置 `STREAM_REVIEW_BUFFER_CHARS > 0`。
 
         重试的做法是追加一条纠正指令，而不是改写原回复——**导演不写台词**。
-        纠正指令告诉模型「你刚才那句出戏了，请用角色身份重新回答」，具体怎么改是
+        纠正指令告诉模型「你刚才那句出戏/复读了，请用角色身份重新回答」，具体怎么改是
         上游模型和角色卡的事。
 
         返回 (最终给客户端的 raw, 更新后的 record)。
@@ -948,7 +1060,13 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(content, str) or not content.strip():
             return raw, record
 
-        from .review import review as review_output
+        from .review import DEFAULT_REPETITION_THRESHOLD, review as review_output
+
+        if previous_assistant is None:
+            previous_assistant = self._last_assistant_text(forward_body.get("messages"))
+        rep_threshold = float(
+            getattr(config, "output_repetition_threshold", DEFAULT_REPETITION_THRESHOLD)
+        )
 
         input_decision = None
         level = "standard"
@@ -958,7 +1076,13 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(note, dict) and "safety_level" in note:
                 level = note["safety_level"]
 
-        result = review_output(content, level=level, input_decision=input_decision)
+        result = review_output(
+            content,
+            level=level,
+            input_decision=input_decision,
+            previous_assistant=previous_assistant or None,
+            repetition_threshold=rep_threshold,
+        )
         record["director"]["notes"].append(
             {"hook": "outputReview", "blocked": True, "kinds": result.kinds}
         )
@@ -979,23 +1103,12 @@ class Handler(BaseHTTPRequestHandler):
         if record.get("retry_count", 0) >= config.output_retry_max:
             return raw, record
 
-        kinds = "、".join(result.kinds)
-        correction = {
-            "role": "system",
-            "content": (
-                f"【纠正】你刚才的回复有问题（{kinds}），请用角色身份重新回答一次。"
-                "不要提及 AI、系统、提示词、记忆或任何内部机制，"
-                "也不要替对方说话。保持你一贯的语气和分寸。"
-            ),
-        }
-        retry_body = {
-            **forward_body,
-            "messages": [
-                *(forward_body.get("messages") or []),
-                {"role": "assistant", "content": content},
-                correction,
-            ],
-        }
+        retry_body = self._build_retry_body(
+            forward_body,
+            content,
+            result.kinds,
+            position=getattr(config, "inject_position", "tail_system"),
+        )
 
         try:
             resp2, status2 = open_upstream(config, retry_body)
@@ -1034,7 +1147,11 @@ class Handler(BaseHTTPRequestHandler):
         # 重试的结果也要审一遍——模型可能第二次还是错的
         try:
             second = review_output(
-                response2["content"], level=level, input_decision=input_decision
+                response2["content"],
+                level=level,
+                input_decision=input_decision,
+                previous_assistant=previous_assistant or None,
+                repetition_threshold=rep_threshold,
             )
         except Exception:
             second = None
@@ -1212,6 +1329,11 @@ class Handler(BaseHTTPRequestHandler):
             if config.output_review_enabled
             else 0
         )
+        prev_assistant = self._last_assistant_text(
+            (forward_body or {}).get("messages") if isinstance(forward_body, dict) else None
+        )
+        if not prev_assistant:
+            prev_assistant = self._last_assistant_text((record.get("request") or {}).get("messages"))
 
         assembler = SseAssembler()
         buffering = buffer_chars > 0
@@ -1233,7 +1355,7 @@ class Handler(BaseHTTPRequestHandler):
                 write_chunk(data)
 
         def maybe_retry_buffered() -> bool:
-            """在首段缓冲窗口内检查硬出戏/越界；命中且允许重试时切换至新上游流。"""
+            """在首段缓冲窗口内检查硬出戏/越界/高复读；命中且允许重试时切换至新上游流。"""
             nonlocal resp, assembler, buffering, buffered_chunks, retried_stream, first_prefix_detail
             if not buffering:
                 return False
@@ -1254,10 +1376,20 @@ class Handler(BaseHTTPRequestHandler):
                 return False
 
             try:
-                from .review import review as review_output
+                from .review import DEFAULT_REPETITION_THRESHOLD, review as review_output
 
-                # 首段只看硬出戏与内容越界；safety_gap 要等整段说完才能判定
-                prefix_result = review_output(text, level=level, input_decision=None)
+                rep_threshold = float(
+                    getattr(config, "output_repetition_threshold", DEFAULT_REPETITION_THRESHOLD)
+                )
+                # 首段只看硬出戏、内容越界与首段高度复读；safety_gap 要等整段说完才能判定
+                prefix_result = review_output(
+                    text,
+                    level=level,
+                    input_decision=None,
+                    previous_assistant=prev_assistant or None,
+                    repetition_threshold=rep_threshold,
+                    prefix_mode=True,
+                )
             except Exception:
                 prefix_result = None
 
@@ -1267,23 +1399,12 @@ class Handler(BaseHTTPRequestHandler):
                 buffered_chunks.clear()
                 return False
 
-            kinds = "、".join(prefix_result.kinds)
-            correction = {
-                "role": "system",
-                "content": (
-                    f"【纠正】你刚才的回复有问题（{kinds}），请用角色身份重新回答一次。"
-                    "不要提及 AI、系统、提示词、记忆或任何内部机制，"
-                    "也不要替对方说话。保持你一贯的语气和分寸。"
-                ),
-            }
-            retry_body = {
-                **forward_body,
-                "messages": [
-                    *(forward_body.get("messages") or []),
-                    {"role": "assistant", "content": text},
-                    correction,
-                ],
-            }
+            retry_body = self._build_retry_body(
+                forward_body,
+                text,
+                prefix_result.kinds,
+                position=getattr(config, "inject_position", "tail_system"),
+            )
             try:
                 resp2, status2 = open_upstream(config, retry_body)
             except Exception as err:
@@ -1349,7 +1470,7 @@ class Handler(BaseHTTPRequestHandler):
         record["response"] = assembler.result()
         review_result: dict = {}
         if config.output_review_enabled:
-            review_result = self._review_output(record)
+            review_result = self._review_output(record, previous_assistant=prev_assistant)
             if retried_stream:
                 if not isinstance(record.get("signals"), dict):
                     record["signals"] = {}

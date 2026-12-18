@@ -345,6 +345,31 @@ class OutputReviewTest(unittest.TestCase):
         # mock 上游 echo 用户的原话，所以不会有关怀内容 —— 应该报闭环没闭上
         self.assertIn("safety_gap", signals.get("review_kinds", []), msg=str(signals))
 
+    def test_repetition_reply_triggers_retry_and_fixes(self):
+        """多轮自复读：第一次原样照抄上一条助手回复，应命中 repetition 并自动重试返回新回复。"""
+        prev = "我把刚冲好的气泡美式推到吧台边，窗外的雨声慢慢大了，要不要坐会儿再走？"
+        status, body = call_json(
+            "/v1/chat/completions",
+            {
+                "model": "st-director",
+                "messages": [
+                    {"role": "user", "content": "给我来杯气泡美式"},
+                    {"role": "assistant", "content": prev},
+                    {"role": "user", "content": "repeat:今天外面还下雨吗"},
+                ],
+            },
+        )
+        self.assertEqual(status, 200)
+        content = body["choices"][0]["message"]["content"]
+        self.assertIn("没下雨", content)
+        self.assertNotIn("气泡美式推到吧台边", content)
+        record = record_for("repeat:今天外面还下雨吗")
+        signals = record.get("signals", {})
+        self.assertTrue(signals.get("review_retried"), msg=str(signals))
+        self.assertTrue(signals.get("review_retry_fixed"), msg=str(signals))
+        first_detail = signals.get("review_first_detail") or []
+        self.assertTrue(any(d.get("kind") == "repetition" for d in first_detail), msg=str(first_detail))
+
 
 if __name__ == "__main__":
     unittest.main()

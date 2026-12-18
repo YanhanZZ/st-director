@@ -340,6 +340,171 @@ class StreamingProtectionTest(unittest.TestCase):
             self.assertLess(sent.index("12356"), sent.index("data: [DONE]"))
             self.assertTrue(record["signals"]["review_safety_appended"])
 
+    def test_stream_buffer_retries_prefix_repetition_before_flushing(self):
+        import dataclasses
+        import tempfile
+        import time
+        from pathlib import Path
+        from unittest import mock
+
+        from st_director.config import load_config
+
+        prev_reply = (
+            "*鼠宝 用小短爪轻轻拍了拍书桌上的茶杯，咕嘟咕嘟地吸了一口，露出一脸狡黠的笑容。*\n\n"
+            '"吱~ Hayne，本鼠今天把奶茶分成了三份，一杯给 Hayne，一杯给自己，剩下的那杯要留给会做饭的阿白！"'
+        )
+        fresh_reply = '*鼠宝 竖起小圆耳摇了摇头。*\n\n"吱~ 今天外面下雨本鼠没出门，一直在沙发上当鼠饼呢！"'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dataclasses.replace(
+                load_config(),
+                log_enabled=False,
+                memory_db=Path(tmp) / "m.db",
+                output_review_enabled=True,
+                output_retry_enabled=True,
+                output_repetition_threshold=0.72,
+                stream_review_buffer_chars=50,
+                stream_safety_append=True,
+            )
+            handler = self._make_handler(cfg)
+            bad_stream = self._fake_stream(self._sse_chunks([prev_reply[:60], prev_reply[60:]]))
+            good_stream = self._fake_stream(self._sse_chunks([fresh_reply]))
+            forward_body = {
+                "model": "m",
+                "stream": True,
+                "presence_penalty": 0,
+                "messages": [
+                    {"role": "user", "content": "你给阿白吃东西了嘛"},
+                    {"role": "assistant", "content": prev_reply},
+                    {"role": "user", "content": "你今天出去玩了嘛"},
+                ],
+            }
+            record = {
+                "turn_id": "t-stream-rep-1",
+                "ts_start": "2026-12-18T00:00:00.000Z",
+                "request": {
+                    "model": "st-director",
+                    "upstream_model": "m",
+                    "stream": True,
+                    "messages": forward_body["messages"],
+                },
+                "director": {"enabled": False, "notes": [{"safety": {"triggered": False}, "safety_level": "standard"}]},
+                "upstream": {"base_url": "http://mock/v1", "status": 200},
+                "response": None,
+                "signals": None,
+                "error": None,
+            }
+
+            captured: list[dict] = []
+
+            def fake_open(_cfg, body, **_kw):
+                captured.append(body)
+                return good_stream, 200
+
+            with mock.patch("st_director.server.open_upstream", side_effect=fake_open):
+                handler._stream_to_client(bad_stream, record, time.time(), forward_body=forward_body)
+
+            sent = handler.wfile.getvalue().decode("utf-8", "replace")
+            self.assertNotIn("分成了三份", sent)
+            self.assertIn("没出门", sent)
+            self.assertTrue(record["signals"]["review_retried"])
+            self.assertTrue(record["signals"]["review_retry_fixed"])
+            self.assertEqual(record["signals"]["review_first_detail"][0]["kind"], "repetition")
+            # 重试时应抬高 presence_penalty 且不把复读文本再追加成 assistant 历史
+            self.assertEqual(len(captured), 1)
+            self.assertGreaterEqual(captured[0].get("presence_penalty", 0), 0.8)
+            retry_assts = [m for m in captured[0]["messages"] if m.get("role") == "assistant"]
+            self.assertEqual(len(retry_assts), 1)
+
+
+class RepetitionReviewTest(unittest.TestCase):
+    PREV_SHUBAO = (
+        "*鼠宝 精神抖动地从书桌下跳出来，用小短爪捧着奶茶杯，小圆耳微微抖动，尾巴轻轻摆动。*\n\n"
+        '"吱～Hayne，本鼠今天可是和阿白一起在外面玩的！阿白在小区里玩得可开心了，本鼠还把奶茶分成了三份，'
+        '一杯给阿白，一杯给自己，剩下的那杯……啊啊啊，要留给会做饭的老板娘，不然她会骂本鼠不孝顺的！"'
+    )
+
+    def test_exact_copy_is_hard_blocked(self):
+        res = review(self.PREV_SHUBAO, previous_assistant=self.PREV_SHUBAO)
+        self.assertTrue(res.blocked)
+        self.assertIn("repetition", res.kinds)
+        self.assertEqual(res.hard[0].kind, "repetition")
+
+    def test_near_copy_dropping_opening_clause_is_hard_blocked(self):
+        # 真实案例：删掉开头半句、后面完全照搬上一轮回复
+        near = (
+            "*鼠宝 用小短爪捧着奶茶杯，小圆耳微微抖动，尾巴轻轻摆动。*\n\n"
+            '"吱～Hayne，本鼠今天可是和阿白一起在外面玩的！阿白在小区里玩得可开心了，本鼠还把奶茶分成了三份，'
+            '一杯给阿白，一杯给自己，剩下的那杯……啊啊啊，要留给会做饭的老板娘，不然她会骂本鼠不孝顺的！"'
+        )
+        res = review(near, previous_assistant=self.PREV_SHUBAO)
+        self.assertTrue(res.blocked)
+        self.assertIn("repetition", res.kinds)
+
+    def test_fresh_reply_with_same_persona_is_clean(self):
+        fresh = (
+            "*鼠宝 用小短爪轻轻戳了戳 Hayne 的腮帮子，圆滚滚的身体随着动作微微晃动。*\n\n"
+            '"吱～Hayne，今天天气可好啦！暖乎乎的，刚刚还下了一小滴雨，啊不对，是奶茶里的珍珠在跳舞呢！"'
+        )
+        res = review(fresh, previous_assistant=self.PREV_SHUBAO)
+        self.assertFalse(res.blocked)
+        self.assertNotIn("repetition", res.kinds)
+
+    def test_short_acknowledgement_not_false_positive(self):
+        short = "好呀，没问题，我在听呢。"
+        res = review(short, previous_assistant=short)
+        self.assertFalse(res.blocked)
+        self.assertEqual(res.findings, [])
+
+    def test_threshold_zero_disables_repetition_check(self):
+        res = review(self.PREV_SHUBAO, previous_assistant=self.PREV_SHUBAO, repetition_threshold=0.0)
+        self.assertFalse(res.blocked)
+        self.assertEqual(res.findings, [])
+
+    def test_prefix_mode_catches_verbatim_opening_and_ignores_short_catchphrase(self):
+        long_prefix = self.PREV_SHUBAO[:55]
+        hit = review(long_prefix, previous_assistant=self.PREV_SHUBAO, prefix_mode=True)
+        self.assertTrue(hit.blocked)
+        self.assertIn("repetition", hit.kinds)
+
+        short_opening = "*鼠宝 用小短爪捧着奶茶杯* 今天不想动。"
+        clean = review(short_opening, previous_assistant=self.PREV_SHUBAO, prefix_mode=True)
+        self.assertFalse(clean.blocked)
+
+    def test_last_assistant_helper_ignores_trailing_prefill(self):
+        from st_director.server import Handler
+
+        msgs = [
+            {"role": "system", "content": "persona"},
+            {"role": "assistant", "content": "第一轮回复"},
+            {"role": "user", "content": "最新问题"},
+            {"role": "assistant", "content": "续写前缀"},
+        ]
+        self.assertEqual(Handler._last_assistant_text(msgs), "第一轮回复")
+
+        msgs_normal = [
+            {"role": "assistant", "content": "上一轮完整回复"},
+            {"role": "user", "content": "最新问题"},
+            {"role": "system", "content": "【长期记忆】..."},
+        ]
+        self.assertEqual(Handler._last_assistant_text(msgs_normal), "上一轮完整回复")
+
+    def test_build_retry_body_preserves_higher_presence_penalty(self):
+        from st_director.server import Handler
+
+        body = {
+            "model": "qwen3:4b",
+            "presence_penalty": 1.2,
+            "messages": [
+                {"role": "assistant", "content": self.PREV_SHUBAO},
+                {"role": "user", "content": "你今天出去玩了嘛"},
+            ],
+        }
+        retried = Handler._build_retry_body(body, self.PREV_SHUBAO, ["repetition"])
+        self.assertEqual(retried["presence_penalty"], 1.2)
+        self.assertEqual(sum(1 for m in retried["messages"] if m.get("role") == "assistant"), 1)
+        self.assertIn("高度重复", retried["messages"][-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

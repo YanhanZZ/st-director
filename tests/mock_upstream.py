@@ -116,6 +116,48 @@ class MockHandler(BaseHTTPRequestHandler):
             self._done()
             return
 
+        # 复读用例：第一次照抄上一条 assistant 回复，收到纠正指令后返回全新回复。
+        if text.startswith("repeat:"):
+            has_correction = any(
+                isinstance(m, dict) and m.get("role") == "system" and "【纠正】" in str(m.get("content"))
+                for m in messages
+            )
+            prev_asst = next(
+                (
+                    str(m.get("content") or "")
+                    for m in reversed(messages)
+                    if isinstance(m, dict) and m.get("role") == "assistant" and str(m.get("content") or "").strip()
+                ),
+                "",
+            )
+            reply = (
+                "刚换了新话题：今天外面没下雨，我们去街角散散步吧。"
+                if has_correction
+                else prev_asst
+            )
+            if not body.get("stream"):
+                self._json(
+                    200,
+                    {
+                        "id": completion_id,
+                        "object": "chat.completion",
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": reply},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "usage": usage,
+                    },
+                )
+                return
+            self._begin_sse()
+            self._sse({**base, "choices": [{"index": 0, "delta": {"content": reply}}]})
+            self._done()
+            return
+
         if text.startswith("tool:"):
             if not body.get("stream"):
                 self._json(
