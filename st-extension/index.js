@@ -430,9 +430,10 @@ function renderHealth(health) {
     }
 
     const dups = Number(health.duplicate_pairs || 0);
+    const dupEps = Number(health.duplicate_episodes || 0);
     const stale = Number(health.stale_loops || 0);
     const conflicts = Number(health.unresolved_conflicts || 0);
-    const issues = dups + stale + conflicts;
+    const issues = dups + dupEps + stale + conflicts;
 
     const badge = el('span', {
         class: issues === 0 ? 'std-health-badge ok' : 'std-health-badge warn',
@@ -440,7 +441,7 @@ function renderHealth(health) {
     });
 
     const metaText =
-        `疑似重复 ${dups} · 待清理待办 ${stale}`
+        `重复事实 ${dups} · 重复事件 ${dupEps} · 待清理待办 ${stale}`
         + `（已完成 ${Number(health.episode_completed_loops || 0)} / 超期 ${Number(health.overdue_loops || 0)}）`
         + ` · 未决冲突 ${conflicts} · 事件 ${Number(health.episodes || 0)}`;
 

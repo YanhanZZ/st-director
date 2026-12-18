@@ -472,5 +472,70 @@ class ReActConsolidationTest(unittest.TestCase):
         self.assertTrue(responses[-1][1]["dry_run"])
 
 
+class EpisodeDedupAndArchiveTest(unittest.TestCase):
+    """验证事件同日写入去重与离线重复事件识别/可逆归档。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = MemoryStore(Path(self.tmp.name) / "memory.sqlite3")
+        self.addCleanup(self.store.close)
+
+    def test_add_episodes_dedups_same_day_canonical_and_enriches_valence(self):
+        n1 = self.store.add_episodes(
+            "t1",
+            "2026-12-07T08:00:00Z",
+            [{"summary": "用户今天被上司骂了，很难受", "actors": ["用户"], "valence": 0.0}],
+        )
+        # 同日不同 turn_id、去掉「今天」前缀且带真实情绪价 -> 不新增重复行，但补全 valence
+        n2 = self.store.add_episodes(
+            "t2",
+            "2026-12-07T09:00:00Z",
+            [{"summary": "用户被上司骂了，很难受", "actors": ["用户"], "valence": -0.6}],
+        )
+        self.assertEqual(n1, 1)
+        self.assertEqual(n2, 0)
+        eps = self.store.list_episodes()
+        self.assertEqual(len(eps), 1)
+        self.assertAlmostEqual(eps[0]["valence"], -0.6)
+
+    def test_consolidate_archives_cross_day_duplicate_episodes_keeping_emotional_one(self):
+        from st_director.memory.consolidate import find_duplicate_episodes
+
+        # 模拟跨午夜/清理降级导致的重复事件（带情绪的 12-07 与 valence=0 的 12-08）
+        self.store.add_episodes(
+            "t1",
+            "2026-12-07T23:50:00Z",
+            [{"summary": "用户被上司骂了，很难受", "actors": ["用户"], "valence": -0.6}],
+        )
+        self.store.add_episodes(
+            "t2",
+            "2026-12-08T00:05:00Z",
+            [{"summary": "用户今天被上司骂了，很难受", "actors": ["用户"], "valence": 0.0}],
+        )
+        # 5 天后的相似事件不应被误合并
+        self.store.add_episodes(
+            "t3",
+            "2026-12-15T10:00:00Z",
+            [{"summary": "用户被上司骂了，很难受", "actors": ["用户"], "valence": -0.5}],
+        )
+
+        pairs = find_duplicate_episodes(self.store, threshold=0.75, max_day_gap=2)
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0]["keep_summary"], "用户被上司骂了，很难受")
+        self.assertEqual(pairs[0]["drop_summary"], "用户今天被上司骂了，很难受")
+
+        health = analyze_health(self.store)
+        self.assertEqual(health["duplicate_episodes"], 1)
+
+        report = run_consolidate(self.store, mode="rule", dry_run=False)
+        self.assertEqual(len(report.actions), 1)
+        self.assertEqual(report.actions[0].kind, "archive_duplicate_episode")
+        self.assertEqual(len(self.store.list_episodes()), 2)
+        self.assertEqual(self.store.stats()["episodes"], 2)
+        self.assertEqual(self.store.stats()["episodes_archived"], 1)
+        self.assertEqual(len(self.store.list_episodes(include_archived=True)), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

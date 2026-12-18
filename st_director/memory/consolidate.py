@@ -19,7 +19,7 @@ from datetime import date, datetime, timezone
 
 from ..upstream import open_structured_upstream, open_upstream, resolve_model
 from .extract import _extract_json_object, clip, detect_closed_loops
-from .store import MemoryStore, normalize
+from .store import MemoryStore, normalize, normalize_episode_summary
 
 MAX_OBSERVATION_CHARS = 2400
 _PROMOTABLE_KINDS = ("user_fact", "user_preference")
@@ -43,8 +43,10 @@ REACT_SYSTEM_PROMPT = """你是离线记忆整理代理（Memory Consolidation A
 - `list_open_loops(status="open", limit=30)`：列出未闭合待办。
 - `list_conflicts(limit=20)`：列出未解决冲突。
 - `find_duplicate_facts(threshold=0.65)`：扫描疑似重复事实对。
+- `find_duplicate_episodes(threshold=0.75, max_day_gap=2)`：扫描相近日期内重复或近重复的事件卡片。
 - `find_stale_loops(stale_days=14)`：扫描超期或已在事件中完成的待办。
 - `retract_duplicate_fact(keep_id, drop_id, reason)`：保留 `keep_id`，将冗余的 `drop_id` 标记为撤回。
+- `archive_duplicate_episode(keep_id, drop_id, reason)`：保留 `keep_id`，将冗余事件 `drop_id` 标记为归档（可逆）。
 - `close_open_loop(loop_id, status, reason)`：闭合待办，`status` 只能是 `"done"` 或 `"dropped"`。
 - `adjudicate_conflict(conflict_id, decision, reason)`：裁决冲突，`decision` 只能是 `"trust_a"` / `"trust_b"` / `"keep_both"` / `"drop_both"`。
 - `promote_fact(kind, subject, predicate, obj, statement, evidence_episode_ids, reason)`：从多条真实事件提炼一条稳定事实（`kind` 仅限 `"user_fact"` 或 `"user_preference"`）。
@@ -129,7 +131,8 @@ class ConsolidationReport:
             f"事件 {self.health_before.get('episodes', 0)} · "
             f"待办 {self.health_before.get('open_loops', 0)} · "
             f"未决冲突 {self.health_before.get('unresolved_conflicts', 0)} · "
-            f"疑似重复 {self.health_before.get('duplicate_pairs', 0)} · "
+            f"重复事实 {self.health_before.get('duplicate_pairs', 0)} · "
+            f"重复事件 {self.health_before.get('duplicate_episodes', 0)} · "
             f"待清理待办 {self.health_before.get('stale_loops', 0)}",
             f"  整理后：活跃事实 {self.health_after.get('active_facts', 0)} · "
             f"事件 {self.health_after.get('episodes', 0)} · "
@@ -260,6 +263,89 @@ def find_duplicate_facts(
     return pairs[:limit]
 
 
+def find_duplicate_episodes(
+    store: MemoryStore,
+    *,
+    threshold: float = 0.75,
+    max_day_gap: int = 2,
+    scope: str = "",
+    limit: int = 30,
+) -> list[dict]:
+    """扫描相近日期内重复或近重复的活跃事件卡片（零外部依赖）。
+
+    按「带非零情绪价优先 -> 摘要更完整 -> id 较新」选出保留项，
+    将其余冗余事件配对输出，避免 N 条同内容事件产生 C(N,2) 组冗余组合。
+    """
+    episodes = store.list_episodes(limit=300, scope=scope)
+    if len(episodes) < 2:
+        return []
+
+    def _rank_key(ep: dict) -> tuple:
+        val = abs(float(ep.get("valence") or 0.0))
+        summary = str(ep.get("summary") or "")
+        return (1 if val > 1e-6 else 0, round(val, 3), len(summary), int(ep["id"]))
+
+    ordered = sorted(episodes, key=_rank_key, reverse=True)
+    dropped: set[int] = set()
+    pairs: list[dict] = []
+
+    for i, keep in enumerate(ordered):
+        keep_id = int(keep["id"])
+        if keep_id in dropped:
+            continue
+        keep_canon = normalize_episode_summary(keep.get("summary"))
+        if len(keep_canon) < 3:
+            continue
+        keep_bg = _char_bigrams(keep_canon)
+        keep_day = _parse_date(keep.get("turn_ts"))
+        keep_scope = str(keep.get("scope") or "default")
+
+        for j in range(i + 1, len(ordered)):
+            drop = ordered[j]
+            drop_id = int(drop["id"])
+            if drop_id in dropped:
+                continue
+            if str(drop.get("scope") or "default") != keep_scope:
+                continue
+            drop_day = _parse_date(drop.get("turn_ts"))
+            if keep_day is not None and drop_day is not None:
+                if abs((keep_day - drop_day).days) > max_day_gap:
+                    continue
+
+            drop_canon = normalize_episode_summary(drop.get("summary"))
+            if len(drop_canon) < 3:
+                continue
+            if keep_canon == drop_canon:
+                sim = 1.0
+            else:
+                sim = _jaccard(keep_bg, _char_bigrams(drop_canon))
+                if min(len(keep_canon), len(drop_canon)) >= 4 and (
+                    keep_canon in drop_canon or drop_canon in keep_canon
+                ):
+                    sim = max(sim, 0.88)
+
+            if sim < threshold:
+                continue
+
+            dropped.add(drop_id)
+            pairs.append(
+                {
+                    "keep_id": keep_id,
+                    "drop_id": drop_id,
+                    "similarity": round(sim, 3),
+                    "keep_summary": keep.get("summary"),
+                    "drop_summary": drop.get("summary"),
+                    "keep_ts": keep.get("turn_ts"),
+                    "drop_ts": drop.get("turn_ts"),
+                }
+            )
+            if len(pairs) >= limit:
+                return pairs
+
+    pairs.sort(key=lambda item: (-item["similarity"], item["drop_id"]))
+    return pairs[:limit]
+
+
 def find_stale_loops(
     store: MemoryStore,
     *,
@@ -342,6 +428,7 @@ def analyze_health(
     open_loops = store.list_open_loops("open", limit=200, scope=scope)
     conflicts = store.list_conflicts(unresolved_only=True, limit=100)
     dups = find_duplicate_facts(store, threshold=dup_threshold, scope=scope, limit=50)
+    dup_eps = find_duplicate_episodes(store, threshold=0.75, scope=scope, limit=50)
     stale = find_stale_loops(store, today=today, stale_days=stale_days, scope=scope)
     ep_completed = sum(1 for item in stale if item["reason_kind"] == "episode_completed")
     overdue = sum(1 for item in stale if item["reason_kind"] == "overdue")
@@ -352,6 +439,7 @@ def analyze_health(
         "open_loops": len(open_loops),
         "unresolved_conflicts": len(conflicts),
         "duplicate_pairs": len(dups),
+        "duplicate_episodes": len(dup_eps),
         "stale_loops": len(stale),
         "episode_completed_loops": ep_completed,
         "overdue_loops": overdue,
@@ -417,8 +505,10 @@ class ConsolidationToolkit:
             "list_open_loops": self._tool_list_open_loops,
             "list_conflicts": self._tool_list_conflicts,
             "find_duplicate_facts": self._tool_find_duplicate_facts,
+            "find_duplicate_episodes": self._tool_find_duplicate_episodes,
             "find_stale_loops": self._tool_find_stale_loops,
             "retract_duplicate_fact": self._tool_retract_duplicate_fact,
+            "archive_duplicate_episode": self._tool_archive_duplicate_episode,
             "close_open_loop": self._tool_close_open_loop,
             "adjudicate_conflict": self._tool_adjudicate_conflict,
             "promote_fact": self._tool_promote_fact,
@@ -516,6 +606,15 @@ class ConsolidationToolkit:
         pairs = find_duplicate_facts(self.store, threshold=threshold, scope=self.scope)
         return {"ok": True, "count": len(pairs), "pairs": pairs}, False
 
+    def _tool_find_duplicate_episodes(self, params: dict) -> tuple[dict, bool]:
+        threshold = float(params.get("threshold") or 0.75)
+        threshold = max(0.4, min(0.99, threshold))
+        max_day_gap = max(0, int(params.get("max_day_gap") if params.get("max_day_gap") is not None else 2))
+        pairs = find_duplicate_episodes(
+            self.store, threshold=threshold, max_day_gap=max_day_gap, scope=self.scope
+        )
+        return {"ok": True, "count": len(pairs), "pairs": pairs}, False
+
     def _tool_find_stale_loops(self, params: dict) -> tuple[dict, bool]:
         stale_days = max(1, int(params.get("stale_days") or self.stale_days))
         items = find_stale_loops(self.store, today=self.today, stale_days=stale_days, scope=self.scope)
@@ -558,6 +657,40 @@ class ConsolidationToolkit:
 
         applied = self.store.retract_fact(drop_id, note)
         self._record_action("retract_duplicate", drop_id, detail, applied=applied)
+        return {"ok": applied, "keep_id": keep_id, "drop_id": drop_id}, applied
+
+    def _tool_archive_duplicate_episode(self, params: dict) -> tuple[dict, bool]:
+        ok_budget, err = self._can_mutate()
+        if not ok_budget:
+            return {"ok": False, "error": err}, False
+
+        try:
+            keep_id = int(params["keep_id"])
+            drop_id = int(params["drop_id"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "error": "keep_id 和 drop_id 必须是整数"}, False
+
+        if keep_id == drop_id:
+            return {"ok": False, "error": "keep_id 和 drop_id 不能相同"}, False
+
+        keep = self.store.conn.execute("SELECT * FROM episodes WHERE id=?", (keep_id,)).fetchone()
+        drop = self.store.conn.execute("SELECT * FROM episodes WHERE id=?", (drop_id,)).fetchone()
+        if keep is None or keep["status"] != "active":
+            return {"ok": False, "error": f"保留事件 #{keep_id} 不存在或非活跃"}, False
+        if drop is None or drop["status"] != "active":
+            return {"ok": False, "error": f"待归档事件 #{drop_id} 不存在或非活跃"}, False
+        if str(keep["scope"] or "default") != str(drop["scope"] or "default"):
+            return {"ok": False, "error": "不能跨角色 scope 归档事件"}, False
+
+        reason = clip(normalize(params.get("reason")) or "重复事件", 120)
+        note = f"由整理代理归档至 #{keep_id}：{reason}"
+        detail = f"归档事件 #{drop_id}「{drop['summary']}」（保留 #{keep_id}「{keep['summary']}」；{reason}）"
+        if self.dry_run:
+            self._record_action("archive_duplicate_episode", drop_id, detail, applied=False)
+            return {"ok": True, "dry_run": True, "keep_id": keep_id, "drop_id": drop_id}, True
+
+        applied = self.store.archive_episode(drop_id, note)
+        self._record_action("archive_duplicate_episode", drop_id, detail, applied=applied)
         return {"ok": applied, "keep_id": keep_id, "drop_id": drop_id}, applied
 
     def _tool_close_open_loop(self, params: dict) -> tuple[dict, bool]:
@@ -809,6 +942,35 @@ def run_rule_consolidation(
             )
         )
 
+    # 3) 归档高置信度重复事件（similarity >= 0.80）
+    dup_eps = find_duplicate_episodes(toolkit.store, threshold=0.80, scope=toolkit.scope)
+    archived_ep_ids: set[int] = set()
+    for pair in dup_eps:
+        if toolkit.mutated_count >= toolkit.max_actions:
+            break
+        keep_id, drop_id = pair["keep_id"], pair["drop_id"]
+        if keep_id in archived_ep_ids or drop_id in archived_ep_ids:
+            continue
+        args = {
+            "keep_id": keep_id,
+            "drop_id": drop_id,
+            "reason": f"重复事件（相似度 {pair['similarity']:.2f}）",
+        }
+        obs, mutated = toolkit.execute("archive_duplicate_episode", args)
+        if mutated:
+            archived_ep_ids.add(drop_id)
+        step_no += 1
+        steps.append(
+            ReActStep(
+                step=step_no,
+                thought=f"规则检测到事件 #{drop_id} 与 #{keep_id} 重复（{pair['similarity']:.2f}）",
+                action="archive_duplicate_episode",
+                args=args,
+                observation=obs,
+                mutated=mutated,
+            )
+        )
+
     return steps
 
 
@@ -877,6 +1039,7 @@ def _needs_llm_pass(health: dict) -> bool:
     """在 hybrid 模式下，如果规则预整理后已无待办/冲突/疑似重复且事件很少，跳过 LLM 省开销。"""
     return bool(
         health.get("duplicate_pairs")
+        or health.get("duplicate_episodes")
         or health.get("unresolved_conflicts")
         or health.get("stale_loops")
         or int(health.get("episodes") or 0) >= 5

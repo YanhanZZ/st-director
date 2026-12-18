@@ -418,5 +418,106 @@ class CombinedTest(unittest.TestCase):
         self.assertEqual(len(warnings), 4)
 
 
+class RealWorldLeaksRegressionTest(unittest.TestCase):
+    """钉住真实记忆库里抓到的 4 类伪事实（问句取值 / 疑问谓词 / 提问陈述 / 系统日期泄漏）。"""
+
+    def test_blocks_four_real_world_leaked_facts(self):
+        cases = [
+            (
+                "你一般几点钟睡觉？",
+                {
+                    "kind": "user_fact",
+                    "subject": "用户",
+                    "predicate": "睡觉时间",
+                    "object": "几点钟",
+                    "statement": "用户一般几点钟睡觉",
+                },
+            ),
+            (
+                "你还记得我养的那只狗吗？",
+                {
+                    "kind": "user_fact",
+                    "subject": "用户",
+                    "predicate": "是否记得",
+                    "object": "养的那只狗",
+                    "statement": "用户记得养的那只狗",
+                },
+            ),
+            (
+                "明天会下雨吗？",
+                {
+                    "kind": "user_fact",
+                    "subject": "用户",
+                    "predicate": "是否下雨",
+                    "object": "明天",
+                    "statement": "用户问明天是否会下雨",
+                },
+            ),
+            (
+                "今天天气不错",
+                {
+                    "kind": "user_fact",
+                    "subject": "用户",
+                    "predicate": "时间",
+                    "object": "2026-12-08",
+                    "statement": "用户今天是2026-12-08",
+                },
+            ),
+        ]
+        for user_text, item in cases:
+            kept, _, warns = apply_guards([item], [], user_text)
+            self.assertEqual(kept, [], msg=f"应拦截真实伪事实：{user_text} -> {item}")
+            self.assertTrue(warns)
+
+    def test_preserves_valid_declarative_boolean_and_explicit_dates(self):
+        # 陈述句里的「是否讨厌」（如 chg_03「我其实不讨厌香菜」）不能被误杀
+        kept1, _, _ = apply_guards(
+            [
+                {
+                    "kind": "user_fact",
+                    "subject": "用户",
+                    "predicate": "是否讨厌",
+                    "object": "香菜",
+                    "statement": "用户不讨厌香菜",
+                }
+            ],
+            [],
+            "我其实不讨厌香菜",
+        )
+        self.assertEqual(len(kept1), 1)
+
+        # 用户自己说出具体生日日期不能被误杀
+        kept2, _, _ = apply_guards(
+            [
+                {
+                    "kind": "user_fact",
+                    "subject": "用户",
+                    "predicate": "生日",
+                    "object": "1998-05-01",
+                    "statement": "用户生日是1998-05-01",
+                }
+            ],
+            [],
+            "我的生日是 1998-05-01",
+        )
+        self.assertEqual(len(kept2), 1)
+
+        # 含「哪」字的片名不能被误杀
+        kept3, _, _ = apply_guards(
+            [
+                {
+                    "kind": "user_preference",
+                    "subject": "用户",
+                    "predicate": "喜欢",
+                    "object": "哪吒",
+                    "statement": "用户喜欢哪吒",
+                }
+            ],
+            [],
+            "我很喜欢看哪吒",
+        )
+        self.assertEqual(len(kept3), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
