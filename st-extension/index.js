@@ -283,6 +283,7 @@ async function refresh({ silent = false } = {}) {
         renderConflicts(conflicts.conflicts || []);
         renderFlagged(flagged.flagged || []);
         renderIntents(intents.intents || []);
+        await refreshProactive();
     } catch (error) {
         if (silent) {
             console.debug('[st-director] 自动刷新跳过：', error && error.message);
@@ -960,10 +961,43 @@ async function speakProactive(message) {
     }
 }
 
+async function triggerProactivePlan(force = false) {
+    try {
+        setStatus(force ? '正在强制检查到点提醒…' : '正在检查到点提醒…');
+        const result = await api('/proactive/plan', {
+            method: 'POST',
+            body: JSON.stringify({ force: Boolean(force) }),
+        });
+        const created = Array.isArray(result.created) ? result.created.length : 0;
+        if (created > 0) {
+            setStatus(`已排入 ${created} 条到点主动消息`);
+        } else {
+            setStatus(`主动检查：${result.reason || '暂无可触发的到点待办'}`);
+        }
+        await refreshProactive();
+    } catch (error) {
+        setStatus(`检查主动提醒失败：${error.message}`, true);
+    }
+}
+
 function renderProactive(messages) {
     const box = document.getElementById('std_proactive');
     if (!box) return;
     box.replaceChildren();
+    box.append(
+        el('div', { class: 'std-item-actions' }, [
+            el('button', {
+                class: 'menu_button',
+                text: '检查到点提醒',
+                onclick: () => triggerProactivePlan(false),
+            }),
+            el('button', {
+                class: 'menu_button',
+                text: '立即触发（忽略冷却）',
+                onclick: () => triggerProactivePlan(true),
+            }),
+        ]),
+    );
     if (!messages.length) {
         box.append(el('div', { class: 'std-empty', text: '没有待发的主动消息。' }));
         return;

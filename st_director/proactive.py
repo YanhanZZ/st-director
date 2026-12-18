@@ -240,14 +240,15 @@ def plan(
     }
 
 
+_INJECTED_SYSTEM_TAGS = ("【长期记忆】", "【关系状态】", "【安全边界", "【表达微调】", "【前情提要】")
+
+
 def draft_message(config: Config, message: dict, *, llm=None) -> str:
     """按最近一次轨迹里的角色设定拟一稿台词。没有轨迹就用中性口吻。"""
-    from .memory.extract import call_llm
-    from .upstream import resolve_model
+    from .upstream import open_upstream, resolve_model
 
     persona = ""
-    activity = last_user_activity(config, datetime.now(timezone.utc))
-    for path in sorted(Path(config.log_dir).glob("*.jsonl"), reverse=True):
+    for path in sorted(Path(config.log_dir).glob("trajectory-*.jsonl"), reverse=True):
         try:
             lines = path.read_text(encoding="utf-8").strip().splitlines()
         except OSError:
@@ -257,13 +258,17 @@ def draft_message(config: Config, message: dict, *, llm=None) -> str:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            systems = [
-                str(m.get("content"))
-                for m in (record.get("request") or {}).get("messages") or []
-                if isinstance(m, dict) and m.get("role") == "system"
-            ]
-            # 注入的记忆 / 关系块不是人设，别带进来
-            persona = "\n\n".join(s for s in systems if "【长期记忆】" not in s and "【关系状态】" not in s)
+            systems = []
+            for m in (record.get("request") or {}).get("messages") or []:
+                if not isinstance(m, dict) or m.get("role") != "system":
+                    continue
+                s = str(m.get("content") or "")
+                if "[Example Chat]" in s or "[Start a new Chat]" in s:
+                    break
+                if any(tag in s for tag in _INJECTED_SYSTEM_TAGS):
+                    continue
+                systems.append(s)
+            persona = "\n\n".join(systems)
             if persona:
                 break
         if persona:
@@ -273,15 +278,38 @@ def draft_message(config: Config, message: dict, *, llm=None) -> str:
         {
             "role": "system",
             "content": (persona or "你是一个温和、有分寸的陪伴型角色。")
-            + "\n\n现在轮到你主动说一句话。只输出这一句话本身，不要解释，不要引号，不要动作描写。",
+            + "\n\n现在轮到你主动开口说一两句话，保持你原本的角色语气即可；不要解释，也不要复述导演指令本身。",
         },
         {"role": "user", "content": message["directive"]},
     ]
     if llm is not None:
         return llm(messages).strip()
 
+    # 拟稿走自然语言对话通道（不传 MEMORY_REASONING_EFFORT=none）：
+    # 实测本机 Ollama qwen3:4b 在非 JSON 对话下传 reasoning_effort=none 会关闭 <think> 分离，
+    # 导致整段内心推理直接泄进草稿；保留正常思考分离并给足 max_tokens=2048 即可拿到干净台词。
     model = resolve_model(config, config.proactive_model or (config.model_ids[-1] if config.model_ids else None))
-    return call_llm(config, messages, model=model, max_tokens=200, json_mode=False).strip()
+    payload: dict = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.7,
+        "max_tokens": 2048,
+        "stream": False,
+    }
+    resp, status = open_upstream(config, payload, timeout=120.0)
+    try:
+        raw = resp.read()
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    if not 200 <= status < 300:
+        raise RuntimeError(f"主动消息拟稿失败：HTTP {status}")
+    parsed = json.loads(raw.decode("utf-8"))
+    choices = parsed.get("choices") or []
+    content = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+    return str(content).strip()
 
 
 def run_worker(

@@ -310,6 +310,56 @@ class DraftTest(unittest.TestCase):
             self.assertNotIn("【长期记忆】", seen["system"])
             self.assertNotIn("【关系状态】", seen["system"])
 
+    def test_draft_skips_safety_anticliche_and_does_not_force_reasoning_none(self):
+        import io
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_config(tmp)
+            config.upstream_model = ""
+            config.model_map = {}
+            config.model_ids = ["qwen3:4b"]
+            log = config.log_dir / "trajectory-2026-12-18.jsonl"
+            log.write_text(
+                json.dumps(
+                    {
+                        "ts_start": "2026-12-18T09:00:00Z",
+                        "request": {
+                            "messages": [
+                                {"role": "system", "content": "你是鼠宝。"},
+                                {"role": "system", "content": "【前情提要】旧历史"},
+                                {"role": "system", "content": "【安全边界·标准】不鼓励依赖"},
+                                {"role": "system", "content": "【表达微调】换个开场"},
+                                {"role": "user", "content": "你好"},
+                            ]
+                        },
+                        "response": {"content": "…"},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            captured = {}
+
+            def fake_open(_cfg, payload, **_kw):
+                captured.update(payload)
+                raw = json.dumps(
+                    {"choices": [{"message": {"content": "吱～晚上那杯热奶茶喝上了吗？"}}]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                return io.BytesIO(raw), 200
+
+            with mock.patch("st_director.upstream.open_upstream", side_effect=fake_open):
+                draft = proactive.draft_message(config, {"directive": "问问热奶茶"})
+
+            self.assertEqual(draft, "吱～晚上那杯热奶茶喝上了吗？")
+            sys_text = captured["messages"][0]["content"]
+            self.assertIn("鼠宝", sys_text)
+            for tag in ("【前情提要】", "【安全边界", "【表达微调】"):
+                self.assertNotIn(tag, sys_text)
+            self.assertNotIn("reasoning_effort", captured)
+            self.assertGreaterEqual(captured.get("max_tokens", 0), 1024)
+
 
 class WorkerTest(unittest.TestCase):
     def test_worker_plans_once(self):
