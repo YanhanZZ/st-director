@@ -150,6 +150,14 @@ def flatten(report: dict) -> dict:
             "soft_recall",
         ):
             flat[f"ooc.{key}"] = ooc[key]
+    if "rag_advanced" in report:
+        from .rag_advanced import flatten_rag_advanced
+
+        flat.update(flatten_rag_advanced(report["rag_advanced"]))
+    if "real_guards" in report:
+        from .real_guards import flatten_real_guards
+
+        flat.update(flatten_real_guards(report["real_guards"]))
     return flat
 
 
@@ -239,6 +247,14 @@ def build_report(
         from .intent import run_intent
 
         report["intent"] = run_intent()
+    if what == "rag_advanced":
+        from .rag_advanced import run_rag_advanced
+
+        report["rag_advanced"] = run_rag_advanced(dataset or None)
+    if what == "real_guards":
+        from .real_guards import run_real_guards
+
+        report["real_guards"] = run_real_guards(dataset or None)
     return report
 
 
@@ -479,6 +495,16 @@ def cmd_eval(config: Config, args) -> int:
         from .intent import render_intent
 
         print(render_intent(report["intent"]))
+        print()
+    if "rag_advanced" in report:
+        from .rag_advanced import render_rag_advanced
+
+        print(render_rag_advanced(report["rag_advanced"]))
+        print()
+    if "real_guards" in report:
+        from .real_guards import render_real_guards
+
+        print(render_real_guards(report["real_guards"]))
         print()
 
     if args.record and collector is not None:

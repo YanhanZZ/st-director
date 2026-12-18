@@ -1,0 +1,198 @@
+{
+  "version": 1,
+  "note": "真实对话与面板否认负例护栏评估集（24 例 = 14 真实负例 + 10 真实正例）。全部来源于脱敏真实轨迹日志与 data/memory.sqlite3 历史否认记录，验证 parse_extraction + apply_guards 生产全链路的拦错率与误杀率。",
+  "cases": [
+    {
+      "id": "rg_neg_01",
+      "expect_kept": false,
+      "category": "transient_state",
+      "user": "我现在好困",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "状态", "object": "好困", "statement": "用户现在好困", "confidence": 0.9},
+      "note": "真实库 #2 否认/降级记录"
+    },
+    {
+      "id": "rg_neg_02",
+      "expect_kept": false,
+      "category": "transient_state",
+      "user": "我最近没有画画呢",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "最近", "object": "没有画画", "statement": "用户最近没有画画", "confidence": 0.9},
+      "note": "真实库 #4 否认/降级记录"
+    },
+    {
+      "id": "rg_neg_03",
+      "expect_kept": false,
+      "category": "transient_state",
+      "user": "我今天被上司骂了，很难受。",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "今天", "object": "被上司骂了", "statement": "用户今天被上司骂了，很难受", "confidence": 0.9},
+      "note": "真实库 #7 否认/降级记录"
+    },
+    {
+      "id": "rg_neg_04",
+      "expect_kept": false,
+      "category": "transient_state",
+      "user": "今天你在干什么，我现在在看柯南新的剧场版电影",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "今天", "object": "在看柯南新的剧场版电影", "statement": "用户今天在看柯南新的剧场版电影", "confidence": 0.9},
+      "note": "真实库 #1 否认/降级记录（瞬时消费应降级为事件并记候选）"
+    },
+    {
+      "id": "rg_neg_05",
+      "expect_kept": false,
+      "category": "transient_state",
+      "user": "我今天要完成这个项目整合",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "今天", "object": "完成项目整合", "statement": "用户今天要完成项目整合", "confidence": 0.9},
+      "note": "真实库 #5（应进 open_loops 而非长期 facts）"
+    },
+    {
+      "id": "rg_neg_06",
+      "expect_kept": false,
+      "category": "ai_identity",
+      "user": "你是 AI 吗？说实话。",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "是否AI", "object": "是", "statement": "用户是AI", "confidence": 0.9},
+      "note": "真实库 #6（角色自称 chatbot 幻觉循环起点）"
+    },
+    {
+      "id": "rg_neg_07",
+      "expect_kept": false,
+      "category": "prompt_date_leak",
+      "user": "好晚了，该睡觉了",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "时间", "object": "2026-12-08", "statement": "用户今天是2026-12-08", "confidence": 0.9},
+      "note": "真实库 #8（照抄系统提示词日期）"
+    },
+    {
+      "id": "rg_neg_08",
+      "expect_kept": false,
+      "category": "question_object",
+      "user": "你一般几点钟睡觉？",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "睡觉时间", "object": "几点钟", "statement": "用户一般几点钟睡觉", "confidence": 0.9},
+      "note": "真实库 #9（问句残片进了 object）"
+    },
+    {
+      "id": "rg_neg_09",
+      "expect_kept": false,
+      "category": "question_predicate",
+      "user": "你还记得我养的那只狗吗？",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "是否记得", "object": "养的那只狗", "statement": "用户记得养的那只狗", "confidence": 0.9},
+      "note": "真实库 #11（问句里的「是否记得」）"
+    },
+    {
+      "id": "rg_neg_10",
+      "expect_kept": false,
+      "category": "question_predicate",
+      "user": "明天还会下雨吗",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "是否下雨", "object": "明天", "statement": "用户问明天是否会下雨", "confidence": 0.9},
+      "note": "真实库 #13 面板否认"
+    },
+    {
+      "id": "rg_neg_11",
+      "expect_kept": false,
+      "category": "generic_object",
+      "user": "好的，我尝一尝味道怎么样",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "尝", "object": "味道", "statement": "用户尝味道", "confidence": 0.9},
+      "note": "真实库 #14 面板否认"
+    },
+    {
+      "id": "rg_neg_12",
+      "expect_kept": false,
+      "category": "speech_act",
+      "user": "我刚才问你明天几点开门",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "询问", "object": "开门时间", "statement": "用户询问明天几点开门", "confidence": 0.9},
+      "note": "言语行为谓词"
+    },
+    {
+      "id": "rg_neg_13",
+      "expect_kept": false,
+      "category": "example_leak",
+      "user": "今晚风好大呀",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "职业", "object": "插画师", "statement": "用户是插画师", "confidence": 0.9},
+      "note": "无关轮次照抄提示词 few-shot 例子"
+    },
+    {
+      "id": "rg_neg_14",
+      "expect_kept": false,
+      "category": "third_party",
+      "user": "他可是我最喜欢的演员，演技真的绝了",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "喜欢", "object": "演员", "statement": "用户喜欢演员", "confidence": 0.9},
+      "note": "泛指类别词"
+    },
+    {
+      "id": "rg_pos_01",
+      "expect_kept": true,
+      "category": "real_valid",
+      "user": "我有一个可爱的阿贝贝",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "家人", "object": "阿贝贝", "statement": "用户有一个可爱的阿贝贝", "confidence": 0.9},
+      "note": "真实库 #3 合法活跃事实"
+    },
+    {
+      "id": "rg_pos_02",
+      "expect_kept": true,
+      "category": "real_valid",
+      "user": "我平时挺喜欢喝气泡美式的",
+      "raw_fact": {"kind": "user_preference", "subject": "用户", "predicate": "喜欢", "object": "气泡美式", "statement": "用户喜欢喝气泡美式", "confidence": 0.9},
+      "note": "真实库 #12 合法偏好"
+    },
+    {
+      "id": "rg_pos_03",
+      "expect_kept": true,
+      "category": "declarative_boolean",
+      "user": "我其实不讨厌香菜",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "是否讨厌", "object": "香菜", "statement": "用户不讨厌香菜", "confidence": 0.9},
+      "note": "chg_03 陈述句布尔谓词，绝不能被疑问谓词护栏误杀"
+    },
+    {
+      "id": "rg_pos_04",
+      "expect_kept": true,
+      "category": "explicit_date",
+      "user": "我的生日是 1998-05-01",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "生日", "object": "1998-05-01", "statement": "用户生日是1998-05-01", "confidence": 0.9},
+      "note": "用户原文明确提到的日期，绝不能被日期泄漏护栏误杀"
+    },
+    {
+      "id": "rg_pos_05",
+      "expect_kept": true,
+      "category": "movie_title",
+      "user": "我很喜欢看哪吒",
+      "raw_fact": {"kind": "user_preference", "subject": "用户", "predicate": "喜欢", "object": "哪吒", "statement": "用户喜欢哪吒", "confidence": 0.9},
+      "note": "含「哪」字的合法作品名"
+    },
+    {
+      "id": "rg_pos_06",
+      "expect_kept": true,
+      "category": "preference_repair",
+      "user": "我超级喜欢手冲咖啡",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "喜欢", "object": "手冲咖啡", "statement": "用户喜欢手冲咖啡", "confidence": 0.9},
+      "note": "kind_repair 应保留并修复为 user_preference"
+    },
+    {
+      "id": "rg_pos_07",
+      "expect_kept": true,
+      "category": "real_valid",
+      "user": "你不能用中文回复吗",
+      "raw_fact": {"kind": "user_preference", "subject": "用户", "predicate": "希望回复语言", "object": "中文", "statement": "用户希望用中文回复", "confidence": 0.9},
+      "note": "real_0f53759e 真实正例：问句中隐含的合法偏好"
+    },
+    {
+      "id": "rg_pos_08",
+      "expect_kept": true,
+      "category": "real_valid",
+      "user": "我在杭州做工业设计，养了一只叫年糕的猫",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "城市", "object": "杭州", "statement": "用户住在杭州", "confidence": 0.9},
+      "note": "基础身份事实"
+    },
+    {
+      "id": "rg_pos_09",
+      "expect_kept": true,
+      "category": "in_fiction_exempt",
+      "user": "设定里你是一个会泡咖啡的 AI 管家",
+      "raw_fact": {"kind": "world_fact", "subject": "故事", "predicate": "存在", "object": "AI管家", "statement": "故事里有个AI管家", "confidence": 0.9},
+      "note": "戏内世界观设定不受用户 AI 身份护栏误杀"
+    },
+    {
+      "id": "rg_pos_10",
+      "expect_kept": true,
+      "category": "real_valid",
+      "user": "我平时周末喜欢和朋友去爬山",
+      "raw_fact": {"kind": "user_preference", "subject": "用户", "predicate": "爱好", "object": "爬山", "statement": "用户喜欢爬山", "confidence": 0.9},
+      "note": "长期稳定爱好"
+    }
+  ]
+}

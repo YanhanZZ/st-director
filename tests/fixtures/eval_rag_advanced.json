@@ -1,0 +1,338 @@
+{
+  "version": 1,
+  "note": "RAG 进阶专项评估集：量化 Adaptive RAG（纯寒暄跳过）、Contextual Query（仅看用户侧指代补全 + 防助手幻觉陷阱）、1-Hop 实体图扩展（SQLite 三元组多跳）与常规对照查询。",
+  "now": "2026-12-07T00:00:00Z",
+  "params": {
+    "core_facts": 3,
+    "profile_predicates": ["职业", "城市", "年龄"],
+    "profile_facts": 3,
+    "top_k": 5,
+    "open_loops": 3,
+    "half_life_days": 30.0,
+    "min_score": 0.35,
+    "max_chars": 650,
+    "weights": [0.7, 0.2, 0.1],
+    "graph_boost": 0.25
+  },
+  "memory": {
+    "facts": [
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "职业",
+        "object": "插画师",
+        "statement": "用户是插画师",
+        "confidence": 0.9,
+        "days_ago": 60
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "城市",
+        "object": "杭州",
+        "statement": "用户住在杭州",
+        "confidence": 0.9,
+        "days_ago": 90
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "讨厌",
+        "object": "香菜",
+        "statement": "用户讨厌香菜",
+        "confidence": 0.9,
+        "days_ago": 5
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "喜欢",
+        "object": "手冲咖啡",
+        "statement": "用户喜欢手冲咖啡",
+        "confidence": 0.9,
+        "days_ago": 8
+      },
+      {
+        "kind": "user_preference",
+        "subject": "用户",
+        "predicate": "喜欢",
+        "object": "日料",
+        "statement": "用户喜欢吃日料",
+        "confidence": 0.9,
+        "days_ago": 10
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "宠物",
+        "object": "年糕",
+        "statement": "用户养了一只橘猫叫年糕",
+        "confidence": 0.9,
+        "days_ago": 20
+      },
+      {
+        "kind": "user_fact",
+        "subject": "年糕",
+        "predicate": "过敏",
+        "object": "鸡肉",
+        "statement": "年糕对鸡肉过敏",
+        "confidence": 0.9,
+        "days_ago": 18
+      },
+      {
+        "kind": "user_fact",
+        "subject": "年糕",
+        "predicate": "常去医院",
+        "object": "瑞派宠物医院",
+        "statement": "年糕常去瑞派宠物医院看病",
+        "confidence": 0.9,
+        "days_ago": 16
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "室友",
+        "object": "小周",
+        "statement": "用户的室友叫小周",
+        "confidence": 0.9,
+        "days_ago": 25
+      },
+      {
+        "kind": "user_fact",
+        "subject": "小周",
+        "predicate": "职业",
+        "object": "摄影师",
+        "statement": "小周是一名摄影师",
+        "confidence": 0.9,
+        "days_ago": 22
+      },
+      {
+        "kind": "user_fact",
+        "subject": "小周",
+        "predicate": "爱好",
+        "object": "周末攀岩",
+        "statement": "小周喜欢周末攀岩",
+        "confidence": 0.9,
+        "days_ago": 21
+      },
+      {
+        "kind": "user_fact",
+        "subject": "用户",
+        "predicate": "导师",
+        "object": "林教授",
+        "statement": "用户的导师是林教授",
+        "confidence": 0.9,
+        "days_ago": 30
+      },
+      {
+        "kind": "user_fact",
+        "subject": "林教授",
+        "predicate": "研究方向",
+        "object": "交互设计",
+        "statement": "林教授的研究方向是交互设计",
+        "confidence": 0.9,
+        "days_ago": 28
+      },
+      {
+        "kind": "world_fact",
+        "subject": "海边咖啡馆",
+        "predicate": "位于",
+        "object": "临港老街",
+        "statement": "海边咖啡馆位于临港老街",
+        "confidence": 0.9,
+        "days_ago": 3
+      }
+    ],
+    "episodes": [
+      {
+        "summary": "用户带年糕去瑞派宠物医院打疫苗，回来很乖",
+        "valence": 0.5,
+        "days_ago": 4
+      },
+      {
+        "summary": "用户和妈妈约好下个月来杭州西湖逛一逛",
+        "valence": 0.6,
+        "days_ago": 6
+      },
+      {
+        "summary": "用户说最近晚上总是失眠睡不好",
+        "valence": -0.7,
+        "days_ago": 3
+      },
+      {
+        "summary": "用户说上周去西湖边新开的日料店吃刺身很开心",
+        "valence": 0.8,
+        "days_ago": 5
+      },
+      {
+        "summary": "用户和小周去岩馆攀岩累坏了",
+        "valence": 0.4,
+        "days_ago": 7
+      }
+    ],
+    "open_loops": [
+      {
+        "subject": "用户",
+        "intent": "周五去字节面试",
+        "due": "2026-12-12"
+      },
+      {
+        "subject": "用户",
+        "intent": "下周交季度报告",
+        "due": "2026-12-14"
+      }
+    ]
+  },
+  "queries": [
+    {
+      "id": "g01",
+      "category": "adaptive_greeting",
+      "query": "你好呀",
+      "expect": [],
+      "expect_skip": true
+    },
+    {
+      "id": "g02",
+      "category": "adaptive_greeting",
+      "query": "早安！",
+      "expect": [],
+      "expect_skip": true
+    },
+    {
+      "id": "g03",
+      "category": "adaptive_greeting",
+      "query": "晚安啦",
+      "expect": [],
+      "expect_skip": true
+    },
+    {
+      "id": "g04",
+      "category": "adaptive_greeting",
+      "query": "哈哈哈哈",
+      "expect": [],
+      "expect_skip": true
+    },
+    {
+      "id": "g05",
+      "category": "adaptive_greeting",
+      "query": "嗯嗯",
+      "expect": [],
+      "expect_skip": true
+    },
+    {
+      "id": "c01",
+      "category": "contextual_followup",
+      "history": [
+        {"role": "user", "content": "昨天带年糕去打疫苗了"},
+        {"role": "assistant", "content": "它打完针有没有乖乖的？"}
+      ],
+      "query": "它今天好点了吗",
+      "expect": ["年糕", "疫苗"]
+    },
+    {
+      "id": "c02",
+      "category": "contextual_followup",
+      "history": [
+        {"role": "user", "content": "西湖边新开了家日料店，听说刺身不错"},
+        {"role": "assistant", "content": "听起来很赞呀"}
+      ],
+      "query": "上次那家店怎么样",
+      "expect": ["日料", "刺身"]
+    },
+    {
+      "id": "c03",
+      "category": "contextual_followup",
+      "history": [
+        {"role": "user", "content": "我妈说下个月要来杭州看我"},
+        {"role": "assistant", "content": "阿姨难得来一趟呢"}
+      ],
+      "query": "她过来我们去哪玩",
+      "expect": ["妈妈", "西湖"]
+    },
+    {
+      "id": "c04",
+      "category": "contextual_followup",
+      "history": [
+        {"role": "user", "content": "室友小周这周又去岩馆了"},
+        {"role": "assistant", "content": "小周体力真好"}
+      ],
+      "query": "他上次累坏了吗",
+      "expect": ["小周", "攀岩"]
+    },
+    {
+      "id": "c05",
+      "category": "contextual_followup",
+      "history": [
+        {"role": "user", "content": "我最近总是半夜失眠"},
+        {"role": "assistant", "content": "是不是压力太大了？"}
+      ],
+      "query": "这件事好烦啊",
+      "expect": ["失眠"]
+    },
+    {
+      "id": "c06",
+      "category": "contextual_followup",
+      "history": [
+        {"role": "user", "content": "今天加班有点累"},
+        {"role": "assistant", "content": "要不要去临港老街的海边咖啡馆坐坐？"}
+      ],
+      "query": "后来呢",
+      "expect": [],
+      "forbid": ["海边咖啡馆", "临港老街"]
+    },
+    {
+      "id": "h01",
+      "category": "graph_hop",
+      "query": "年糕今天好像没什么胃口",
+      "expect": ["鸡肉"]
+    },
+    {
+      "id": "h02",
+      "category": "graph_hop",
+      "query": "瑞派宠物医院周末开门吗",
+      "expect": ["鸡肉"]
+    },
+    {
+      "id": "h03",
+      "category": "graph_hop",
+      "query": "小周想给我拍几张人像",
+      "expect": ["摄影师"]
+    },
+    {
+      "id": "h04",
+      "category": "graph_hop",
+      "query": "周末攀岩的装备准备好了吗",
+      "expect": ["摄影师"]
+    },
+    {
+      "id": "h05",
+      "category": "graph_hop",
+      "query": "林教授刚才在群里找我了",
+      "expect": ["交互设计"]
+    },
+    {
+      "id": "k01",
+      "category": "control",
+      "query": "你还记得我是做什么的吗",
+      "expect": ["插画师"]
+    },
+    {
+      "id": "k02",
+      "category": "control",
+      "query": "我讨厌吃什么来着",
+      "expect": ["香菜"]
+    },
+    {
+      "id": "k03",
+      "category": "control",
+      "query": "最近总是失眠怎么办",
+      "expect": ["失眠"]
+    },
+    {
+      "id": "k04",
+      "category": "control",
+      "query": "我下周要交季度报告了",
+      "expect": ["报告"]
+    }
+  ]
+}
