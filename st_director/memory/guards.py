@@ -70,14 +70,30 @@ MAX_OBJECT_CHARS = 16
 QUESTION_FRAGMENT_MARKERS = (
     "什么", "怎么", "多少", "如何", "几点", "多久", "几岁", "哪里", "哪儿",
     "为什么", "为何", "何时", "是否", "有没有", "能不能", "会不会",
-    "吗", "呢", "啊", "吧", "?", "？",
+    "吗", "嘛", "呢", "啊", "吧", "?", "？",
 )
 
 # 谓词以疑问前缀开头（「是否记得」「是否下雨」「能不能…」）：当原句是提问时，
 # 本质是把用户的问话写进了事实（如「你还记得我养的那只狗吗？」→ 是否记得）；
 # 若原句是陈述句（「我其实不讨厌香菜」→ 是否讨厌），则是小模型借用布尔谓词表达陈述，不误杀。
 INTERROGATIVE_PREDICATE_PREFIXES = ("是否", "有没有", "能不能", "会不会", "是不是")
-_QUESTION_USER_RE = re.compile(r"(?:[?？]|吗(?:$|[\s，。！？!?.])|是否|能不能|有没有|会不会|是不是)")
+_QUESTION_USER_RE = re.compile(
+    r"(?:[?？]|[吗嘛](?:$|[\s，。！？!?.a-zA-Z])|是否|能不能|有没有|会不会|是不是)"
+)
+
+# 近期事件（episodes）问句护栏：
+# 1. 第二人称问句（「你今天出去玩了嘛」「你给阿白吃东西了嘛」）且不含第一人称时，
+#    小模型常把问角色的话错记成「用户今天出去玩了」；
+# 2. 纯提问言语行为（「用户今天问天气」）属于元动作噪声，不是有价值的近期事件。
+_SECOND_PERSON_RE = re.compile(r"(?:你|你们|你俩|您)")
+_EPISODE_QUESTION_RE = re.compile(
+    r"(?:[?？]|[吗嘛呢么](?:$|[\s，。！？!?.a-zA-Z])|"
+    r"有没有|是不是|能不能|会不会|去哪|干嘛|干什么|怎么没|为什么|几点|多少|怎么样)"
+)
+_EPISODE_USER_SUBJECT_RE = re.compile(r"^(?:用户|对方)")
+_EPISODE_QUESTION_SPEECH_ACT_RE = re.compile(
+    r"^(?:用户|对方)(?:今天|今日|刚才|刚刚|现在|最近|这会儿)?(?:问|询问|提问|打听|反问)"
+)
 
 # 陈述以「用户问 / 用户询问…」开头，属于把提问言语行为写进了事实
 QUESTION_STATEMENT_PREFIXES = ("用户问", "用户询问", "用户提问", "用户反问")
@@ -382,3 +398,45 @@ def apply_guards(
         kept_loops.append(loop)
 
     return kept_facts, kept_loops, warnings
+
+
+def apply_episode_guards(
+    episodes: list[dict],
+    user_text: str,
+    *,
+    second_person_question: bool = True,
+    speech_act_question: bool = True,
+) -> tuple[list[dict], list[str]]:
+    """对抽出的近期事件（episodes）做确定性护栏过滤。
+
+    拦截两类在真实对话库中高频出现的噪声：
+    1. 第二人称问句错归因：用户问角色「你今天出去玩了嘛」（不含第一人称），
+       小模型错写成「用户今天出去玩了」并注入回下一轮把角色带偏。
+    2. 纯提问言语行为：「用户今天问天气」这类只记录“问过话”的噪声条目。
+    """
+    warnings: list[str] = []
+    kept: list[dict] = []
+    text = str(user_text or "").strip()
+    has_first_person = any(marker in text for marker in FIRST_PERSON)
+    is_second_person_q = (
+        bool(text)
+        and not has_first_person
+        and bool(_SECOND_PERSON_RE.search(text))
+        and bool(_EPISODE_QUESTION_RE.search(text))
+    )
+
+    for index, ep in enumerate(episodes or []):
+        summary = str(ep.get("summary") or "").strip()
+        if not summary:
+            continue
+        if speech_act_question and _EPISODE_QUESTION_SPEECH_ACT_RE.match(summary):
+            warnings.append(f"episodes[{index}] 是纯提问言语行为（{summary}），不是近期事件，已丢弃")
+            continue
+        if second_person_question and is_second_person_q and _EPISODE_USER_SUBJECT_RE.match(summary):
+            warnings.append(
+                f"episodes[{index}] 原句是向角色发问的第二人称问句，不应归因为用户事件（{summary}），已丢弃"
+            )
+            continue
+        kept.append(ep)
+
+    return kept, warnings

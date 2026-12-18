@@ -28,6 +28,8 @@ import subprocess
 import urllib.error
 import urllib.request
 
+from .upstream import urlopen_smart
+
 WEBHOOK_KINDS = ("generic", "ntfy", "bark", "feishu", "dingtalk", "wecom")
 
 
@@ -69,7 +71,7 @@ def send_webhook(url: str, kind: str, message: dict, *, base_url: str = "", time
     request = urllib.request.Request(url.rstrip("/") + suffix, data=data, method="POST")
     request.add_header("Content-Type", content_type)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urlopen_smart(request, timeout=timeout) as response:
             status = getattr(response, "status", 200)
         return (200 <= status < 300), f"HTTP {status}"
     except urllib.error.HTTPError as err:

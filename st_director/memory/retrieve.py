@@ -413,6 +413,7 @@ def select(
     vector_scores: dict[tuple[str, int], float] | None = None,
     embedding_weight: float = 0.5,
     scope: str = "",
+    strict_scope: bool = False,
     adaptive_rag: bool = False,
     intent: str | None = None,
     graph_expand: bool = False,
@@ -468,7 +469,7 @@ def select(
         for row in loops
     ]
 
-    facts = store.list_facts(limit=500, include_retracted=False, scope=scope)
+    facts = store.list_facts(limit=500, include_retracted=False, scope=scope, strict_scope=strict_scope)
     episodes = store.list_episodes(limit=500, scope=scope)
     idf = build_idf([row["statement"] for row in facts] + [row["summary"] for row in episodes])
 

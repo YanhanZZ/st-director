@@ -73,6 +73,9 @@ class Config:
     upstream_base_url: str
     upstream_api_key: str
     upstream_timeout_s: float
+    upstream_reasoning_effort: str
+    upstream_disable_thinking: bool
+    upstream_min_max_tokens: int
     proxy_api_key: str
     upstream_model: str
     model_map: dict[str, str]
@@ -96,6 +99,7 @@ class Config:
     memory_batch: int
     memory_inject: bool
     memory_scope_by_character: bool
+    memory_scope_strict: bool
     memory_inject_max_chars: int
     memory_core_facts: int
     memory_profile_predicates: str
@@ -166,6 +170,7 @@ class Config:
     output_retry_enabled: bool
     output_retry_max: int
     output_repetition_threshold: float
+    output_empty_retry_enabled: bool
     stream_review_buffer_chars: int
     stream_safety_append: bool
     safety_mode: str
@@ -181,6 +186,9 @@ class Config:
             "port": self.port,
             "upstream_base_url": self.upstream_base_url,
             "upstream_key_set": bool(self.upstream_api_key),
+            "upstream_reasoning_effort": self.upstream_reasoning_effort or None,
+            "upstream_disable_thinking": self.upstream_disable_thinking,
+            "upstream_min_max_tokens": self.upstream_min_max_tokens,
             "model_ids": self.model_ids,
             "model_map": self.model_map,
             "upstream_model": self.upstream_model or None,
@@ -201,6 +209,7 @@ class Config:
             "memory_auto": self.memory_auto,
             "memory_inject": self.memory_inject,
             "memory_scope_by_character": self.memory_scope_by_character,
+            "memory_scope_strict": self.memory_scope_strict,
             "memory_inject_max_chars": self.memory_inject_max_chars,
             "memory_min_score": self.memory_min_score,
             "memory_weights": list(self.memory_weights),
@@ -255,6 +264,7 @@ class Config:
             "output_review_enabled": self.output_review_enabled,
             "output_retry_enabled": self.output_retry_enabled,
             "output_repetition_threshold": self.output_repetition_threshold,
+            "output_empty_retry_enabled": self.output_empty_retry_enabled,
             "stream_review_buffer_chars": self.stream_review_buffer_chars,
             "stream_safety_append": self.stream_safety_append,
             "safety_mode": self.safety_mode,
@@ -275,6 +285,11 @@ def load_config() -> Config:
         upstream_api_key=env.get("UPSTREAM_API_KEY") or "",
         # 环境变量沿用毫秒，内部换算成秒
         upstream_timeout_s=_num(env.get("UPSTREAM_TIMEOUT_MS"), 600_000) / 1000.0,
+        # 对话热路径思考控制（留空/false 保持透传；Ollama Qwen3 设为 none 可把单轮延迟从 ~48s 压到 ~5s）
+        upstream_reasoning_effort=(env.get("UPSTREAM_REASONING_EFFORT") or "").strip(),
+        upstream_disable_thinking=_bool(env.get("UPSTREAM_DISABLE_THINKING"), False),
+        # 对话热路径最小 max_tokens 保底（0=不改；设 2048 可防止 Qwen3 思考烧光 ST 默认的 1030 token）
+        upstream_min_max_tokens=max(0, _num(env.get("UPSTREAM_MIN_MAX_TOKENS"), 0)),
         proxy_api_key=env.get("PROXY_API_KEY") or "",
         upstream_model=env.get("UPSTREAM_MODEL") or "",
         model_map=_parse_model_map(env.get("MODEL_MAP")),
@@ -306,8 +321,9 @@ def load_config() -> Config:
         memory_batch=_num(env.get("MEMORY_BATCH"), 2),
         memory_inject=_bool(env.get("MEMORY_INJECT"), True),
         # 多角色隔离：开启后未传 X-St-Director-Character 请求头时，自动按首条 system 角色卡哈希隔离
-        # 戏内事实 / 事件 / 待办 / 关系状态；真实世界 user_fact / user_preference 仍跨角色共享。
+        # 戏内事实 / 事件 / 待办 / 关系状态；开启 MEMORY_SCOPE_STRICT 后连用户事实与偏好也完全按角色隔离。
         memory_scope_by_character=_bool(env.get("MEMORY_SCOPE_BY_CHARACTER"), False),
+        memory_scope_strict=_bool(env.get("MEMORY_SCOPE_STRICT"), False),
         memory_inject_max_chars=_num(env.get("MEMORY_INJECT_MAX_CHARS"), 600),
         memory_core_facts=_num(env.get("MEMORY_CORE_FACTS"), 5),
         memory_profile_predicates=env.get("MEMORY_PROFILE_PREDICATES", "职业,城市,年龄,家人,宠物,学历,名字,身份"),
@@ -400,6 +416,9 @@ def load_config() -> Config:
         output_retry_max=max(1, _num(env.get("OUTPUT_RETRY_MAX"), 1)),
         # 多轮自复读检测阈值（0~1，与上一条助手回复的字符 3-gram 相似度达到该值视为 hard 复读；<=0 关闭）
         output_repetition_threshold=max(0.0, min(1.0, _num(env.get("OUTPUT_REPETITION_THRESHOLD"), 0.72))),
+        # 空回复自动兜底重试：上游返回空正文且无 tool_calls（如 Qwen3 思考耗尽 max_tokens）时，
+        # 自动关思考并抬高 max_tokens 重试一次（默认开启）
+        output_empty_retry_enabled=_bool(env.get("OUTPUT_EMPTY_RETRY_ENABLED"), True),
         # 流式首段短缓冲字数：0=完全零延迟透传；>0（如 80）时先缓冲首段做硬出戏/越界/复读检查，
         # 命中且开启 OUTPUT_RETRY_ENABLED 时可在字节发给客户端前无缝重试。
         stream_review_buffer_chars=max(0, _num(env.get("STREAM_REVIEW_BUFFER_CHARS"), 0)),

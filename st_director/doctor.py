@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config
-from .upstream import open_upstream, resolve_model
+from .upstream import open_upstream, resolve_model, urlopen_smart
 
 LEVEL_ORDER = {"fail": 0, "warn": 1, "info": 2, "ok": 3}
 
@@ -33,7 +33,7 @@ class Check:
 def _http_get(url: str, headers: dict, timeout: float = 10.0) -> tuple[int, bytes]:
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
+        with urlopen_smart(request, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as err:
         with err:

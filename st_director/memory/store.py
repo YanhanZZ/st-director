@@ -337,7 +337,13 @@ class MemoryStore:
     # ---------- 写入 ----------
 
     def add_facts(
-        self, turn_id: str, turn_ts: str, facts: list[dict], *, scope: str = DEFAULT_SCOPE
+        self,
+        turn_id: str,
+        turn_ts: str,
+        facts: list[dict],
+        *,
+        scope: str = DEFAULT_SCOPE,
+        strict_scope: bool = False,
     ) -> AddResult:
         result = AddResult()
         scope_val = normalize_scope(scope)
@@ -347,8 +353,9 @@ class MemoryStore:
             predicate = normalize(fact["predicate"])
             obj = normalize(fact["object"])
             fact_scope = normalize_scope(fact.get("scope") or scope_val)
+            use_scope = strict_scope or (kind in SCOPED_FACT_KINDS)
 
-            if kind in SCOPED_FACT_KINDS:
+            if use_scope:
                 dup = self.conn.execute(
                     "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND object=? AND scope=?",
                     (kind, subject, predicate, obj, fact_scope),
@@ -382,8 +389,8 @@ class MemoryStore:
             new_id = cursor.lastrowid
             result.added += 1
 
-            # 冲突：同 (kind, subject, predicate) 但取值不同；戏内事实仅在同一 scope 内判定冲突
-            if kind in SCOPED_FACT_KINDS:
+            # 冲突：同 (kind, subject, predicate) 但取值不同；戏内事实（或严格模式下的全部事实）仅在同一 scope 内判定冲突
+            if use_scope:
                 others = self.conn.execute(
                     "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND scope=? AND id != ? AND status='active'",
                     (kind, subject, predicate, fact_scope, new_id),
@@ -1103,6 +1110,7 @@ class MemoryStore:
         include_retracted: bool = True,
         *,
         scope: str = "",
+        strict_scope: bool = False,
     ) -> list[dict]:
         sql = "SELECT * FROM facts"
         params: list = []
@@ -1113,9 +1121,12 @@ class MemoryStore:
         if not include_retracted:
             conditions.append("status = 'active'")
         if scope and scope != "*":
-            conditions.append(
-                "(kind NOT IN ('in_fiction', 'world_fact') OR scope = ?)"
-            )
+            if strict_scope:
+                conditions.append("scope = ?")
+            else:
+                conditions.append(
+                    "(kind NOT IN ('in_fiction', 'world_fact') OR scope = ?)"
+                )
             params.append(normalize_scope(scope))
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)

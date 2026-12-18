@@ -50,6 +50,7 @@ import urllib.request
 from pathlib import Path
 
 from .config import Config
+from .upstream import urlopen_smart
 
 # 向量存进 SQLite 的表
 VECTOR_SCHEMA = """
@@ -123,7 +124,7 @@ def embed_texts(
     request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
     effective_timeout = getattr(config, "embedding_timeout_s", 60.0) if timeout is None else timeout
     try:
-        with urllib.request.urlopen(request, timeout=effective_timeout) as resp:
+        with urlopen_smart(request, timeout=effective_timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.URLError as err:
         raise RuntimeError(f"embedding 模型不可用：{err}") from err

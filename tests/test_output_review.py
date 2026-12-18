@@ -370,6 +370,42 @@ class OutputReviewTest(unittest.TestCase):
         first_detail = signals.get("review_first_detail") or []
         self.assertTrue(any(d.get("kind") == "repetition" for d in first_detail), msg=str(first_detail))
 
+    def test_empty_reply_non_stream_auto_recovers(self):
+        """非流式空回复（如思考耗尽 max_tokens）应自动关思考重试并恢复正文。"""
+        status, body = call_json(
+            "/v1/chat/completions",
+            {
+                "model": "st-director",
+                "max_tokens": 1030,
+                "messages": [{"role": "user", "content": "empty:外星老家找你吗"}],
+            },
+        )
+        self.assertEqual(status, 200)
+        content = body["choices"][0]["message"]["content"]
+        self.assertIn("安心留在地球", content)
+        record = record_for("empty:外星老家找你吗")
+        signals = record.get("signals", {})
+        self.assertTrue(signals.get("empty_reply_retried"), msg=str(signals))
+        self.assertTrue(signals.get("empty_reply_retry_fixed"), msg=str(signals))
+
+    def test_empty_reply_stream_auto_recovers(self):
+        """流式空回复（只吐 reasoning 后 finish_reason=length）应在发 [DONE] 前自动关思考重拉新流。"""
+        status, content = call_stream(
+            "/v1/chat/completions",
+            {
+                "model": "st-director",
+                "stream": True,
+                "max_tokens": 1030,
+                "messages": [{"role": "user", "content": "empty:流式外星老家"}],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("流式兜底恢复", content)
+        record = record_for("empty:流式外星老家")
+        signals = record.get("signals", {})
+        self.assertTrue(signals.get("empty_reply_retried"), msg=str(signals))
+        self.assertTrue(signals.get("empty_reply_retry_fixed"), msg=str(signals))
+
 
 if __name__ == "__main__":
     unittest.main()
