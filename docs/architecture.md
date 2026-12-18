@@ -14,15 +14,15 @@
 ```
 ┌─ SillyTavern（前端 + 角色声线 + 工具执行）──────────────────────┐
 │  角色卡 / 预设 / 世界书 / 聊天 UI / ToolManager                │
-│  st-extension 面板：健康徽标 / 一键整理与撤销 / 事实与事件纠错  │
+│  st-extension 面板：实时诊断条 / 健康徽标 / 一键整理与撤销 / 纠错 │
 └──────────────┬──────────────────────────────────▲──────────────┘
                │ OpenAI 兼容 (/v1/chat/completions)│ 面板 REST + 反馈
 ┌──────────────▼──────────────────────────────────┴──────────────┐
 │  st-director（Python 3.11+ 纯标准库接入与编排层）               │
 │  ├─ 在线前处理 (before_request)                                │
-│  │   安全检测 → 意图识别 → 工具分流 → 记忆检索与关系/主动注入   │
+│  │   滚动上下文压缩 → 安全 → 意图 → 工具分流 → 记忆与状态注入   │
 │  ├─ 上游代理与后处理 (server / upstream / after_response)       │
-│  │   SSE & tool_calls 透传 / vLLM 400 独立降级 / 输出侧审核     │
+│  │   loopback 直连 / SSE & tool_calls / 空回复与复读自动重试    │
 │  └─ 旁路异步与离线闭环                                          │
 │      JSONL 轨迹日志 → 空闲抽取 + 护栏 + 待办自动闭合 → SQLite   │
 │      离线整理 ReAct Agent (consolidate) · 11 组离线评估 + SEED  │
@@ -41,12 +41,12 @@
 
 ## 本仓库现在在哪
 
-已覆盖完整在线编排与离线记忆/评估闭环（~18500 行纯标准库运行时 + ~10900 行测试，共 **813 项**离线单测）：
+已覆盖完整在线编排与离线记忆/评估闭环（~19500 行纯标准库运行时 + ~11900 行测试，共 **845 项**离线单测）：
 
-- **接入层（Phase 0）**：OpenAI 兼容代理（流式 / 非流式 / `tool_calls` 透传）、全量 JSONL 轨迹日志、鉴权、CORS、上游错误诊断与结构化 400/422 独立降级链（`upstream.open_structured_upstream`）
-- **记忆与状态层（Phase 1–2）**：空闲后台抽取 + 确定性护栏（含真实库 4 类问句/日期伪事实拦截）+ `open_loops` 自动闭合 + 事件同日去重、SQLite 混合召回（字面 + `bge-m3` 向量 + 可选 Adaptive RAG / 指代补全 / 1-Hop 图扩展 / System-1 二阶段 Rerank）、关系/情绪状态机、多角色 `scope` 隔离、主动行为与多通道送达
-- **离线整理与面板闭环**：后台离线记忆整理 ReAct Agent（`st-director memory consolidate`，支持 `rule`/`hybrid`/`react` 与 `--dry-run`，覆写事实与事件双去重）；ST 扩展面板接入 `/memory/health`、一键整理与行内撤销、事实/事件归档恢复及切角色自动刷新
-- **运行时治理与 RL 评估**：安全边界、意图识别、工具路由、出戏检测、输出侧审核（含流式首段短缓冲与安全闭环兜底），9 条 CI 基线 + `rag_advanced` 5 组消融 + `real_guards` 24 例负例验证 + SEED 两阶段 Agentic RL 管线
+- **接入层（Phase 0）**：OpenAI 兼容代理（流式 / 非流式 / `tool_calls` 透传）、本机 loopback 自动绕过系统代理直连、热路径思考控制与 `max_tokens` 保底、长对话滚动上下文压缩（`context.py`）、全量 JSONL 轨迹日志、错误诊断与结构化 400/422 独立降级链（`upstream.open_structured_upstream`）
+- **记忆与状态层（Phase 1–2）**：空闲后台抽取 + 确定性护栏（含真实库 4 类伪事实拦截与 `episodes` 第二人称问句护栏）+ `open_loops` 自动闭合 + 事件同日去重、SQLite 混合召回（字面 + `bge-m3` 向量 + 可选 Adaptive RAG / 指代补全 / 1-Hop 图扩展 / System-1 二阶段 Rerank）、关系/情绪状态机、多角色 `scope`（含 `MEMORY_SCOPE_STRICT` 严格模式）、主动行为与多通道送达
+- **离线整理与面板闭环**：后台离线记忆整理 ReAct Agent（`st-director memory consolidate`，支持 `rule`/`hybrid`/`react` 与 `--dry-run`，事实与事件双去重并内置肯定/否定极性保护）；ST 扩展面板接入 `/memory/diagnostics` 实时诊断条、`/memory/health`、一键整理与行内撤销、事实/事件归档恢复及收消息/切角色自动刷新
+- **运行时治理与 RL 评估**：安全边界、意图识别、工具路由、出戏与多轮自复读检测、空回复自动兜底重试与输出侧审核（含流式首段短缓冲重试与流尾安全闭环补发），9 条 CI 基线 + `rag_advanced` 5 组消融 + `real_guards` 24 例负例验证 + SEED 两阶段 Agentic RL 管线
 
 两个核心扩展点（都在 `st_director/director.py`）：
 

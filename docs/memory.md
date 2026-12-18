@@ -112,15 +112,17 @@ python -m st_director memory consolidate                         # 正式执行�
 ```
 
 - **三种模式**：`rule`（零模型确定性整理）、`react`（纯有界 ReAct 循环）、`hybrid`（默认：先跑规则预整理，若已健康则直接跳过 LLM）。
-- **安全与可逆护栏**：硬限制 `MEMORY_CONSOLIDATE_MAX_STEPS=8` 与 `MEMORY_CONSOLIDATE_MAX_ACTIONS=10`；绝不物理删行（只做带 provenance 备注的 `retract` / `close` / `adjudicate`）；禁止跨 `kind` 合并；`promote_fact` 强制校验真实存在的 `evidence_episode_ids` 且取值必须在引用事件摘要中有痕迹；防连续重复调用死循环。
-- **面板集成**：ST 扩展顶部「记忆健康与离线整理」区块已接入 `GET /memory/health` 健康徽标与 `POST /memory/consolidate` 预演检查 / 一键整理按钮。
+- **安全与可逆护栏**：硬限制 `MEMORY_CONSOLIDATE_MAX_STEPS=8` 与 `MEMORY_CONSOLIDATE_MAX_ACTIONS=10`；绝不物理删行（只做带 provenance 备注的 `retract` / `archive` / `close` / `adjudicate`）；禁止跨 `kind` 合并与肯定/否定极性相反的条目误合并（如「有喝奶茶」vs「还没有喝奶茶」）；`promote_fact` 强制校验真实存在的 `evidence_episode_ids` 且取值必须在引用事件摘要中有痕迹；防连续重复调用死循环。
+- **面板集成**：ST 扩展顶部已集成 `GET /memory/diagnostics` 实时诊断条与「记忆健康与离线整理」区块（`GET /memory/health` 健康徽标、`POST /memory/consolidate` 预演检查 / 一键整理及行内撤销）。
+- **多角色严格隔离与事件护栏**：开启 `MEMORY_SCOPE_BY_CHARACTER=true` + `MEMORY_SCOPE_STRICT=true` 可将 `user_fact` / `user_preference` 也完全按角色隔离；`apply_episode_guards` 拦截第二人称问句（「你今天出去玩了嘛」）误写成用户事件及纯提问言语行为噪声。
 
 ### 记忆面板接口
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
 | GET | `/memory/stats` | 统计 |
-| GET | `/memory/health` | 零模型健康度盘点（重复事实对 / 已完成或超期待办 / 未决冲突） |
+| GET | `/memory/diagnostics?limit=` | 最近轮次实时诊断摘要（模型 / 耗时 / 截断 / 记忆注入 / 上下文压缩 / 重试状态） |
+| GET | `/memory/health` | 零模型健康度盘点（重复事实对 / 重复事件 / 已完成或超期待办 / 未决冲突） |
 | POST | `/memory/consolidate` | 触发离线记忆整理（默认 `mode="rule"`, `dry_run=true` 防误触） |
 | GET | `/memory/facts?kind=&limit=&include_retracted=` | 事实列表 |
 | POST | `/memory/facts` | 手动写入事实（ST 扩展 `st_remember` 工具走这里） |

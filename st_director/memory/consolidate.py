@@ -174,6 +174,24 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(union) if union else 0.0
 
 
+# 否定/反向极性词：避免把「喜欢牛奶」与「不喜欢牛奶」、「有喝奶茶」与「还没有喝奶茶」误判为重复条目。
+# 排除「不错 / 不少 / 不过 / 不同 / 不管 / 不用 / 不必 / 不怕 / 不止 / 不仅 / 不论」等非否定语义词。
+_NEGATION_RE = re.compile(
+    r"(?:还没有|还没|没有|没(?:去|喝|吃|做|睡|看|玩|买|找|画|写|忘|有|来|能|完|到|中|过|用)|"
+    r"不喜欢|不爱|不想|不要|不再|不是|不能|不会|不去|不喝|不吃|讨厌|厌恶|反感|戒了|戒掉|取消|放弃|"
+    r"不(?![错少仅只过同管论用着必怕够算]))"
+)
+
+
+def _has_negation(text: str | None) -> bool:
+    return bool(_NEGATION_RE.search(str(text or "")))
+
+
+def _polarity_conflicts(text_a: str | None, text_b: str | None) -> bool:
+    """两条文本一正一反（一方含否定词、另一方不含）时返回 True，禁止当作重复合并。"""
+    return _has_negation(text_a) != _has_negation(text_b)
+
+
 def _parse_date(value: str | None) -> date | None:
     if not value:
         return None
@@ -217,6 +235,12 @@ def find_duplicate_facts(
             if a.get("predicate") == b.get("predicate") and a_obj and b_obj:
                 if a_obj != b_obj and a_obj not in b_obj and b_obj not in a_obj:
                     continue
+            # 极性相反（「喜欢牛奶」vs「不喜欢牛奶」/「讨厌香菜」vs「喜欢香菜」）属于冲突或演进，绝不当重复合并
+            if _polarity_conflicts(
+                f"{a.get('predicate') or ''}{a.get('statement') or ''}",
+                f"{b.get('predicate') or ''}{b.get('statement') or ''}",
+            ):
+                continue
 
             b_bg = _char_bigrams(b_stmt)
             sim = _jaccard(a_bg, b_bg)
@@ -314,6 +338,9 @@ def find_duplicate_episodes(
 
             drop_canon = normalize_episode_summary(drop.get("summary"))
             if len(drop_canon) < 3:
+                continue
+            # 一正一反（「有喝奶茶」vs「还没有喝奶茶」）绝不当重复事件归档
+            if _polarity_conflicts(keep.get("summary"), drop.get("summary")):
                 continue
             if keep_canon == drop_canon:
                 sim = 1.0
