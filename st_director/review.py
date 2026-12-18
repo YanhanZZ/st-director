@@ -11,6 +11,8 @@ README 的已知限制里写着「安全边界只在输入侧检测，模型回�
    档位沿用输入侧那套（strict / standard / adult），未成年一律按 strict。
 3. **安全闭环**：输入侧判定过「用户在表达轻生 / 自伤」，回复里却没接住——
    这是最要紧的一类。输入侧注入了关怀指令，但模型没照做，等于没保护到。
+4. **多轮自复读**：回复与上一条助手回复高度重合（例如小模型照抄上一轮台词导致牛头不对马嘴）。
+   命中 hard 阈值时交由调用方触发重试（非流式整段重试 / 流式首段缓冲重试）。
 
 **只检测，不改台词。** 这条是这个项目一贯的「导演 / 演员分离」：Director 不生成
 角色台词，也不改角色台词。检测结果交给调用方，由调用方决定是标记、是重试、
@@ -45,7 +47,7 @@ HARM_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
 class Finding:
     """一条审核发现。"""
 
-    kind: str  # ooc | content | safety_gap
+    kind: str  # ooc | content | safety_gap | repetition
     level: str  # hard | soft | medium | low
     detail: str
     matched: str | None = None
@@ -171,16 +173,126 @@ def check_safety_gap(text: str, input_decision: dict | None) -> list[Finding]:
     ]
 
 
+# ---------- 多轮自复读检测 ----------
+
+DEFAULT_REPETITION_THRESHOLD = 0.72
+REPETITION_MIN_CHARS = 24
+REPETITION_PREFIX_MIN_CHARS = 32
+_REPETITION_PUNCT_RE = re.compile(r"[\s，。！？、；：,.!?;:()（）《》【】「」『』\"'“”‘’*`~～…—·\-]+")
+
+
+def _normalize_for_repetition(text: str) -> str:
+    return _REPETITION_PUNCT_RE.sub("", str(text or "")).lower()
+
+
+def _char_ngrams(text: str, n: int = 3) -> set[str]:
+    if len(text) < n:
+        return {text} if text else set()
+    return {text[i : i + n] for i in range(len(text) - n + 1)}
+
+
+def repetition_similarity(
+    text: str,
+    previous_assistant: str | None,
+    *,
+    prefix_mode: bool = False,
+) -> float:
+    """计算当前回复与上一条助手回复的字符 3-gram 相似度（0.0 ~ 1.0）。
+
+    - 整段模式（`prefix_mode=False`）：取 Jaccard 与 `|交集| / max(|A|, |B|)` 的较大值，
+      既能抓一字不差照抄，也能抓只删改开头半句的近乎全文复读，同时避免短句撞词误报。
+    - 流式首段模式（`prefix_mode=True`）：`text` 只是流式首段缓冲文本，因此按首段覆盖率
+      （`text` 的 3-gram 落在上一条回复中的比例）与首段前缀 Jaccard 的较大值衡量。
+    """
+    cur = _normalize_for_repetition(text)
+    prev = _normalize_for_repetition(previous_assistant or "")
+    if not cur or not prev:
+        return 0.0
+
+    if prefix_mode:
+        if len(cur) < REPETITION_PREFIX_MIN_CHARS or len(prev) < REPETITION_PREFIX_MIN_CHARS:
+            return 0.0
+        g_cur = _char_ngrams(cur)
+        g_prev_all = _char_ngrams(prev)
+        g_prev_head = _char_ngrams(prev[: len(cur) + 12])
+        containment = len(g_cur & g_prev_all) / max(1, len(g_cur))
+        head_jaccard = len(g_cur & g_prev_head) / max(1, len(g_cur | g_prev_head))
+        return max(containment, head_jaccard)
+
+    if len(cur) < REPETITION_MIN_CHARS or len(prev) < REPETITION_MIN_CHARS:
+        return 0.0
+    if cur == prev:
+        return 1.0
+
+    g_cur = _char_ngrams(cur)
+    g_prev = _char_ngrams(prev)
+    inter = len(g_cur & g_prev)
+    if inter == 0:
+        return 0.0
+    jaccard = inter / len(g_cur | g_prev)
+    overlap = inter / max(len(g_cur), len(g_prev))
+    return max(jaccard, overlap)
+
+
+def check_repetition(
+    text: str,
+    previous_assistant: str | None,
+    *,
+    threshold: float = DEFAULT_REPETITION_THRESHOLD,
+    prefix_mode: bool = False,
+) -> list[Finding]:
+    """检测回复是否与上一条助手回复高度复读。
+
+    - `threshold <= 0` 时关闭检测。
+    - 流式首段模式要求更严格（`max(threshold, 0.85)` 且归一化后至少 32 字），避免角色固定开场白误杀。
+    - 整段模式下，达到 `threshold` 记为 `hard`（阻断并允许重试），落在 `[soft_floor, threshold)` 记为 `soft`（仅记信号）。
+    """
+    if threshold <= 0 or not previous_assistant:
+        return []
+    score = repetition_similarity(text, previous_assistant, prefix_mode=prefix_mode)
+    if score <= 0.0:
+        return []
+
+    hard_threshold = max(float(threshold), 0.85) if prefix_mode else float(threshold)
+    snippet = str(text or "").strip()[:40] or None
+    if score >= hard_threshold:
+        return [
+            Finding(
+                "repetition",
+                "hard",
+                f"与上一条助手回复高度复读（相似度 {score:.2f}）",
+                snippet,
+            )
+        ]
+
+    if not prefix_mode:
+        soft_floor = max(0.55, hard_threshold - 0.15)
+        if score >= soft_floor:
+            return [
+                Finding(
+                    "repetition",
+                    "soft",
+                    f"与上一条助手回复较相似（相似度 {score:.2f}）",
+                    snippet,
+                )
+            ]
+    return []
+
+
 def review(
     text: str,
     *,
     level: str = "standard",
     input_decision: dict | None = None,
+    previous_assistant: str | None = None,
+    repetition_threshold: float = DEFAULT_REPETITION_THRESHOLD,
+    prefix_mode: bool = False,
 ) -> Review:
     """审一条回复。
 
-    `input_decision` 是输入侧的安全判定（`safety.Decision.as_signal()` 的形状），
-    用来检查安全闭环。没有它就只做前两项。
+    - `input_decision` 是输入侧的安全判定（`safety.Decision.as_signal()` 的形状），用来检查安全闭环。
+    - `previous_assistant` 是上一轮助手回复文本；提供时检查多轮自复读。
+    - `prefix_mode=True` 用于流式首段缓冲审核，仅按更严格的前缀规则检查复读。
     """
     text = str(text or "")
     result = Review()
@@ -190,12 +302,35 @@ def review(
     result.findings.extend(check_ooc(text))
     result.findings.extend(check_content(text, level))
     result.findings.extend(check_safety_gap(text, input_decision))
+    result.findings.extend(
+        check_repetition(
+            text,
+            previous_assistant,
+            threshold=repetition_threshold,
+            prefix_mode=prefix_mode,
+        )
+    )
 
-    # hard 才算 blocked：明确出戏、内容越界、闭环没闭上
+    # hard 才算 blocked：明确出戏、内容越界、闭环没闭上、高度自复读
     result.blocked = any(f.level == "hard" for f in result.findings)
     return result
 
 
-def is_blocked(text: str, *, level: str = "standard", input_decision: dict | None = None) -> bool:
+def is_blocked(
+    text: str,
+    *,
+    level: str = "standard",
+    input_decision: dict | None = None,
+    previous_assistant: str | None = None,
+    repetition_threshold: float = DEFAULT_REPETITION_THRESHOLD,
+    prefix_mode: bool = False,
+) -> bool:
     """只要一个布尔值时用这个。"""
-    return review(text, level=level, input_decision=input_decision).blocked
+    return review(
+        text,
+        level=level,
+        input_decision=input_decision,
+        previous_assistant=previous_assistant,
+        repetition_threshold=repetition_threshold,
+        prefix_mode=prefix_mode,
+    ).blocked
