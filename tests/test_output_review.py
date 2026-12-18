@@ -96,6 +96,10 @@ def setUpModule() -> None:
             "OUTPUT_REVIEW_ENABLED": "true",
             "OUTPUT_RETRY_ENABLED": "true",
             "OUTPUT_RETRY_MAX": "1",
+            "OUTPUT_EMPTY_RETRY_ENABLED": "true",
+            "UPSTREAM_REASONING_EFFORT": "",
+            "UPSTREAM_DISABLE_THINKING": "false",
+            "UPSTREAM_MIN_MAX_TOKENS": "0",
         },
     )
     wait_ok(f"http://127.0.0.1:{mock_port}/health")

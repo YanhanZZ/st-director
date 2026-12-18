@@ -159,10 +159,12 @@ class MockHandler(BaseHTTPRequestHandler):
             return
 
         # 空回复兜底用例：模拟思考模型烧光 max_tokens（只有 reasoning，正文为空，finish_reason=length），
-        # 收到代理关思考重试（reasoning_effort="none"）后返回正常正文。
+        # 收到代理抬高 max_tokens（>=2048）或关思考重试后返回正常正文。
         if text.startswith("empty:"):
-            retried = body.get("reasoning_effort") == "none" or bool(
-                (body.get("chat_template_kwargs") or {}).get("enable_thinking") is False
+            retried = (
+                int(body.get("max_tokens") or 0) >= 2048
+                or body.get("reasoning_effort") == "none"
+                or bool((body.get("chat_template_kwargs") or {}).get("enable_thinking") is False)
             )
             if not body.get("stream"):
                 if retried:

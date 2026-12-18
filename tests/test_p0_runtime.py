@@ -218,7 +218,7 @@ class EmptyReplyFallbackTest(unittest.TestCase):
             self.assertTrue(record["signals"]["empty_reply_retried"])
             self.assertTrue(record["signals"]["empty_reply_retry_fixed"])
             self.assertEqual(len(captured), 1)
-            self.assertEqual(captured[0].get("reasoning_effort"), "none")
+            self.assertNotIn("reasoning_effort", captured[0])
             self.assertGreaterEqual(captured[0].get("max_tokens", 0), 2048)
 
     def test_stream_empty_reply_retries_with_buffer_zero(self):
