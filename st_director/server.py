@@ -937,17 +937,14 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _build_empty_retry_body(forward_body: dict, config: Config) -> tuple[dict, list[str]]:
-        """构造空回复兜底重试请求：关闭思考并抬高 max_tokens，确保预算留给正文。"""
+        """构造空回复兜底重试请求：优先翻倍抬高 max_tokens 给思考+正文留足预算。
+
+        不默认强塞 `reasoning_effort="none"`：实测本机 Ollama qwen3:4b 设 `none` 会关闭
+        `<think>` 分离解析，反而让大段内心推理直接泄进正文；仅当预算已达 4096 上限仍烧光
+        或显式配置了 `UPSTREAM_DISABLE_THINKING` 时才关闭思考。
+        """
         retry_body = dict(forward_body)
         injected: list[str] = []
-        if getattr(config, "upstream_disable_thinking", False):
-            retry_body.pop("reasoning_effort", None)
-            retry_body["chat_template_kwargs"] = {"enable_thinking": False}
-            injected.append("chat_template_kwargs")
-        else:
-            retry_body.pop("chat_template_kwargs", None)
-            retry_body["reasoning_effort"] = "none"
-            injected.append("reasoning_effort")
 
         token_key = "max_completion_tokens" if "max_completion_tokens" in retry_body else "max_tokens"
         cur = retry_body.get(token_key)
@@ -956,8 +953,18 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             cur_val = 0
         target = min(4096, max(cur_val * 2, 2048))
-        if cur_val < target:
+        raised_budget = cur_val < target
+        if raised_budget:
             retry_body[token_key] = target
+
+        if getattr(config, "upstream_disable_thinking", False):
+            retry_body.pop("reasoning_effort", None)
+            retry_body["chat_template_kwargs"] = {"enable_thinking": False}
+            injected.append("chat_template_kwargs")
+        elif not raised_budget:
+            retry_body.pop("chat_template_kwargs", None)
+            retry_body["reasoning_effort"] = "none"
+            injected.append("reasoning_effort")
         return retry_body, injected
 
     def _maybe_retry_empty(self, record: dict, forward_body: dict, raw: bytes):
