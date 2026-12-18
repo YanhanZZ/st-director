@@ -214,6 +214,8 @@ async function registerTools() {
                 const cfg = settings();
                 const headers = { 'Content-Type': 'application/json' };
                 if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+                const charName = (getContext().name2 || '').trim();
+                if (charName) headers['X-St-Director-Character'] = encodeURIComponent(charName);
                 const response = await fetch(`${cfg.proxyUrl.replace(/\/+$/, '')}/memory/facts`, {
                     method: 'POST',
                     headers,
@@ -368,6 +370,9 @@ function renderDiagnostics(turns) {
     }
     if (latest.memory && latest.memory.reranked) {
         tags.push(el('span', { class: 'std-conflict-tag', text: 'Rerank' }));
+    }
+    if (latest.anti_cliche && latest.anti_cliche.triggered) {
+        tags.push(el('span', { class: 'std-conflict-tag', text: '防套路微调' }));
     }
 
     const lines = [header];
@@ -780,6 +785,8 @@ async function adjudicate(conflict, decision, note = '') {
     const cfg = settings();
     const headers = { 'Content-Type': 'application/json' };
     if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+    const charName = (getContext().name2 || '').trim();
+    if (charName) headers['X-St-Director-Character'] = encodeURIComponent(charName);
     const response = await fetch(`${cfg.proxyUrl.replace(/\/+$/, '')}/memory/conflicts/${conflict.id}/resolve`, {
         method: 'POST',
         headers,

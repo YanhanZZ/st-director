@@ -232,8 +232,9 @@ def build_parser() -> argparse.ArgumentParser:
     vectors_cmd.add_argument("--dry-run", action="store_true", help="只看会补哪些，不真写")
 
     feedback_cmd = memory_commands.add_parser(
-        "feedback", help="统计用户反馈（swipe/edit/delete/记忆否认）并可选导出为评估负例草案"
+        "feedback", help="统计用户反馈（swipe/edit/delete/记忆否认）并可选做归因分析或导出负例草案"
     )
+    feedback_cmd.add_argument("--analyze", action="store_true", help="对负反馈关联的真实轮次做原因归因分析")
     feedback_cmd.add_argument("--export", default="", help="将用户否认的事实关联原对话后导出为评估集 JSON")
     feedback_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出统计")
 
@@ -241,6 +242,12 @@ def build_parser() -> argparse.ArgumentParser:
         "consolidate", help="后台离线记忆整理（ReAct 代理 / 确定性规则）：去重、清理待办、裁决冲突与提炼偏好"
     )
     consolidate_cmd.add_argument("--dry-run", action="store_true", help="只预演整理计划，不修改记忆库")
+    consolidate_cmd.add_argument(
+        "--mode",
+        choices=("rule", "hybrid", "react"),
+        default="",
+        help="整理模式（与 HTTP API 一致；不传时按 --rule-only / --react-only 推断，默认 hybrid）",
+    )
     consolidate_cmd.add_argument("--rule-only", action="store_true", help="只跑零模型确定性整理，不调 LLM")
     consolidate_cmd.add_argument("--react-only", action="store_true", help="跳过规则预整理，直接跑纯 ReAct 循环")
     consolidate_cmd.add_argument("--max-steps", type=int, default=0, help="ReAct 最大推理步数（0 = 用配置默认值 8）")
@@ -287,12 +294,19 @@ def _cmd_explain(config, turn_id: str) -> int:
 
 
 def cmd_memory_feedback(config, args) -> int:
-    """汇总用户反馈，并可选导出否认记忆为真实评估负例草案。"""
-    from .memory.feedback import export_feedback_cases, render_feedback_summary, summarize_feedback
+    """汇总用户反馈，并可选做负反馈归因分析或导出否认记忆为真实评估负例草案。"""
+    from .memory.feedback import (
+        analyze_feedback,
+        export_feedback_cases,
+        render_feedback_analysis,
+        render_feedback_summary,
+        summarize_feedback,
+    )
     from .memory.store import MemoryStore
 
     with MemoryStore(config.memory_db) as store:
         summary = summarize_feedback(config.log_dir, store=store)
+        analysis = analyze_feedback(config.log_dir) if getattr(args, "analyze", False) else None
         exported = None
         if getattr(args, "export", ""):
             cases = export_feedback_cases(config.log_dir, store)
@@ -310,12 +324,17 @@ def cmd_memory_feedback(config, args) -> int:
             exported = (str(out_path), len(cases))
     if getattr(args, "json", False):
         payload = dict(summary)
+        if analysis is not None:
+            payload["analysis"] = analysis
         if exported is not None:
             payload["exported_path"] = exported[0]
             payload["exported_cases"] = exported[1]
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(render_feedback_summary(summary))
+    if analysis is not None:
+        print()
+        print(render_feedback_analysis(analysis))
     if exported is not None:
         print(f"已导出 {exported[1]} 条真实否认负例草案 -> {exported[0]}")
     return 0

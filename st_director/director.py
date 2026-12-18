@@ -15,8 +15,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 INJECT_POSITIONS = ("tail_system", "before_last_user", "merge_first_system")
+
+# SillyTavern 默认首条主提示词格式：「Write 鼠宝's next reply in a fictional chat between 鼠宝 and Hayne.」
+_ST_CHAR_NAME_RE = re.compile(r"\bWrite\s+([^\r\n']{1,40}?)'s\s+next\s+reply\b", re.IGNORECASE)
+_ANTICLICHE_HINT = (
+    "【表达微调】前两轮回复的开头动作与意象已出现套路化重复。"
+    "本轮请换一种全新的开场动作与表达方式，直接紧扣对方最新这句话自然接话，"
+    "不要照搬上一轮的固定动作描写或口头禅。"
+)
 
 
 def inject_system_messages(
@@ -139,12 +148,35 @@ def _detect_intent(body: dict, config) -> dict | None:
         return {"intent_error": f"{type(err).__name__}: {err}"}
 
 
+def extract_character_name(messages: list | None) -> str:
+    """从 SillyTavern 首条主系统提示提取角色名，与扩展请求头 `X-St-Director-Character` 对齐。
+
+    例如：`Write 鼠宝's next reply in a fictional chat between 鼠宝 and Hayne.` -> `鼠宝`。
+    匹配不到时返回空串，由 `resolve_scope` 回退到 `persona:<sha1>` 哈希。
+    """
+    for message in messages or []:
+        if not isinstance(message, dict) or message.get("role") != "system":
+            continue
+        content = message.get("content")
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        if any(tag in text for tag in ("【长期记忆】", "【关系状态】", "【安全边界", "【前情提要】")):
+            continue
+        match = _ST_CHAR_NAME_RE.search(text)
+        if match:
+            name = " ".join(match.group(1).split()).strip(" \"'“”‘’「」")
+            if name:
+                return name
+    return ""
+
+
 def resolve_scope(body: dict, config=None, header_scope: str = "") -> str:
     """解析这一轮的角色 / 会话隔离命名空间。
 
     优先级：
     1. 显式请求头（`X-St-Director-Character` / `X-St-Director-Scope`）
-    2. 开启 `MEMORY_SCOPE_BY_CHARACTER` 时，按首条角色卡 system 消息做确定性哈希
+    2. 开启 `MEMORY_SCOPE_BY_CHARACTER` 时：
+       - 优先提取 SillyTavern 首条 system 里的可读角色名（使聊天、扩展面板与 `st_remember` 对齐）
+       - 否则按首条角色卡 system 消息做确定性哈希（`persona:<sha1>`）
     3. 默认 `"default"`（完全兼容既有单角色用法）
     """
     explicit = " ".join(str(header_scope or "").split())
@@ -152,18 +184,82 @@ def resolve_scope(body: dict, config=None, header_scope: str = "") -> str:
         return explicit
     if config is not None and getattr(config, "memory_scope_by_character", False):
         messages = body.get("messages") if isinstance(body, dict) else None
+        char_name = extract_character_name(messages)
+        if char_name:
+            return char_name
         for message in messages or []:
             if not isinstance(message, dict) or message.get("role") != "system":
                 continue
             content = message.get("content")
             text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-            if any(tag in text for tag in ("【长期记忆】", "【关系状态】", "【安全边界")):
+            if any(tag in text for tag in ("【长期记忆】", "【关系状态】", "【安全边界", "【前情提要】")):
                 continue
             cleaned = text.strip()
             if cleaned:
                 digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:12]
                 return f"persona:{digest}"
     return "default"
+
+
+def detect_cliche_groove(
+    messages: list | None,
+    *,
+    overall_threshold: float = 0.48,
+    opening_threshold: float = 0.45,
+    opening_chars: int = 34,
+    min_opening_chars: int = 16,
+) -> dict | None:
+    """检测最近两轮助手回复是否陷入开场动作或句式套路化（零模型、零延迟）。
+
+    - 整体 3-gram 相似度 >= `overall_threshold`，或
+    - 归一化后的前 `opening_chars` 字开场白 3-gram 相似度 >= `opening_threshold`
+    命中时返回诊断 dict，供 `before_request` 注入轻量「表达微调」导演提示。
+    """
+    if not isinstance(messages, list) or len(messages) < 3:
+        return None
+    from .memory.extract import content_to_text
+    from .review import _char_ngrams, _normalize_for_repetition, repetition_similarity
+
+    last_user_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        msg = messages[idx]
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            last_user_idx = idx
+            break
+    if last_user_idx < 0:
+        return None
+
+    assts: list[str] = []
+    for idx in range(last_user_idx - 1, -1, -1):
+        msg = messages[idx]
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            text = content_to_text(msg.get("content")).strip()
+            if text:
+                assts.append(text)
+                if len(assts) >= 2:
+                    break
+    if len(assts) < 2:
+        return None
+
+    prev1, prev2 = assts[0], assts[1]
+    overall = repetition_similarity(prev1, prev2, prefix_mode=False)
+
+    n1 = _normalize_for_repetition(prev1)[:opening_chars]
+    n2 = _normalize_for_repetition(prev2)[:opening_chars]
+    opening = 0.0
+    if len(n1) >= min_opening_chars and len(n2) >= min_opening_chars:
+        g1, g2 = _char_ngrams(n1), _char_ngrams(n2)
+        union = g1 | g2
+        if union:
+            opening = len(g1 & g2) / len(union)
+
+    if overall >= overall_threshold or opening >= opening_threshold:
+        return {
+            "triggered": True,
+            "similarity": round(overall, 3),
+            "opening_similarity": round(opening, 3),
+        }
+    return None
 
 
 def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") -> dict:
@@ -213,117 +309,128 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
     except Exception as err:  # 路由出错不能影响对话
         notes.append({"hook": "toolRouting", "error": str(err)})
 
-    if config is None or not getattr(config, "memory_inject", False):
-        return {"body": body, "notes": notes}
-
-    try:
-        from .memory.extract import content_to_text
-        from .memory.retrieve import (
-            contextualize_query,
-            render,
-            select,
-            should_skip_retrieval,
-            vector_scores_for,
-        )
-        from .memory.store import MemoryStore
-
-        messages = body.get("messages") or []
-        raw_query = ""
-        for message in reversed(messages):
-            if isinstance(message, dict) and message.get("role") == "user":
-                raw_query = content_to_text(message.get("content"))
-                break
-        if not raw_query.strip():
-            return {"body": body, "notes": notes}
-
-        intent_label = intent_note.get("intent") if intent_note else None
-        adaptive_rag = bool(getattr(config, "memory_adaptive_rag", False))
-        skip_heavy = adaptive_rag and should_skip_retrieval(raw_query, intent=intent_label)
-        query = (
-            contextualize_query(messages)
-            if (not skip_heavy and getattr(config, "memory_contextual_query", False))
-            else raw_query
-        )
-
-        scope_val = resolve_scope(body, config, scope)
-        # 仅在显式隔离（非 default）时按 scope 过滤；default 沿用全库检索以兼容历史数据
-        query_scope = scope_val if scope_val != "default" else ""
-
-        rerank_fn = None
-        if not skip_heavy and getattr(config, "rerank_enabled", False):
-            from .rerank import rerank_scores
-
-            rerank_fn = lambda q, docs: rerank_scores(config, q, docs)
-
-        relationship_text = ""
-        with MemoryStore(config.memory_db) as store:
-            # Adaptive RAG 命中纯寒暄时跳过查询向量计算，省去单卡 embedding 开销
-            vectors = {} if skip_heavy else vector_scores_for(store, query, config)
-
-            selection = select(
-                store,
-                query,
-                vector_scores=vectors,
-                embedding_weight=getattr(config, "embedding_weight", 0.5),
-                core_facts=config.memory_core_facts,
-                top_k=config.memory_top_k,
-                open_loops=config.memory_open_loops,
-                half_life_days=config.memory_half_life_days,
-                min_score=config.memory_min_score,
-                weights=config.memory_weights,
-                profile_predicates=tuple(
-                    keyword.strip()
-                    for keyword in config.memory_profile_predicates.split(",")
-                    if keyword.strip()
-                ),
-                profile_facts=config.memory_profile_facts,
-                scope=query_scope,
-                strict_scope=bool(getattr(config, "memory_scope_strict", False)),
-                adaptive_rag=adaptive_rag,
-                intent=intent_label,
-                graph_expand=bool(getattr(config, "memory_graph_expand", False)),
-                graph_boost=float(getattr(config, "memory_graph_boost", 0.25)),
-                rerank_fn=rerank_fn,
-                rerank_top_n=int(getattr(config, "rerank_top_n", 15)),
-                rerank_weight=float(getattr(config, "rerank_weight", 0.6)),
-                rerank_min_score=float(getattr(config, "rerank_min_score", 0.0)),
+    if config is not None and getattr(config, "memory_inject", False):
+        try:
+            from .memory.extract import content_to_text
+            from .memory.retrieve import (
+                contextualize_query,
+                render,
+                select,
+                should_skip_retrieval,
+                vector_scores_for,
             )
-            text = render(selection, max_chars=config.memory_inject_max_chars)
-            if getattr(config, "relationship_inject", False):
-                # 关系状态和长期记忆是两条独立的 system 消息：前者管语气，后者管内容，
-                # 分开放是为了改其中一条时不用重跑另一条的评估
-                from .memory.relationship import render as render_relationship
+            from .memory.store import MemoryStore
 
-                relationship_text = (
-                    render_relationship(
-                        store.get_relationship(scope=scope_val),
-                        max_chars=getattr(config, "relationship_max_chars", 220),
-                    )
-                    or ""
+            messages = body.get("messages") or []
+            raw_query = ""
+            for message in reversed(messages):
+                if isinstance(message, dict) and message.get("role") == "user":
+                    raw_query = content_to_text(message.get("content"))
+                    break
+            if raw_query.strip():
+                intent_label = intent_note.get("intent") if intent_note else None
+                adaptive_rag = bool(getattr(config, "memory_adaptive_rag", False))
+                skip_heavy = adaptive_rag and should_skip_retrieval(raw_query, intent=intent_label)
+                query = (
+                    contextualize_query(messages)
+                    if (not skip_heavy and getattr(config, "memory_contextual_query", False))
+                    else raw_query
                 )
 
-        extra_texts: list[str] = []
-        if text:
-            extra_texts.append(text)
-        if relationship_text:
-            extra_texts.append(relationship_text)
-        if not extra_texts:
-            return {"body": body, "notes": notes}
+                scope_val = resolve_scope(body, config, scope)
+                # 仅在显式隔离（非 default）时按 scope 过滤；default 沿用全库检索以兼容历史数据
+                query_scope = scope_val if scope_val != "default" else ""
 
-        inject_pos = getattr(config, "inject_position", "tail_system")
-        body = {
-            **body,
-            "messages": inject_system_messages(messages, extra_texts, position=inject_pos),
-        }
-        note = selection.as_note()
-        note["chars"] = len(text or "")  # 记忆可能是 None（库里还没有东西），别让 len() 炸掉注入
-        if query != raw_query:
-            note["contextual_query_used"] = True
-        notes.append({"memory": note})
-        if relationship_text:
-            notes.append({"relationship": {"chars": len(relationship_text)}})
-    except Exception as err:  # 注入失败不能影响对话
-        notes.append({"memory_error": f"{type(err).__name__}: {err}"})
+                rerank_fn = None
+                if not skip_heavy and getattr(config, "rerank_enabled", False):
+                    from .rerank import rerank_scores
+
+                    rerank_fn = lambda q, docs: rerank_scores(config, q, docs)
+
+                relationship_text = ""
+                with MemoryStore(config.memory_db) as store:
+                    # Adaptive RAG 命中纯寒暄时跳过查询向量计算，省去单卡 embedding 开销
+                    vectors = {} if skip_heavy else vector_scores_for(store, query, config)
+
+                    selection = select(
+                        store,
+                        query,
+                        vector_scores=vectors,
+                        embedding_weight=getattr(config, "embedding_weight", 0.5),
+                        core_facts=config.memory_core_facts,
+                        top_k=config.memory_top_k,
+                        open_loops=config.memory_open_loops,
+                        half_life_days=config.memory_half_life_days,
+                        min_score=config.memory_min_score,
+                        weights=config.memory_weights,
+                        profile_predicates=tuple(
+                            keyword.strip()
+                            for keyword in config.memory_profile_predicates.split(",")
+                            if keyword.strip()
+                        ),
+                        profile_facts=config.memory_profile_facts,
+                        scope=query_scope,
+                        strict_scope=bool(getattr(config, "memory_scope_strict", False)),
+                        adaptive_rag=adaptive_rag,
+                        intent=intent_label,
+                        graph_expand=bool(getattr(config, "memory_graph_expand", False)),
+                        graph_boost=float(getattr(config, "memory_graph_boost", 0.25)),
+                        rerank_fn=rerank_fn,
+                        rerank_top_n=int(getattr(config, "rerank_top_n", 15)),
+                        rerank_weight=float(getattr(config, "rerank_weight", 0.6)),
+                        rerank_min_score=float(getattr(config, "rerank_min_score", 0.0)),
+                    )
+                    text = render(selection, max_chars=config.memory_inject_max_chars)
+                    if getattr(config, "relationship_inject", False):
+                        # 关系状态和长期记忆是两条独立的 system 消息：前者管语气，后者管内容，
+                        # 分开放是为了改其中一条时不用重跑另一条的评估
+                        from .memory.relationship import render as render_relationship
+
+                        relationship_text = (
+                            render_relationship(
+                                store.get_relationship(scope=scope_val),
+                                max_chars=getattr(config, "relationship_max_chars", 220),
+                            )
+                            or ""
+                        )
+
+                extra_texts: list[str] = []
+                if text:
+                    extra_texts.append(text)
+                if relationship_text:
+                    extra_texts.append(relationship_text)
+                if extra_texts:
+                    inject_pos = getattr(config, "inject_position", "tail_system")
+                    body = {
+                        **body,
+                        "messages": inject_system_messages(messages, extra_texts, position=inject_pos),
+                    }
+                    note = selection.as_note()
+                    note["chars"] = len(text or "")  # 记忆可能是 None（库里还没有东西），别让 len() 炸掉注入
+                    if query != raw_query:
+                        note["contextual_query_used"] = True
+                    notes.append({"memory": note})
+                    if relationship_text:
+                        notes.append({"relationship": {"chars": len(relationship_text)}})
+        except Exception as err:  # 注入失败不能影响对话
+            notes.append({"memory_error": f"{type(err).__name__}: {err}"})
+
+    # 抗套路微调：连续两轮回复出现高度相似开场动作/句式时，注入极短导演提示打断复读惯性
+    try:
+        if config is not None and getattr(config, "director_anticliche_enabled", True):
+            groove = detect_cliche_groove(body.get("messages"))
+            if groove is not None:
+                inject_pos = getattr(config, "inject_position", "tail_system")
+                body = {
+                    **body,
+                    "messages": inject_system_messages(
+                        body.get("messages") or [], [_ANTICLICHE_HINT], position=inject_pos
+                    ),
+                }
+                notes.append({"anti_cliche": groove})
+    except Exception as err:  # 防套路出错不能影响对话
+        notes.append({"hook": "antiCliche", "error": str(err)})
+
     return {"body": body, "notes": notes}
 
 

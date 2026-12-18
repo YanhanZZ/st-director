@@ -236,3 +236,189 @@ def render_feedback_summary(summary: dict) -> str:
             dec = " · ".join(f"{k} {v}" for k, v in sorted(mem["manual_decisions"].items()))
             lines.append(f"裁决分布   : {dec}")
     return "\n".join(lines)
+
+
+_REASON_LABELS = {
+    "verbatim_repetition": "严重自复读（>=0.72）",
+    "soft_repetition": "轻度套路/复读（0.45~0.72）",
+    "empty_or_truncated": "空回复或长度截断",
+    "ooc_or_review": "出戏/越界/安全审核命中",
+    "slow_latency": "慢延迟（>=30s）",
+    "other": "其他（风格/内容偏好不符）",
+}
+
+
+def _previous_assistant_from_record(record: dict) -> str:
+    messages = (record.get("request") or {}).get("messages") or []
+    if not isinstance(messages, list):
+        return ""
+    last_user_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        msg = messages[idx]
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            last_user_idx = idx
+            break
+    end = last_user_idx if last_user_idx >= 0 else len(messages)
+    for idx in range(end - 1, -1, -1):
+        msg = messages[idx]
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+    return ""
+
+
+def analyze_feedback(
+    log_dir: Path | str,
+    *,
+    slow_ms: int = 30_000,
+    top_n: int = 5,
+) -> dict:
+    """对负反馈（swipe / edit / delete）关联的真实轮次做归因分析。
+
+    直接复用 `review.repetition_similarity`，因此也能回溯分析历史旧日志里
+    尚未开启复读检测时的真实重答原因，按模型与原因维度聚合统计。
+    """
+    from ..review import DEFAULT_REPETITION_THRESHOLD, repetition_similarity
+
+    log_path = Path(log_dir)
+    fb_by_turn: dict[str, dict] = {}
+    for entry in iter_feedback(log_path):
+        action = str(entry.get("action") or "")
+        turn_id = str(entry.get("turn_id") or "")
+        if not (entry.get("matched") and turn_id and action in NEGATIVE_ACTIONS):
+            continue
+        slot = fb_by_turn.setdefault(
+            turn_id, {"count": 0, "actions": set(), "max_swipe_count": 0}
+        )
+        slot["count"] += 1
+        slot["actions"].add(action)
+        try:
+            sc = int(entry.get("swipe_count") or 0)
+            if sc > slot["max_swipe_count"]:
+                slot["max_swipe_count"] = sc
+        except (TypeError, ValueError):
+            pass
+
+    if not fb_by_turn:
+        return {
+            "analyzed_turns": 0,
+            "by_reason": {},
+            "by_model": {},
+            "top_turns": [],
+        }
+
+    records_by_id: dict[str, dict] = {}
+    for record in iter_records(log_path):
+        tid = str(record.get("turn_id") or "")
+        if tid in fb_by_turn:
+            records_by_id[tid] = record
+
+    by_reason: dict[str, int] = {}
+    by_model: dict[str, dict[str, int]] = {}
+    rows: list[dict] = []
+
+    for turn_id, meta in fb_by_turn.items():
+        record = records_by_id.get(turn_id)
+        if not record:
+            continue
+        request = record.get("request") or {}
+        response = record.get("response") or {}
+        signals = record.get("signals") if isinstance(record.get("signals"), dict) else {}
+        model = str(response.get("model") or request.get("upstream_model") or request.get("model") or "unknown")
+        content = str(response.get("content") or "")
+        finish_reason = response.get("finish_reason")
+        duration_ms = record.get("duration_ms")
+        prev_asst = _previous_assistant_from_record(record)
+        rep_sim = repetition_similarity(content, prev_asst) if (content and prev_asst) else 0.0
+
+        reasons: list[str] = []
+        if rep_sim >= DEFAULT_REPETITION_THRESHOLD:
+            reasons.append("verbatim_repetition")
+        elif rep_sim >= 0.45:
+            reasons.append("soft_repetition")
+
+        if (not content.strip() and not response.get("tool_calls")) or finish_reason == "length":
+            reasons.append("empty_or_truncated")
+
+        review_kinds = set(signals.get("review_kinds") or [])
+        first_kinds = {
+            str(d.get("kind"))
+            for d in (signals.get("review_first_detail") or [])
+            if isinstance(d, dict) and d.get("kind")
+        }
+        if signals.get("review_blocked") or (review_kinds | first_kinds) & {"ooc", "content", "safety_gap"}:
+            reasons.append("ooc_or_review")
+
+        try:
+            if duration_ms is not None and int(duration_ms) >= slow_ms:
+                reasons.append("slow_latency")
+        except (TypeError, ValueError):
+            pass
+
+        if not reasons:
+            reasons.append("other")
+
+        for r in reasons:
+            by_reason[r] = by_reason.get(r, 0) + 1
+
+        model_stat = by_model.setdefault(model, {"turns": 0, "events": 0})
+        model_stat["turns"] += 1
+        model_stat["events"] += int(meta["count"])
+
+        user_text, _ = turn_texts(record)
+        rows.append(
+            {
+                "turn_id": turn_id,
+                "ts": record.get("ts_start"),
+                "model": model,
+                "events": int(meta["count"]),
+                "max_swipe_count": int(meta["max_swipe_count"]),
+                "actions": sorted(meta["actions"]),
+                "duration_ms": duration_ms,
+                "repetition_sim": round(rep_sim, 3),
+                "reasons": reasons,
+                "user": (user_text or "")[:50],
+                "reply": content.replace("\n", " ")[:70],
+            }
+        )
+
+    rows.sort(key=lambda item: (-item["events"], -item["max_swipe_count"], -item["repetition_sim"]))
+    sorted_reasons = dict(sorted(by_reason.items(), key=lambda kv: (-kv[1], kv[0])))
+    return {
+        "analyzed_turns": len(rows),
+        "by_reason": sorted_reasons,
+        "by_model": by_model,
+        "top_turns": rows[: max(1, int(top_n or 5))],
+    }
+
+
+def render_feedback_analysis(analysis: dict) -> str:
+    n = int(analysis.get("analyzed_turns") or 0)
+    if n == 0:
+        return "== 负反馈归因分析 ==\n暂无已关联到轨迹的负反馈轮次。"
+    lines = [f"== 负反馈归因分析（共 {n} 轮）=="]
+    by_reason = analysis.get("by_reason") or {}
+    if by_reason:
+        parts = [
+            f"{_REASON_LABELS.get(k, k)} {v} 轮（{v / n:.0%}）" for k, v in by_reason.items()
+        ]
+        lines.append("原因分布   : " + " · ".join(parts))
+    by_model = analysis.get("by_model") or {}
+    if by_model:
+        m_parts = [
+            f"{m} {d['turns']} 轮/{d['events']} 次"
+            for m, d in sorted(by_model.items(), key=lambda kv: -kv[1]["turns"])
+        ]
+        lines.append("按模型分布 : " + " · ".join(m_parts))
+    top_turns = analysis.get("top_turns") or []
+    if top_turns:
+        lines.append("高频重答样本:")
+        for item in top_turns:
+            r_text = "/".join(_REASON_LABELS.get(r, r).split("（")[0] for r in item["reasons"])
+            lines.append(
+                f"  - [{item['model']}] {item['events']}次 · {r_text}"
+                + (f" (sim={item['repetition_sim']:.2f})" if item["repetition_sim"] > 0 else "")
+                + f" | 问: {item['user']}"
+            )
+    return "\n".join(lines)

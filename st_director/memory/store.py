@@ -1228,3 +1228,72 @@ class MemoryStore:
             "proactive_sent": count("SELECT COUNT(*) FROM proactive_messages WHERE status='sent'"),
             "turns_by_status": by_status,
         }
+
+    def rename_scope(self, old_scope: str, new_scope: str) -> dict[str, int]:
+        """将旧命名空间（如 persona:<hash>）下的记忆与状态平滑迁移到新命名空间（如角色名）。"""
+        src = normalize_scope(old_scope)
+        dst = normalize_scope(new_scope)
+        if src == dst:
+            return {"facts": 0, "episodes": 0, "open_loops": 0, "interest_candidates": 0, "relationship_scopes": 0, "relationship_events": 0}
+
+        moved: dict[str, int] = {}
+        for table in ("facts", "episodes", "open_loops", "relationship_events"):
+            cur = self.conn.execute(f"UPDATE {table} SET scope=? WHERE scope=?", (dst, src))
+            moved[table] = int(cur.rowcount or 0)
+
+        # interest_candidates 带 (subject, predicate, object, scope) 唯一索引，冲突行保留目标并删除旧行
+        cand_rows = self.conn.execute(
+            "SELECT id, subject, predicate, object, mentions FROM interest_candidates WHERE scope=?",
+            (src,),
+        ).fetchall()
+        cand_moved = 0
+        for row in cand_rows:
+            existing = self.conn.execute(
+                "SELECT id, mentions FROM interest_candidates WHERE subject=? AND predicate=? AND object=? AND scope=?",
+                (row["subject"], row["predicate"], row["object"], dst),
+            ).fetchone()
+            if existing:
+                self.conn.execute(
+                    "UPDATE interest_candidates SET mentions=? WHERE id=?",
+                    (max(int(existing["mentions"]), int(row["mentions"])), int(existing["id"])),
+                )
+                self.conn.execute("DELETE FROM interest_candidates WHERE id=?", (int(row["id"]),))
+            else:
+                self.conn.execute(
+                    "UPDATE interest_candidates SET scope=? WHERE id=?",
+                    (dst, int(row["id"])),
+                )
+            cand_moved += 1
+        moved["interest_candidates"] = cand_moved
+
+        # relationship_scopes 主键是 scope：目标为空直接改名，目标已存在时保留轮次较多的一条
+        rel_src = self.conn.execute(
+            "SELECT * FROM relationship_scopes WHERE scope=?", (src,)
+        ).fetchone()
+        rel_moved = 0
+        if rel_src:
+            rel_dst = self.conn.execute(
+                "SELECT * FROM relationship_scopes WHERE scope=?", (dst,)
+            ).fetchone()
+            if not rel_dst:
+                self.conn.execute(
+                    "UPDATE relationship_scopes SET scope=? WHERE scope=?", (dst, src)
+                )
+                rel_moved = 1
+            else:
+                if int(rel_src["turns"] or 0) > int(rel_dst["turns"] or 0):
+                    self.conn.execute(
+                        "DELETE FROM relationship_scopes WHERE scope=?", (dst,)
+                    )
+                    self.conn.execute(
+                        "UPDATE relationship_scopes SET scope=? WHERE scope=?", (dst, src)
+                    )
+                    rel_moved = 1
+                else:
+                    self.conn.execute(
+                        "DELETE FROM relationship_scopes WHERE scope=?", (src,)
+                    )
+        moved["relationship_scopes"] = rel_moved
+
+        self.conn.commit()
+        return moved
