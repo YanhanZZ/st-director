@@ -85,6 +85,7 @@ class Config:
     log_prompts: bool
     director_enabled: bool
     director_anticliche_enabled: bool
+    time_inject: bool
     inject_position: str
     context_max_history_chars: int
     context_keep_recent_turns: int
@@ -199,6 +200,7 @@ class Config:
             "proxy_key_required": bool(self.proxy_api_key),
             "director_enabled": self.director_enabled,
             "director_anticliche_enabled": self.director_anticliche_enabled,
+            "time_inject": self.time_inject,
             "inject_position": self.inject_position,
             "context_max_history_chars": self.context_max_history_chars,
             "context_keep_recent_turns": self.context_keep_recent_turns,
@@ -308,6 +310,8 @@ def load_config() -> Config:
         director_enabled=_bool(env.get("DIRECTOR_ENABLED"), False),
         # 抗套路微调：连续两轮助手回复开场动作/句式高度相似时，注入 1 句轻提示打断复读惯性
         director_anticliche_enabled=_bool(env.get("DIRECTOR_ANTICLICHE_ENABLED"), True),
+        # 注入当前本地日期/星期/时间/时段（默认开启，0ms 延迟，使角色能准确回答时间并具备昼夜与待办日期感）
+        time_inject=_bool(env.get("TIME_INJECT"), True),
         inject_position=(
             pos
             if (pos := (env.get("INJECT_POSITION") or "tail_system").strip().lower())
