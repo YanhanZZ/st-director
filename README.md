@@ -10,7 +10,7 @@ SillyTavern（角色卡 / 聊天 UI / 工具执行）
    │  └── st-extension（实时诊断条 / 健康徽标 / 一键整理与撤销 / 事实与事件纠错 / 反馈上报）
    ▼
 st-director 代理（Python 3.11+ 纯标准库，默认 127.0.0.1:8787）
-   ├─ 热路径前处理：滚动上下文压缩 → 安全边界 → 意图识别 → 工具分流 → 记忆检索（混合/RAG 进阶/Rerank）→ 关系与主动指令注入
+   ├─ 热路径前处理：滚动上下文压缩 → 安全边界 → 意图识别 → 工具分流 → 记忆检索（混合/RAG 进阶/Rerank）→ 关系/主动/抗套路微调注入
    ├─ 上游转发与后审核：loopback 直连 + SSE/tool_calls 透传 + 空回复/复读/出戏/内容/安全闭环审核与自动重试
    └─ 旁路与离线闭环：JSONL 轨迹日志 → 空闲异步抽取 + 护栏/待办闭合 → SQLite 记忆库 ← 离线 ReAct 整理与评估闭环
    │
@@ -32,7 +32,7 @@ SillyTavern 接入见 [docs/st-setup.md](docs/st-setup.md)；安装配套记忆�
 ./st-extension/install.sh /path/to/SillyTavern
 ```
 
-运行全量离线测试（845 项，不联网、无需 key）：
+运行全量离线测试（854 项，不联网、无需 key）：
 
 ```bash
 python3 -m unittest discover -s tests -t . -v
@@ -43,10 +43,10 @@ python3 -m unittest discover -s tests -t . -v
 | 模块 | 做什么 | 文档 |
 |---|---|---|
 | **OpenAI 兼容代理** | `/v1/chat/completions`（SSE / `tool_calls` 透传）、loopback 自动绕过系统代理、思考控制与 `max_tokens` 保底、滚动上下文压缩、vLLM 400/422 独立降级、JSONL 轨迹日志 | [docs/architecture.md](docs/architecture.md) |
-| **长期记忆与检索** | 空闲后台抽取 + 确定性护栏（含伪事实与第二人称问句事件拦截）+ `open_loops` 自动闭合 + 事件去重（含极性防误合并）；字面 + `bge-m3` 混合召回，可选 Adaptive RAG / 指代补全 / 1-Hop / Rerank；支持严格多角色 `scope` 隔离 | [docs/memory.md](docs/memory.md) |
-| **离线整理与面板** | 后台记忆整理 ReAct Agent（`rule`/`hybrid`/`react` + `--dry-run`），去重事实/事件（极性保护）、清理待办与冲突；ST 面板集成实时诊断条、`/memory/health`、一键整理与撤销、事件归档/恢复与自动刷新 | [docs/memory.md](docs/memory.md) · [st-extension/](st-extension/) |
-| **关系与主动触达** | 确定性四维关系状态机（亲近度 / 信任 / 紧张 / 情绪）；到点待办转导演指令，带 5 条打扰门禁与 Webhook / macOS 通知 | [docs/proactive.md](docs/proactive.md) |
-| **输入输出治理** | 安全红线（危机两档拦截 / 关怀、内容档位）、意图识别、工具按意图分流与审计、出戏/多轮自复读检测与空回复兜底重试（支持流式首段缓冲重试与流尾关怀补发） | [docs/safety.md](docs/safety.md) |
+| **长期记忆与检索** | 空闲后台抽取 + 确定性护栏（含伪事实与第二人称问句事件拦截）+ `open_loops` 自动闭合 + 事件去重（含极性防误合并）；字面 + `bge-m3` 混合召回，可选 Adaptive RAG / 指代补全 / 1-Hop / Rerank；三端对齐的严格多角色 `scope` 隔离 | [docs/memory.md](docs/memory.md) |
+| **离线整理与面板** | 后台记忆整理 ReAct Agent（`--mode rule\|hybrid\|react` + `--dry-run`），去重事实/事件（极性保护）、清理待办与冲突；ST 面板集成实时诊断条、`/memory/health`、一键整理与撤销、事件归档/恢复、主动触发按钮与自动刷新 | [docs/memory.md](docs/memory.md) · [st-extension/](st-extension/) |
+| **关系与主动触达** | 确定性四维关系状态机（亲近度 / 信任 / 紧张 / 情绪）；到点待办转导演指令与自然角色拟稿，带 5 条打扰门禁、面板一键触发与 Webhook / macOS 通知 | [docs/proactive.md](docs/proactive.md) |
+| **输入输出治理** | 安全红线（危机两档拦截 / 关怀、内容档位）、意图识别、工具按意图分流、抗套路动态微调、出戏/多轮自复读检测与空回复兜底重试（支持流式首段缓冲重试与流尾关怀补发） | [docs/safety.md](docs/safety.md) |
 | **评估与 RL 闭环** | 9 条 CI 离线回放基线（抽取 / 检索 / 冲突 / 关系 / 主动 / 出戏 / 审核 / 意图 / 工具 + 40 轮脚本化长程 + 16 轮模拟器长程）与 SEED 两阶段 RL 管线 | [docs/eval.md](docs/eval.md) · [docs/rl.md](docs/rl.md) |
 
 ## 当前评估基线（本地 Ollama `qwen3:1.7b` / 确定性规则）
@@ -58,7 +58,7 @@ python3 -m unittest discover -s tests -t . -v
 | 真实护栏负例（24 例） | 负例拦错 `14/14 (100%)` · 正例保留 `10/10 (100%)`（覆写本机真实否认全链路） |
 | 长程一致性 | 40 轮脚本化探针召回 `0.93`（未落地 `0` / 出戏 `0`）· 16 轮 LLM 模拟器探针 `0.67` |
 | 策略与治理 | 冲突 `13/13` · 关系 `10/10` · 主动 `12/12` · 出戏 `33/33` · 输出审核 `32/32` · 意图规则层 `38/40 (95%)` · 工具路由 `23/23`（陪伴泄漏 `0`） |
-| 工程覆盖 | ~19500 行纯标准库运行时 · ~11900 行测试 · **845 项离线单测** · CI 覆盖 Python 3.11 / 3.12 |
+| 工程覆盖 | ~20000 行纯标准库运行时 · ~12100 行测试 · **854 项离线单测** · CI 覆盖 Python 3.11 / 3.12 |
 
 ## 常用命令
 
@@ -68,8 +68,9 @@ python3 -m unittest discover -s tests -t . -v
 | `python3 -m st_director check` / `doctor` | 打印解析后的配置 / 自检上游与环境 |
 | `python3 -m st_director explain [turn_id]` | 诊断单条轨迹失败原因 |
 | `python3 -m st_director safety [test]` | 查看安全策略 / 运行内置检测样例 |
-| `python3 -m st_director memory extract\|list\|conflicts\|stats\|vectors\|feedback` | 记忆抽取、查看、补向量与用户反馈统计/导出 |
-| `python3 -m st_director memory consolidate [--dry-run] [--rule-only]` | 离线记忆健康诊断与 ReAct / 规则整理 |
+| `python3 -m st_director memory extract\|list\|conflicts\|stats\|vectors` | 记忆抽取、查看、冲突与补向量 |
+| `python3 -m st_director memory feedback [--analyze] [--export PATH]` | 用户反馈统计、真实 `swipe` 归因分析与负例草案导出 |
+| `python3 -m st_director memory consolidate [--mode rule\|hybrid\|react] [--dry-run]` | 离线记忆健康诊断与 ReAct / 规则整理 |
 | `python3 -m st_director eval all --replay tests/fixtures/eval_replay.json --check-baseline tests/fixtures/eval_baseline.json` | 离线回放并比对评估基线 |
 
 ## 配置与接口

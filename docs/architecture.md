@@ -41,19 +41,19 @@
 
 ## 本仓库现在在哪
 
-已覆盖完整在线编排与离线记忆/评估闭环（~19500 行纯标准库运行时 + ~11900 行测试，共 **845 项**离线单测）：
+已覆盖完整在线编排与离线记忆/评估闭环（~20000 行纯标准库运行时 + ~12100 行测试，共 **854 项**离线单测）：
 
 - **接入层（Phase 0）**：OpenAI 兼容代理（流式 / 非流式 / `tool_calls` 透传）、本机 loopback 自动绕过系统代理直连、热路径思考控制与 `max_tokens` 保底、长对话滚动上下文压缩（`context.py`）、全量 JSONL 轨迹日志、错误诊断与结构化 400/422 独立降级链（`upstream.open_structured_upstream`）
-- **记忆与状态层（Phase 1–2）**：空闲后台抽取 + 确定性护栏（含真实库 4 类伪事实拦截与 `episodes` 第二人称问句护栏）+ `open_loops` 自动闭合 + 事件同日去重、SQLite 混合召回（字面 + `bge-m3` 向量 + 可选 Adaptive RAG / 指代补全 / 1-Hop 图扩展 / System-1 二阶段 Rerank）、关系/情绪状态机、多角色 `scope`（含 `MEMORY_SCOPE_STRICT` 严格模式）、主动行为与多通道送达
-- **离线整理与面板闭环**：后台离线记忆整理 ReAct Agent（`st-director memory consolidate`，支持 `rule`/`hybrid`/`react` 与 `--dry-run`，事实与事件双去重并内置肯定/否定极性保护）；ST 扩展面板接入 `/memory/diagnostics` 实时诊断条、`/memory/health`、一键整理与行内撤销、事实/事件归档恢复及收消息/切角色自动刷新
-- **运行时治理与 RL 评估**：安全边界、意图识别、工具路由、出戏与多轮自复读检测、空回复自动兜底重试与输出侧审核（含流式首段短缓冲重试与流尾安全闭环补发），9 条 CI 基线 + `rag_advanced` 5 组消融 + `real_guards` 24 例负例验证 + SEED 两阶段 Agentic RL 管线
+- **记忆与状态层（Phase 1–2）**：空闲后台抽取 + 确定性护栏（含真实库 4 类伪事实拦截与 `episodes` 第二人称问句护栏）+ `open_loops` 自动闭合 + 事件同日去重、SQLite 混合召回（字面 + `bge-m3` 向量 + 可选 Adaptive RAG / 指代补全 / 1-Hop 图扩展 / System-1 二阶段 Rerank）、关系/情绪状态机、聊天/面板/`st_remember` 三端对齐的多角色 `scope`（支持 `MEMORY_SCOPE_STRICT` 与 `rename_scope` 平滑迁移）、主动行为与自然角色拟稿/多通道送达
+- **离线整理与面板闭环**：后台离线记忆整理 ReAct Agent（`st-director memory consolidate --mode rule|hybrid|react`，事实与事件双去重并内置肯定/否定极性保护）；ST 扩展面板接入 `/memory/diagnostics` 实时诊断条、`/memory/health`、一键整理与行内撤销、主动提醒一键检查/触发、事实/事件归档恢复及收消息/切角色自动刷新
+- **运行时治理与 RL 评估**：安全边界、意图识别、工具路由、抗套路动态导演微调（`detect_cliche_groove`）、出戏与多轮自复读检测、空回复自动兜底重试与输出侧审核（含流式首段短缓冲重试与流尾安全闭环补发），`memory feedback --analyze` 真实重答归因分析 + 9 条 CI 基线 + `rag_advanced` 5 组消融 + `real_guards` 24 例负例验证 + SEED 两阶段 Agentic RL 管线
 
 两个核心扩展点（都在 `st_director/director.py`）：
 
 | 钩子 | 时机 | 做什么 |
 |---|---|---|
-| `before_request` | 转发给上游之前 | 意图识别、安全检测、检索记忆、注入关系状态与导演指令、工具分流 |
-| `after_response` | 响应拼装完成、写日志之前 | 输出侧审核（出戏 / 内容边界 / 安全闭环）、工具调用审计、落盘 `signals` |
+| `before_request` | 转发给上游之前 | 滚动上下文压缩、意图识别、安全检测、检索记忆、注入关系状态 / 导演指令 / 抗套路微调、工具分流 |
+| `after_response` | 响应拼装完成、写日志之前 | 输出侧审核（出戏 / 多轮自复读 / 内容边界 / 安全闭环）、工具调用审计、落盘 `signals` |
 
 代理本身不需要为这些改动。
 
