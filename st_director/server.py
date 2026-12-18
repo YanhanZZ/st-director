@@ -369,6 +369,16 @@ class Handler(BaseHTTPRequestHandler):
                     200,
                     {"facts": store.list_facts(first("kind"), limit, include_retracted, scope=scope)},
                 )
+            elif path == "/memory/episodes":
+                include_archived = first("include_archived", "0") == "1"
+                self._send_json(
+                    200,
+                    {
+                        "episodes": store.list_episodes(
+                            limit, scope=scope, include_archived=include_archived
+                        )
+                    },
+                )
             elif path == "/memory/open-loops":
                 self._send_json(
                     200,
@@ -471,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
 
         parts = [p for p in path.split("/") if p]  # ['memory', 'facts', '12', 'retract']
         with MemoryStore(self.config.memory_db) as store:
-            if len(parts) == 4 and parts[1] == "facts" and parts[3] in ("retract", "edit"):
+            if len(parts) == 4 and parts[1] == "facts" and parts[3] in ("retract", "edit", "restore"):
                 try:
                     fact_id = int(parts[2])
                 except ValueError:
@@ -479,9 +489,23 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if parts[3] == "retract":
                     ok = store.retract_fact(fact_id, str(body.get("note") or ""))
+                elif parts[3] == "restore":
+                    ok = store.restore_fact(fact_id, str(body.get("note") or ""))
                 else:
                     ok = store.edit_fact(fact_id, body if isinstance(body, dict) else {})
                 self._send_json(200, {"ok": ok, "id": fact_id})
+                return
+            if len(parts) == 4 and parts[1] == "episodes" and parts[3] in ("archive", "restore"):
+                try:
+                    episode_id = int(parts[2])
+                except ValueError:
+                    self._oai_error(400, "episode id 必须是数字", "invalid_request_error")
+                    return
+                if parts[3] == "archive":
+                    ok = store.archive_episode(episode_id, str(body.get("note") or ""))
+                else:
+                    ok = store.restore_episode(episode_id, str(body.get("note") or ""))
+                self._send_json(200, {"ok": ok, "id": episode_id})
                 return
             if len(parts) == 4 and parts[1] == "conflicts" and parts[3] in ("resolve", "reopen"):
                 try:

@@ -1469,5 +1469,53 @@ class OpenLoopsAutoCloseTest(unittest.TestCase):
                 self.assertEqual(len(store.list_open_loops("open", scope="char_a")), 1)
 
 
+class RestoreFactAndEpisodeTest(unittest.TestCase):
+    """验证事实恢复（撤销否认/整理撤回并重同步冲突）与事件恢复（撤销归档）。"""
+
+    def test_restore_fact_reactivates_and_reopens_auto_resolved_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with MemoryStore(Path(tmp) / "memory.sqlite3") as store:
+                store.add_facts(
+                    "t1",
+                    "2026-12-01T08:00:00Z",
+                    [{"kind": "user_fact", "subject": "用户", "predicate": "城市", "object": "上海"}],
+                )
+                store.add_facts(
+                    "t2",
+                    "2026-12-02T08:00:00Z",
+                    [{"kind": "user_fact", "subject": "用户", "predicate": "城市", "object": "杭州"}],
+                )
+                self.assertEqual(len(store.list_conflicts(unresolved_only=True)), 1)
+                facts = sorted(store.list_facts(include_retracted=False), key=lambda f: f["id"])
+                shanghai_id = facts[0]["id"]
+
+                # 撤回上海 -> 冲突自动收敛
+                self.assertTrue(store.retract_fact(shanghai_id, "测试撤回"))
+                self.assertEqual(len(store.list_conflicts(unresolved_only=True)), 0)
+
+                # 恢复上海 -> 事实变回 active，自动收敛的冲突重新打开
+                self.assertTrue(store.restore_fact(shanghai_id, "用户撤销撤回"))
+                self.assertFalse(store.restore_fact(shanghai_id, "重复恢复返回 False"))
+                self.assertEqual(len(store.list_facts(include_retracted=False)), 2)
+                self.assertEqual(len(store.list_conflicts(unresolved_only=True)), 1)
+
+    def test_restore_episode_reactivates_archived_episode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with MemoryStore(Path(tmp) / "memory.sqlite3") as store:
+                store.add_episodes(
+                    "t1",
+                    "2026-12-07T08:00:00Z",
+                    [{"summary": "用户说今天加班很累", "actors": ["用户"], "valence": -0.5}],
+                )
+                ep_id = store.list_episodes()[0]["id"]
+                self.assertTrue(store.archive_episode(ep_id, "归档测试"))
+                self.assertEqual(store.list_episodes(), [])
+                self.assertEqual(store.stats()["episodes_archived"], 1)
+
+                self.assertTrue(store.restore_episode(ep_id, "恢复测试"))
+                self.assertEqual(len(store.list_episodes()), 1)
+                self.assertEqual(store.stats()["episodes_archived"], 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
