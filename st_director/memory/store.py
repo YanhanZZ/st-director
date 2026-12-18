@@ -1007,6 +1007,17 @@ class MemoryStore:
         self.conn.commit()
         return cursor.rowcount > 0
 
+    def restore_fact(self, fact_id: int, note: str = "") -> bool:
+        """恢复一条被撤回的事实（撤销面板否认或离线整理撤回），并重新同步冲突状态。"""
+        cursor = self.conn.execute(
+            "UPDATE facts SET status='active', note=? WHERE id=? AND status='retracted'",
+            (note or None, fact_id),
+        )
+        if cursor.rowcount:
+            self._sync_conflicts_for(fact_id)
+        self.conn.commit()
+        return cursor.rowcount > 0
+
     def edit_fact(self, fact_id: int, changes: dict) -> bool:
         """用户改一条事实。只允许改内容字段，不动 provenance。"""
         allowed = {"kind", "subject", "predicate", "object", "statement", "confidence"}
@@ -1061,6 +1072,15 @@ class MemoryStore:
             from ..embedding import delete_vectors_for
 
             delete_vectors_for(self, "episode", episode_id)
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def restore_episode(self, episode_id: int, note: str = "") -> bool:
+        """恢复一条已归档的事件卡片（撤销归档），重新参与检索。"""
+        cursor = self.conn.execute(
+            "UPDATE episodes SET status='active', note=? WHERE id=? AND status='archived'",
+            (note or None, episode_id),
+        )
         self.conn.commit()
         return cursor.rowcount > 0
 

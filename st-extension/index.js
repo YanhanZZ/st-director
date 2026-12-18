@@ -16,6 +16,7 @@ const DEFAULT_SETTINGS = {
     reportDeletes: true,
     proactivePoll: true,
     proactivePollSeconds: 60,
+    autoRefresh: true,
     consolidateMode: 'rule',
 };
 
@@ -252,28 +253,37 @@ function setStatus(text, isError = false) {
     node.className = isError ? 'std-error' : 'std-status';
 }
 
-async function refresh() {
+async function refresh({ silent = false } = {}) {
     try {
-        setStatus('加载中…');
+        if (!silent) setStatus('加载中…');
         // 解构的名字必须和下面 Promise.all 的个数一一对应。之前漏了 intents（5 个名字对 6 个请求），
         // renderIntents(intents.intents) 直接 ReferenceError，整个刷新流程抛异常——面板实机验证时抓到的。
-        const [stats, healthPayload, facts, loops, conflicts, flagged, intents] = await Promise.all([
+        const [stats, healthPayload, facts, episodesPayload, loops, conflicts, flagged, intents] = await Promise.all([
             api('/memory/stats'),
             api('/memory/health').catch(() => ({ health: null })),
             api('/memory/facts?limit=100'),
+            api('/memory/episodes?limit=30&include_archived=1').catch(() => ({ episodes: [] })),
             api('/memory/open-loops?status=open'),
             api('/memory/conflicts?limit=20'),
             api('/memory/flagged?limit=20').catch(() => ({ flagged: [] })),
             api('/memory/intents?limit=15').catch(() => ({ intents: [] })),
         ]);
-        setStatus(`事实 ${stats.facts}（已否认 ${stats.facts_retracted}）· 未闭合 ${stats.open_loops_open} · 冲突 ${stats.conflicts_unresolved}`);
+        setStatus(
+            `事实 ${stats.facts}（已否认 ${stats.facts_retracted}）· 事件 ${stats.episodes} · `
+            + `未闭合 ${stats.open_loops_open} · 冲突 ${stats.conflicts_unresolved}`,
+        );
         renderHealth(healthPayload && healthPayload.health);
         renderFacts(facts.facts || []);
+        renderEpisodes(episodesPayload.episodes || []);
         renderLoops(loops.open_loops || []);
         renderConflicts(conflicts.conflicts || []);
         renderFlagged(flagged.flagged || []);
         renderIntents(intents.intents || []);
     } catch (error) {
+        if (silent) {
+            console.debug('[st-director] 自动刷新跳过：', error && error.message);
+            return;
+        }
         // 区分「网络连不上」和「扩展自己的 bug」：以前一律报「连不上代理」，
         // 结果上面那个 ReferenceError 被当成了网络问题，排查方向完全跑偏。
         const prefix = error && error.isNetwork ? '连不上代理' : '刷新出错（扩展 bug）';
@@ -322,10 +332,43 @@ function renderConsolidateReport(report) {
         const list = el('div', { class: 'std-consolidate-actions' });
         for (const act of actions.slice(0, 10)) {
             const tag = act.dry_run ? '计划' : (act.applied ? '已执行' : '跳过');
+            const canUndo =
+                !act.dry_run
+                && act.applied
+                && !act.undone
+                && act.target_id !== null
+                && act.target_id !== undefined
+                && (act.kind === 'retract_duplicate' || act.kind === 'archive_duplicate_episode');
+            const undoBtn = canUndo
+                ? el('button', {
+                    class: 'menu_button',
+                    text: '撤销',
+                    onclick: async () => {
+                        try {
+                            if (act.kind === 'retract_duplicate') {
+                                await api(`/memory/facts/${act.target_id}/restore`, {
+                                    method: 'POST',
+                                    body: JSON.stringify({ note: '用户在整理报告中撤销' }),
+                                });
+                            } else {
+                                await api(`/memory/episodes/${act.target_id}/restore`, {
+                                    method: 'POST',
+                                    body: JSON.stringify({ note: '用户在整理报告中撤销' }),
+                                });
+                            }
+                            act.undone = true;
+                            await refresh();
+                        } catch (error) {
+                            setStatus(`撤销失败：${error.message}`, true);
+                        }
+                    },
+                })
+                : null;
             list.append(
                 el('div', { class: 'std-conflict-side' }, [
-                    el('span', { class: 'std-conflict-tag', text: tag }),
+                    el('span', { class: 'std-conflict-tag', text: act.undone ? '已撤销' : tag }),
                     el('span', { text: act.detail || act.kind || '' }),
+                    undoBtn,
                 ]),
             );
         }
@@ -507,7 +550,70 @@ function renderFacts(facts) {
                     }),
                 ]),
             );
+        } else {
+            item.append(
+                el('div', { class: 'std-item-actions' }, [
+                    el('button', {
+                        class: 'menu_button',
+                        text: '恢复',
+                        onclick: async () => {
+                            await api(`/memory/facts/${fact.id}/restore`, {
+                                method: 'POST',
+                                body: JSON.stringify({ note: '用户在面板里恢复' }),
+                            });
+                            refresh();
+                        },
+                    }),
+                ]),
+            );
         }
+        box.append(item);
+    }
+}
+
+function renderEpisodes(episodes) {
+    const box = document.getElementById('std_episodes');
+    if (!box) return;
+    box.replaceChildren();
+    if (!episodes.length) {
+        box.append(el('div', { class: 'std-empty', text: '还没有事件卡片。' }));
+        return;
+    }
+    for (const ep of episodes) {
+        const archived = ep.status === 'archived';
+        const val = Number(ep.valence || 0);
+        const valText = val >= 0 ? `+${val.toFixed(1)}` : val.toFixed(1);
+        const meta = `情绪 ${valText} · ${String(ep.turn_ts || '').slice(0, 16).replace('T', ' ')}`
+            + (ep.note ? ` · ${ep.note}` : '');
+        const item = el('div', { class: archived ? 'std-item retracted' : 'std-item' }, [
+            el('div', { text: ep.summary || '' }),
+            el('div', { class: 'std-item-meta', text: meta }),
+            el('div', { class: 'std-item-actions' }, [
+                archived
+                    ? el('button', {
+                        class: 'menu_button',
+                        text: '恢复',
+                        onclick: async () => {
+                            await api(`/memory/episodes/${ep.id}/restore`, {
+                                method: 'POST',
+                                body: JSON.stringify({ note: '用户在面板里恢复' }),
+                            });
+                            refresh();
+                        },
+                    })
+                    : el('button', {
+                        class: 'menu_button',
+                        text: '归档',
+                        onclick: async () => {
+                            await api(`/memory/episodes/${ep.id}/archive`, {
+                                method: 'POST',
+                                body: JSON.stringify({ note: '用户在面板里归档' }),
+                            });
+                            refresh();
+                        },
+                    }),
+            ]),
+        ]);
         box.append(item);
     }
 }
@@ -800,7 +906,7 @@ function buildPanel() {
                     refresh();
                 },
             }),
-            el('button', { class: 'menu_button', text: '刷新', onclick: refresh }),
+            el('button', { class: 'menu_button', text: '刷新', onclick: () => refresh() }),
         ]),
         el('div', { class: 'std-row' }, [
             el('input', {
@@ -820,12 +926,14 @@ function buildPanel() {
         ['std_proactive', '主动消息（到点的事）'],
         ['std_loops', '还没完成的事'],
         ['std_facts', '长期记忆'],
+        ['std_episodes', '近期事件（episodes）'],
         ['std_conflicts', '待裁决的冲突'],
     ]) {
         root.append(el('div', { class: 'std-section-title', text: title }), el('div', { id }));
     }
 
     for (const [key, label] of [
+        ['autoRefresh', '打开/切换角色时自动刷新面板'],
         ['reportSwipes', '上报重答（swipe）'],
         ['reportEdits', '上报编辑'],
         ['reportDeletes', '上报删除'],
@@ -862,7 +970,12 @@ export async function init() {
 
     syncAssistantCache();
     if (event_types.CHAT_CHANGED) {
-        eventSource.on(event_types.CHAT_CHANGED, syncAssistantCache);
+        eventSource.on(event_types.CHAT_CHANGED, () => {
+            syncAssistantCache();
+            if (settings().enabled && settings().autoRefresh) {
+                refresh({ silent: true });
+            }
+        });
     }
     if (event_types.MESSAGE_RECEIVED) {
         eventSource.on(event_types.MESSAGE_RECEIVED, rememberAssistantMessage);
@@ -871,6 +984,9 @@ export async function init() {
     eventSource.on(event_types.MESSAGE_EDITED, onEdited);
     eventSource.on(event_types.MESSAGE_DELETED, onDeleted);
 
+    if (settings().enabled && settings().autoRefresh) {
+        refresh({ silent: true });
+    }
     refreshProactive();
     setInterval(() => {
         if (settings().enabled && settings().proactivePoll) refreshProactive();

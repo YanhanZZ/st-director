@@ -160,12 +160,16 @@ class EndpointExtractionTest(unittest.TestCase):
             "/memory/health",
             "/memory/consolidate",
             "/memory/facts",
+            "/memory/episodes",
             "/memory/open-loops",
             "/memory/conflicts",
             "/memory/flagged",
             "/memory/intents",
             "/memory/facts/1/edit",
             "/memory/facts/1/retract",
+            "/memory/facts/1/restore",
+            "/memory/episodes/1/archive",
+            "/memory/episodes/1/restore",
             "/memory/open-loops/1/close",
             "/memory/conflicts/1/resolve",
             "/proactive/pending",
@@ -181,6 +185,10 @@ class EndpointExtractionTest(unittest.TestCase):
         self.assertIn("GET", found["/proactive/pending"])
         self.assertIn("GET", found["/memory/health"])
         self.assertIn("POST", found["/memory/consolidate"])
+        self.assertIn("GET", found["/memory/episodes"])
+        self.assertIn("POST", found["/memory/facts/1/restore"])
+        self.assertIn("POST", found["/memory/episodes/1/archive"])
+        self.assertIn("POST", found["/memory/episodes/1/restore"])
 
 
 class LiveContractTest(unittest.TestCase):
@@ -239,6 +247,9 @@ class LiveContractTest(unittest.TestCase):
             "/memory/consolidate": {"mode": "rule", "dry_run": True},
             "/memory/facts/1/edit": {"statement": "x"},
             "/memory/facts/1/retract": {"note": "x"},
+            "/memory/facts/1/restore": {"note": "x"},
+            "/memory/episodes/1/archive": {"note": "x"},
+            "/memory/episodes/1/restore": {"note": "x"},
             "/memory/open-loops/1/close": {"status": "done"},
             "/memory/conflicts/1/resolve": {"decision": "a", "note": "x"},
         }
@@ -255,8 +266,9 @@ class LiveContractTest(unittest.TestCase):
         self.assertGreaterEqual(checked, 14)
 
     def test_read_endpoints_return_json(self):
-        for path in ("/memory/stats", "/memory/health", "/memory/facts", "/memory/open-loops",
-                     "/memory/conflicts", "/memory/flagged", "/memory/intents", "/proactive/pending"):
+        for path in ("/memory/stats", "/memory/health", "/memory/facts", "/memory/episodes",
+                     "/memory/open-loops", "/memory/conflicts", "/memory/flagged",
+                     "/memory/intents", "/proactive/pending"):
             status, payload = self.call(path)
             self.assertEqual(status, 200, path)
             json.loads(payload)  # 面板要能解析
