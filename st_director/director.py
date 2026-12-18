@@ -16,8 +16,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime
 
 INJECT_POSITIONS = ("tail_system", "before_last_user", "merge_first_system")
+
+_WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+_SKIP_PERSONA_TAGS = ("【长期记忆】", "【关系状态】", "【安全边界", "【前情提要】", "【当前时间】", "【表达微调】")
 
 # SillyTavern 默认首条主提示词格式：「Write 鼠宝's next reply in a fictional chat between 鼠宝 and Hayne.」
 _ST_CHAR_NAME_RE = re.compile(r"\bWrite\s+([^\r\n']{1,40}?)'s\s+next\s+reply\b", re.IGNORECASE)
@@ -148,6 +152,38 @@ def _detect_intent(body: dict, config) -> dict | None:
         return {"intent_error": f"{type(err).__name__}: {err}"}
 
 
+def _time_period_zh(hour: int) -> str:
+    if hour < 5:
+        return "凌晨"
+    if hour < 8:
+        return "清晨"
+    if hour < 11:
+        return "上午"
+    if hour < 13:
+        return "中午"
+    if hour < 17:
+        return "下午"
+    if hour < 19:
+        return "傍晚"
+    if hour < 22:
+        return "晚上"
+    return "深夜"
+
+
+def render_current_time(now: datetime | None = None) -> tuple[str, dict]:
+    """生成轻量当前本地时间 system 提示及日志元数据（零延迟、零模型依赖）。"""
+    dt = now if now is not None else datetime.now().astimezone()
+    weekday = _WEEKDAYS_ZH[dt.weekday()]
+    period = _time_period_zh(dt.hour)
+    date_str = dt.strftime("%Y-%m-%d")
+    hm_str = dt.strftime("%H:%M")
+    text = (
+        f"【当前时间】现在是 {date_str} {weekday} {hm_str}（{period}）。"
+        "如对方询问当前时间、日期或星期，请直接按此准确告知；未询问时无需刻意主动报时。"
+    )
+    return text, {"local": f"{date_str} {hm_str}", "weekday": weekday, "period": period}
+
+
 def extract_character_name(messages: list | None) -> str:
     """从 SillyTavern 首条主系统提示提取角色名，与扩展请求头 `X-St-Director-Character` 对齐。
 
@@ -159,7 +195,7 @@ def extract_character_name(messages: list | None) -> str:
             continue
         content = message.get("content")
         text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-        if any(tag in text for tag in ("【长期记忆】", "【关系状态】", "【安全边界", "【前情提要】")):
+        if any(tag in text for tag in _SKIP_PERSONA_TAGS):
             continue
         match = _ST_CHAR_NAME_RE.search(text)
         if match:
@@ -192,7 +228,7 @@ def resolve_scope(body: dict, config=None, header_scope: str = "") -> str:
                 continue
             content = message.get("content")
             text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
-            if any(tag in text for tag in ("【长期记忆】", "【关系状态】", "【安全边界", "【前情提要】")):
+            if any(tag in text for tag in _SKIP_PERSONA_TAGS):
                 continue
             cleaned = text.strip()
             if cleaned:
@@ -308,6 +344,21 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
             notes.append({"tool_route": route.as_dict()})
     except Exception as err:  # 路由出错不能影响对话
         notes.append({"hook": "toolRouting", "error": str(err)})
+
+    # 当前本地时间注入：放在记忆注入之前，让角色既能准确回答当前时间，也能对照待办日期与昼夜时段
+    try:
+        if config is not None and getattr(config, "time_inject", False):
+            time_text, time_meta = render_current_time()
+            inject_pos = getattr(config, "inject_position", "tail_system")
+            body = {
+                **body,
+                "messages": inject_system_messages(
+                    body.get("messages") or [], [time_text], position=inject_pos
+                ),
+            }
+            notes.append({"time": time_meta})
+    except Exception as err:  # 时间注入出错不能影响对话
+        notes.append({"hook": "timeInject", "error": str(err)})
 
     if config is not None and getattr(config, "memory_inject", False):
         try:

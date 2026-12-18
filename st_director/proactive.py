@@ -240,7 +240,7 @@ def plan(
     }
 
 
-_INJECTED_SYSTEM_TAGS = ("【长期记忆】", "【关系状态】", "【安全边界", "【表达微调】", "【前情提要】")
+_INJECTED_SYSTEM_TAGS = ("【长期记忆】", "【关系状态】", "【安全边界", "【表达微调】", "【前情提要】", "【当前时间】")
 
 
 def draft_message(config: Config, message: dict, *, llm=None) -> str:

@@ -749,6 +749,7 @@ class Handler(BaseHTTPRequestHandler):
             or config.memory_inject
             or config.intent_enabled
             or config.tool_routing_enabled
+            or getattr(config, "time_inject", False)
             or getattr(config, "context_max_history_chars", 0) > 0
         ):
             try:
