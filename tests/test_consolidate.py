@@ -536,6 +536,55 @@ class EpisodeDedupAndArchiveTest(unittest.TestCase):
         self.assertEqual(self.store.stats()["episodes_archived"], 1)
         self.assertEqual(len(self.store.list_episodes(include_archived=True)), 3)
 
+    def test_polarity_conflict_blocks_false_duplicate_facts_and_episodes(self):
+        from st_director.memory.consolidate import find_duplicate_episodes, find_duplicate_facts
+
+        # 肯定 vs 否定事件绝不误合并；同为否定的近重复事件仍正常合并
+        self.store.add_episodes(
+            "t1",
+            "2026-12-18T08:40:00Z",
+            [{"summary": "用户今天有喝奶茶", "actors": ["用户"], "valence": 0.2}],
+        )
+        self.store.add_episodes(
+            "t2",
+            "2026-12-18T08:50:00Z",
+            [{"summary": "用户今天还没有喝奶茶", "actors": ["用户"], "valence": -0.1}],
+        )
+        self.store.add_episodes(
+            "t3",
+            "2026-12-18T09:00:00Z",
+            [{"summary": "用户今天没有喝奶茶", "actors": ["用户"], "valence": 0.0}],
+        )
+        ep_pairs = find_duplicate_episodes(self.store, threshold=0.75, max_day_gap=2)
+        self.assertEqual(len(ep_pairs), 1)
+        self.assertNotIn("用户今天有喝奶茶", (ep_pairs[0]["keep_summary"], ep_pairs[0]["drop_summary"]))
+
+        # 肯定 vs 否定偏好事实绝不误判为重复
+        self.store.add_facts(
+            "f1",
+            "2026-12-18T08:00:00Z",
+            [
+                {
+                    "kind": "user_preference",
+                    "subject": "用户",
+                    "predicate": "喜欢",
+                    "object": "牛奶",
+                    "statement": "用户喜欢喝牛奶",
+                    "confidence": 0.8,
+                },
+                {
+                    "kind": "user_preference",
+                    "subject": "用户",
+                    "predicate": "不喜欢",
+                    "object": "牛奶",
+                    "statement": "用户不喜欢喝牛奶",
+                    "confidence": 0.9,
+                },
+            ],
+        )
+        fact_pairs = find_duplicate_facts(self.store, threshold=0.65)
+        self.assertEqual(fact_pairs, [])
+
 
 if __name__ == "__main__":
     unittest.main()
