@@ -158,6 +158,40 @@ class MockHandler(BaseHTTPRequestHandler):
             self._done()
             return
 
+        # 空回复兜底用例：模拟思考模型烧光 max_tokens（只有 reasoning，正文为空，finish_reason=length），
+        # 收到代理关思考重试（reasoning_effort="none"）后返回正常正文。
+        if text.startswith("empty:"):
+            retried = body.get("reasoning_effort") == "none" or bool(
+                (body.get("chat_template_kwargs") or {}).get("enable_thinking") is False
+            )
+            if not body.get("stream"):
+                if retried:
+                    msg = {"role": "assistant", "content": "关掉思考后正常回答：外星老家让我安心留在地球喝奶茶。"}
+                    fin = "stop"
+                else:
+                    msg = {"role": "assistant", "content": "", "reasoning_content": "思考太长耗尽了预算" * 10}
+                    fin = "length"
+                self._json(
+                    200,
+                    {
+                        "id": completion_id,
+                        "object": "chat.completion",
+                        "model": model,
+                        "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
+                        "usage": usage,
+                    },
+                )
+                return
+            self._begin_sse()
+            if retried:
+                self._sse({**base, "choices": [{"index": 0, "delta": {"content": "流式兜底恢复：外星老家让我安心留在地球喝奶茶。"}}]})
+                self._sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+            else:
+                self._sse({**base, "choices": [{"index": 0, "delta": {"reasoning": "思考太长耗尽了预算" * 10}}]})
+                self._sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]})
+            self._done()
+            return
+
         if text.startswith("tool:"):
             if not body.get("stream"):
                 self._json(

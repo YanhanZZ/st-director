@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 
 from ..config import Config
 from ..upstream import open_structured_upstream, open_upstream, resolve_model
-from .guards import apply_guards
+from .guards import apply_episode_guards, apply_guards
 from .store import ALLOWED_KINDS, normalize
 
 PROMPT_VERSION = "v2+guard"
@@ -687,7 +687,8 @@ def extract_turn(
 
     # 第二道防线：可追溯 / 言语行为 / 主体必须是用户。评估侧走同一个函数，口径一致。
     facts, loops, guard_warnings = apply_guards(facts, loops, user_text, **(guards or {}))
-    warnings = [*warnings, *guard_warnings]
+    episodes, ep_guard_warnings = apply_episode_guards(episodes, user_text)
+    warnings = [*warnings, *guard_warnings, *ep_guard_warnings]
 
     if dry_run:
         return TurnResult(
@@ -695,7 +696,8 @@ def extract_turn(
         )
 
     scope = str((record.get("client") or {}).get("scope") or "default")
-    added = store.add_facts(turn_id, turn_ts, facts, scope=scope)
+    strict_scope = bool(getattr(config, "memory_scope_strict", False)) if config is not None else False
+    added = store.add_facts(turn_id, turn_ts, facts, scope=scope, strict_scope=strict_scope)
     episodes_added = store.add_episodes(turn_id, turn_ts, episodes, scope=scope)
     loops_added = store.add_open_loops(turn_id, turn_ts, loops, scope=scope) if loops else 0
 

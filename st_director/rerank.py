@@ -41,6 +41,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
+from .upstream import urlopen_smart
+
 BACKENDS = ("off", "cohere", "http", "ollama", "jev")
 
 DEFAULT_RUBRIC = "判断候选记忆条目是否与用户当前这轮对话直接相关、且有助于角色做出自然回应。"
@@ -134,7 +136,7 @@ def _post_json(url: str, payload: dict, *, api_key: str = "", timeout: float = 2
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=timeout) as resp:
+    with urlopen_smart(request, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

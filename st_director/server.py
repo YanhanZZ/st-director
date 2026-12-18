@@ -23,7 +23,7 @@ from .logger import new_turn_id, write_turn
 from .memory import feedback as feedback_log
 from .memory.store import MemoryStore
 from .memory.worker import run_worker
-from .upstream import open_upstream, resolve_model
+from .upstream import apply_upstream_options, open_upstream, resolve_model
 
 SCHEMA = "st-director.trajectory.v1"
 STARTED_AT = time.time()
@@ -745,7 +745,9 @@ class Handler(BaseHTTPRequestHandler):
 
         requested_model = body.get("model")
         upstream_model = resolve_model(config, requested_model)
-        forward_body = {**body, "model": upstream_model}
+        forward_body, injected_upstream_keys = apply_upstream_options(
+            config, {**body, "model": upstream_model}
+        )
         stream = bool(forward_body.get("stream"))
 
         # 安全边界：先判定，再决定是注入指令还是直接返回固定话术
@@ -828,7 +830,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
-            resp, status = open_upstream(config, forward_body)
+            resp, status, forward_body = self._open_chat_upstream(
+                config, forward_body, injected_upstream_keys
+            )
         except Exception as err:  # URLError / 超时 / 连接被拒
             record["error"] = {"stage": "upstream_connect", "message": str(err) or repr(err)}
             self._finalize(record, ts_start)
@@ -874,6 +878,16 @@ class Handler(BaseHTTPRequestHandler):
                 }
         record["response"] = extract_response(parsed) if isinstance(parsed, dict) else None
 
+        # 空回复自动兜底重试：上游返回空正文且无 tool_calls（例如 Qwen3 思考耗尽 max_tokens）时，
+        # 自动关思考并抬高 max_tokens 重试一次，避免用户白等几十秒只收到空白消息。
+        if (
+            getattr(config, "output_empty_retry_enabled", True)
+            and isinstance(record.get("response"), dict)
+            and not (record["response"].get("content") or "").strip()
+            and not record["response"].get("tool_calls")
+        ):
+            raw, record = self._maybe_retry_empty(record, forward_body, raw)
+
         # 输出侧审核 + 可选重试。必须在把响应发给客户端**之前**做完：
         # 流式路径只能在首段缓冲窗口内重试（见 _stream_to_client）。
         if config.output_review_enabled:
@@ -886,6 +900,123 @@ class Handler(BaseHTTPRequestHandler):
 
         self._finalize(record, ts_start)
         self._send_bytes(status, raw, resp.headers.get("Content-Type"))
+
+    @staticmethod
+    def _open_chat_upstream(
+        config: Config, body: dict, injected_keys: list[str] | None = None
+    ):
+        """发起对话上游请求；若代理注入的思考控制字段被上游 400/422 拒绝，自动降级重试。"""
+        payload = dict(body)
+        remaining = list(injected_keys or [])
+        tried_template_kwarg = "chat_template_kwargs" in payload
+
+        while True:
+            resp, status = open_upstream(config, payload)
+            if status not in (400, 422) or not remaining:
+                return resp, status, payload
+
+            next_payload = dict(payload)
+            if "reasoning_effort" in remaining and "reasoning_effort" in next_payload:
+                dropped = next_payload.pop("reasoning_effort", None)
+                remaining.remove("reasoning_effort")
+                if dropped == "none" and not tried_template_kwarg:
+                    next_payload["chat_template_kwargs"] = {"enable_thinking": False}
+                    remaining.append("chat_template_kwargs")
+                    tried_template_kwarg = True
+            elif "chat_template_kwargs" in remaining and "chat_template_kwargs" in next_payload:
+                next_payload.pop("chat_template_kwargs", None)
+                remaining.remove("chat_template_kwargs")
+            else:
+                return resp, status, payload
+
+            try:
+                resp.close()
+            except Exception:
+                pass
+            payload = next_payload
+
+    @staticmethod
+    def _build_empty_retry_body(forward_body: dict, config: Config) -> tuple[dict, list[str]]:
+        """构造空回复兜底重试请求：关闭思考并抬高 max_tokens，确保预算留给正文。"""
+        retry_body = dict(forward_body)
+        injected: list[str] = []
+        if getattr(config, "upstream_disable_thinking", False):
+            retry_body.pop("reasoning_effort", None)
+            retry_body["chat_template_kwargs"] = {"enable_thinking": False}
+            injected.append("chat_template_kwargs")
+        else:
+            retry_body.pop("chat_template_kwargs", None)
+            retry_body["reasoning_effort"] = "none"
+            injected.append("reasoning_effort")
+
+        token_key = "max_completion_tokens" if "max_completion_tokens" in retry_body else "max_tokens"
+        cur = retry_body.get(token_key)
+        try:
+            cur_val = int(cur) if cur is not None else 0
+        except (TypeError, ValueError):
+            cur_val = 0
+        target = min(4096, max(cur_val * 2, 2048))
+        if cur_val < target:
+            retry_body[token_key] = target
+        return retry_body, injected
+
+    def _maybe_retry_empty(self, record: dict, forward_body: dict, raw: bytes):
+        """非流式空回复兜底重试（典型场景：Qwen3 思考烧光 max_tokens 导致正文为空）。"""
+        config = self.config
+        first_resp = record.get("response") or {}
+        meta = {
+            "first_finish_reason": first_resp.get("finish_reason"),
+            "first_reasoning_chars": len(first_resp.get("reasoning_content") or ""),
+        }
+        retry_body, injected = self._build_empty_retry_body(forward_body, config)
+        try:
+            resp2, status2, _ = self._open_chat_upstream(config, retry_body, injected)
+        except Exception as err:
+            record["director"]["notes"].append(
+                {"hook": "emptyReplyFallback", "retry": False, "reason": f"空回复重试失败：{err}", **meta}
+            )
+            return raw, record
+
+        try:
+            raw2 = self._read_all(resp2)
+        finally:
+            try:
+                resp2.close()
+            except Exception:
+                pass
+
+        if not 200 <= status2 < 300:
+            record["director"]["notes"].append(
+                {"hook": "emptyReplyFallback", "retry": False, "reason": f"空回复重试上游返回 {status2}", **meta}
+            )
+            return raw, record
+
+        try:
+            parsed2 = json.loads(raw2.decode("utf-8")) if raw2 else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed2 = None
+
+        response2 = extract_response(parsed2) if isinstance(parsed2, dict) else None
+        if not response2 or not (response2.get("content") or "").strip():
+            if not isinstance(record.get("signals"), dict):
+                record["signals"] = {}
+            record["signals"]["empty_reply_retried"] = True
+            record["signals"]["empty_reply_retry_fixed"] = False
+            record["director"]["notes"].append(
+                {"hook": "emptyReplyFallback", "retry": True, "fixed": False, **meta}
+            )
+            return raw, record
+
+        if not isinstance(record.get("signals"), dict):
+            record["signals"] = {}
+        record["signals"]["empty_reply_retried"] = True
+        record["signals"]["empty_reply_retry_fixed"] = True
+        record["response"] = response2
+        record["retry_count"] = record.get("retry_count", 0) + 1
+        record["director"]["notes"].append(
+            {"hook": "emptyReplyFallback", "retry": True, "fixed": True, **meta}
+        )
+        return raw2, record
 
     @staticmethod
     def _last_assistant_text(messages: list | None) -> str:
@@ -1329,6 +1460,9 @@ class Handler(BaseHTTPRequestHandler):
             if config.output_review_enabled
             else 0
         )
+        empty_retry_enabled = (
+            bool(getattr(config, "output_empty_retry_enabled", True)) and forward_body is not None
+        )
         prev_assistant = self._last_assistant_text(
             (forward_body or {}).get("messages") if isinstance(forward_body, dict) else None
         )
@@ -1340,12 +1474,20 @@ class Handler(BaseHTTPRequestHandler):
         buffered_chunks: list[bytes] = []
         held_done = b""
         retried_stream = False
+        retried_empty = False
+        first_empty_meta: dict = {}
         first_prefix_detail: list[dict] = []
         client_disconnected = False
 
         def emit_chunk(data: bytes) -> None:
             nonlocal held_done
-            if hold_done:
+            should_hold_done = hold_done or (
+                empty_retry_enabled
+                and not retried_empty
+                and not assembler.content.strip()
+                and not assembler.tool_calls
+            )
+            if should_hold_done:
                 before, done_part = self._split_sse_done(data)
                 if before:
                     write_chunk(before)
@@ -1353,6 +1495,68 @@ class Handler(BaseHTTPRequestHandler):
                     held_done += done_part
             else:
                 write_chunk(data)
+
+        def maybe_retry_empty() -> bool:
+            """流式响应结束时正文仍为空且无 tool_calls（如思考耗尽 max_tokens），关思考重拉新流。"""
+            nonlocal resp, assembler, buffering, buffered_chunks, held_done, retried_empty, first_empty_meta
+            if not (empty_retry_enabled and not retried_empty and forward_body is not None):
+                return False
+            if assembler.content.strip() or assembler.tool_calls:
+                return False
+
+            first_res = assembler.result()
+            first_empty_meta = {
+                "first_finish_reason": first_res.get("finish_reason"),
+                "first_reasoning_chars": len(first_res.get("reasoning_content") or ""),
+            }
+            retry_body, injected = self._build_empty_retry_body(forward_body, config)
+            try:
+                resp2, status2, _ = self._open_chat_upstream(config, retry_body, injected)
+            except Exception as err:
+                record["director"]["notes"].append(
+                    {
+                        "hook": "emptyReplyFallback",
+                        "retry": False,
+                        "stream": True,
+                        "reason": f"流式空回复重试失败：{err}",
+                        **first_empty_meta,
+                    }
+                )
+                for pending in buffered_chunks:
+                    emit_chunk(pending)
+                buffered_chunks.clear()
+                return False
+
+            if not 200 <= status2 < 300:
+                try:
+                    resp2.close()
+                except Exception:
+                    pass
+                record["director"]["notes"].append(
+                    {
+                        "hook": "emptyReplyFallback",
+                        "retry": False,
+                        "stream": True,
+                        "reason": f"流式空回复重试上游返回 {status2}",
+                        **first_empty_meta,
+                    }
+                )
+                for pending in buffered_chunks:
+                    emit_chunk(pending)
+                buffered_chunks.clear()
+                return False
+
+            try:
+                resp.close()
+            except Exception:
+                pass
+            resp = resp2
+            assembler = SseAssembler()
+            buffered_chunks.clear()
+            held_done = b""
+            buffering = buffer_chars > 0
+            retried_empty = True
+            return True
 
         def maybe_retry_buffered() -> bool:
             """在首段缓冲窗口内检查硬出戏/越界/高复读；命中且允许重试时切换至新上游流。"""
@@ -1444,6 +1648,8 @@ class Handler(BaseHTTPRequestHandler):
             while True:
                 chunk = resp.read1(65536)
                 if not chunk:
+                    if maybe_retry_empty():
+                        continue
                     if buffering and maybe_retry_buffered():
                         continue
                     break
@@ -1468,6 +1674,22 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
         record["response"] = assembler.result()
+        if retried_empty:
+            fixed = bool((record["response"].get("content") or "").strip())
+            if not isinstance(record.get("signals"), dict):
+                record["signals"] = {}
+            record["signals"]["empty_reply_retried"] = True
+            record["signals"]["empty_reply_retry_fixed"] = fixed
+            record["retry_count"] = record.get("retry_count", 0) + 1
+            record["director"]["notes"].append(
+                {
+                    "hook": "emptyReplyFallback",
+                    "retry": True,
+                    "stream": True,
+                    "fixed": fixed,
+                    **first_empty_meta,
+                }
+            )
         review_result: dict = {}
         if config.output_review_enabled:
             review_result = self._review_output(record, previous_assistant=prev_assistant)

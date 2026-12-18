@@ -2,14 +2,81 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .config import Config
 from .tools import sanitize_tools_for_upstream
 
 CHAT_PATH = "/chat/completions"
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def is_loopback_url(url: str) -> bool:
+    """判断 URL 目标是否指向本机回环地址（localhost / 127.0.0.0/8 / ::1）。"""
+    try:
+        host = (urllib.parse.urlsplit(str(url or "")).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def urlopen_smart(request, *, timeout: float | None = None):
+    """本机回环地址自动绕过系统代理直连（防 Clash / macOS 系统代理劫持导致 502），远端仍走系统代理。"""
+    url = request.full_url if isinstance(request, urllib.request.Request) else str(request)
+    if is_loopback_url(url):
+        if timeout is None:
+            return _DIRECT_OPENER.open(request)
+        return _DIRECT_OPENER.open(request, timeout=timeout)
+    if timeout is None:
+        return urllib.request.urlopen(request)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def apply_upstream_options(config: Config, body: dict) -> tuple[dict, list[str]]:
+    """按配置为对话热路径补充思考控制与最小 `max_tokens` 保底，返回 `(新请求体, 代理注入的字段名列表)`。
+
+    - 不覆盖客户端已显式传入的 `reasoning_effort` / `chat_template_kwargs`。
+    - 返回注入字段列表是为了在上游不支持该字段返回 400/422 时能只剥离代理注入的字段降级重试。
+    """
+    out = dict(body)
+    injected: list[str] = []
+
+    disable_thinking = bool(getattr(config, "upstream_disable_thinking", False))
+    reasoning_effort = str(getattr(config, "upstream_reasoning_effort", "") or "").strip()
+    if disable_thinking:
+        if "chat_template_kwargs" not in out:
+            out["chat_template_kwargs"] = {"enable_thinking": False}
+            injected.append("chat_template_kwargs")
+    elif reasoning_effort:
+        if "reasoning_effort" not in out:
+            out["reasoning_effort"] = reasoning_effort
+            injected.append("reasoning_effort")
+
+    min_max_tokens = int(getattr(config, "upstream_min_max_tokens", 0) or 0)
+    if min_max_tokens > 0:
+        token_key = "max_completion_tokens" if "max_completion_tokens" in out else "max_tokens"
+        cur = out.get(token_key)
+        try:
+            cur_val = int(cur) if cur is not None else 0
+        except (TypeError, ValueError):
+            cur_val = 0
+        if cur_val <= 0 or cur_val < min_max_tokens:
+            out[token_key] = min_max_tokens
+
+    return out, injected
 
 
 def resolve_model(config: Config, requested: str | None) -> str | None:
@@ -51,7 +118,7 @@ def open_upstream(config: Config, body: dict, *, timeout: float | None = None):
         chat_completions_url(config), data=data, headers=headers, method="POST"
     )
     try:
-        resp = urllib.request.urlopen(
+        resp = urlopen_smart(
             request, timeout=config.upstream_timeout_s if timeout is None else timeout
         )
         return resp, resp.status

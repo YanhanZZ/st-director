@@ -260,6 +260,7 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                 ),
                 profile_facts=config.memory_profile_facts,
                 scope=query_scope,
+                strict_scope=bool(getattr(config, "memory_scope_strict", False)),
                 adaptive_rag=adaptive_rag,
                 intent=intent_label,
                 graph_expand=bool(getattr(config, "memory_graph_expand", False)),
