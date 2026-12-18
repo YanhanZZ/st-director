@@ -92,9 +92,8 @@ launchctl setenv OLLAMA_CONTEXT_LENGTH 16384
 
 **2. 思考模型会吃掉输出预算**。qwen3 这类模型把 token 花在思考上，Ollama 用的是 `reasoning` 字段
 （不是 OpenAI 的 `reasoning_content`），`max_tokens` 太小时正文为空、`finish_reason=length`。
-两种解法：把 ST 的最大输出调到 512 以上；或在 ST 里把 **Reasoning Effort 设为 None**
-（等价于发 `reasoning_effort: "none"`，实测有效；`think: false` 和 prompt 里的 `/no_think`
-在这个接口上都不生效）。
+推荐解法：把 ST 的最大输出调到 **2048 以上**（或在 `.env` 里配置 `UPSTREAM_MIN_MAX_TOKENS=2048` 兜底），同时代理已默认开启空回复自动重试（`OUTPUT_EMPTY_RETRY_ENABLED=true`）。
+**不要在 Ollama 上强设 `reasoning_effort: "none"` 去关思考**——实测 Ollama 对 `qwen3:4b` 设 `none` 会关闭 `<think>` 解析，导致大段内心推理直接泄进正文；仅对 vLLM 可设 `UPSTREAM_DISABLE_THINKING=true`。
 
 **3. 非视觉模型会直接拒绝图片**。qwen3:1.7b 收到多模态 `content` 数组返回 400。要用图片得换视觉模型。
 
@@ -129,9 +128,7 @@ python tools/make_st_persona.py --st-root /Users/yanhan/SillyTavern
 
 ## 排查
 
-先看两个地方：`curl http://127.0.0.1:8787/health`（代理是否活着、配置对不对）、
-`python -m st_director check`（解析后的配置），以及日志里那条记录的 `upstream.status` / `error`
-（问题出在代理还是上游）。代理每处理一轮会在自己的 stderr 打一行摘要：
+先看三个地方：ST 扩展面板顶部的 **「本轮实时诊断」** 卡片（一眼看模型、耗时、`finish_reason`、注入记忆与重试状态）、`curl http://127.0.0.1:8787/health`（代理是否活着、配置对不对）、`python -m st_director check`（解析后的配置）。代理内置了 **本机 loopback 自动绕过系统代理直连**（开 Clash 等系统代理也不会劫持本地 Ollama 报 502），每处理一轮会在 stderr 打一行摘要：
 `[turn_id 前 8 位] 模型 -> 上游模型 stream=… status=… Nms`。
 
 | 现象 | 原因 | 处理 |
