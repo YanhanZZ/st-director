@@ -125,7 +125,11 @@ python -m st_director memory consolidate                         # 正式执行�
 | GET | `/memory/facts?kind=&limit=&include_retracted=` | 事实列表 |
 | POST | `/memory/facts` | 手动写入事实（ST 扩展 `st_remember` 工具走这里） |
 | POST | `/memory/facts/<id>/retract` | 用户否认，之后不再注入 |
+| POST | `/memory/facts/<id>/restore` | 恢复被撤回的事实并重同步冲突 |
 | POST | `/memory/facts/<id>/edit` | 用户改写（不动 provenance） |
+| GET | `/memory/episodes?limit=&include_archived=` | 近期事件卡片列表 |
+| POST | `/memory/episodes/<id>/archive` | 归档重复或无用事件（可逆） |
+| POST | `/memory/episodes/<id>/restore` | 恢复已归档的事件卡片 |
 | GET | `/memory/open-loops?status=open` | 待跟进的事 |
 | POST | `/memory/open-loops/<id>/close` | 标记 `done` / `dropped` |
 | GET | `/memory/conflicts` | 待裁决冲突（带两边事实的完整信息） |
