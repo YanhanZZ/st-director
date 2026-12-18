@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -52,6 +53,8 @@ CREATE TABLE IF NOT EXISTS episodes (
     summary     TEXT NOT NULL,
     actors      TEXT NOT NULL,
     valence     REAL NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'active',
+    note        TEXT,
     scope       TEXT NOT NULL DEFAULT 'default',
     created_at  TEXT NOT NULL
 );
@@ -184,6 +187,22 @@ def normalize_scope(scope: str | None) -> str:
     return cleaned if cleaned else DEFAULT_SCOPE
 
 
+_EPISODE_PUNCT_RE = re.compile(r"[\s，,。！？!?、：:；;\"'“”‘’()（）《》「」]+")
+_EPISODE_PREFIX_RE = re.compile(r"^(?:用户|对方)?(?:说|表示|提到|称)?(?:今天|今日|现在|刚才|刚刚|最近|这会儿|今晚|今早)?")
+
+
+def normalize_episode_summary(summary: str | None) -> str:
+    """将事件摘要归一到核心语义文本，便于识别同日或跨轮重复事件。"""
+    text = _EPISODE_PUNCT_RE.sub("", str(summary or "")).lower()
+    # 剥离两次以处理「用户今天说…」或「用户说今天…」两种顺序
+    for _ in range(2):
+        stripped = _EPISODE_PREFIX_RE.sub("", text)
+        if stripped == text:
+            break
+        text = stripped
+    return text
+
+
 @dataclass
 class AddResult:
     added: int = 0
@@ -254,6 +273,8 @@ class MemoryStore:
             ("conflicts", "decision", "decision TEXT"),
             ("conflicts", "note", "note TEXT"),
             ("facts", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
+            ("episodes", "status", "status TEXT NOT NULL DEFAULT 'active'"),
+            ("episodes", "note", "note TEXT"),
             ("episodes", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
             ("open_loops", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
             ("relationship_events", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
@@ -261,6 +282,7 @@ class MemoryStore:
             columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if column not in columns:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_episodes_status ON episodes (status)")
 
     def close(self) -> None:
         self.conn.close()
@@ -391,21 +413,42 @@ class MemoryStore:
     ) -> int:
         added = 0
         scope_val = normalize_scope(scope)
+        day_prefix = str(turn_ts or "")[:10]
         for episode in episodes:
             summary = normalize(episode.get("summary"))
             if not summary:
                 continue
             ep_scope = normalize_scope(episode.get("scope") or scope_val)
             dup = self.conn.execute(
-                "SELECT 1 FROM episodes WHERE turn_id=? AND summary=? AND scope=?",
+                "SELECT 1 FROM episodes WHERE turn_id=? AND summary=? AND scope=? AND status='active'",
                 (turn_id, summary, ep_scope),
             ).fetchone()
             if dup:
                 continue
+            # 同日同 scope 下忽略「今天/现在/说」等时间前缀抖动的语义去重（防 swipe 重答与降级写入产生重复事件）
+            canon = normalize_episode_summary(summary)
+            if len(day_prefix) == 10 and len(canon) >= 4:
+                same_day = self.conn.execute(
+                    "SELECT id, summary, valence FROM episodes WHERE scope=? AND status='active' AND turn_ts LIKE ?",
+                    (ep_scope, f"{day_prefix}%"),
+                ).fetchall()
+                matched = next(
+                    (row for row in same_day if normalize_episode_summary(row["summary"]) == canon),
+                    None,
+                )
+                if matched is not None:
+                    # 若旧记录 valence 为 0（如瞬时事实降级）而新记录带情绪，顺手补全情绪分
+                    new_val = float(episode.get("valence", 0.0))
+                    if abs(float(matched["valence"] or 0.0)) < 1e-6 and abs(new_val) > 1e-6:
+                        self.conn.execute(
+                            "UPDATE episodes SET valence=? WHERE id=?",
+                            (new_val, int(matched["id"])),
+                        )
+                    continue
             actors = episode.get("actors") or []
             self.conn.execute(
-                """INSERT INTO episodes (turn_id, turn_ts, summary, actors, valence, scope, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                """INSERT INTO episodes (turn_id, turn_ts, summary, actors, valence, status, scope, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'active', ?, ?)""",
                 (
                     turn_id,
                     turn_ts,
@@ -1008,6 +1051,19 @@ class MemoryStore:
         self.conn.commit()
         return cursor.rowcount > 0
 
+    def archive_episode(self, episode_id: int, note: str = "") -> bool:
+        """归档一条重复或无用事件：标记为 archived（可逆，不物理删行），之后不再参与检索。"""
+        cursor = self.conn.execute(
+            "UPDATE episodes SET status='archived', note=? WHERE id=? AND status='active'",
+            (note or None, episode_id),
+        )
+        if cursor.rowcount:
+            from ..embedding import delete_vectors_for
+
+            delete_vectors_for(self, "episode", episode_id)
+        self.conn.commit()
+        return cursor.rowcount > 0
+
     def close_open_loop(self, loop_id: int, status: str = "done", note: str = "") -> bool:
         if status not in ("done", "dropped"):
             return False
@@ -1047,17 +1103,22 @@ class MemoryStore:
         params.append(limit)
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
-    def list_episodes(self, limit: int = 200, *, scope: str = "") -> list[dict]:
+    def list_episodes(
+        self, limit: int = 200, *, scope: str = "", include_archived: bool = False
+    ) -> list[dict]:
+        sql = "SELECT * FROM episodes"
+        params: list = []
+        conditions = []
+        if not include_archived:
+            conditions.append("status = 'active'")
         if scope and scope != "*":
-            rows = self.conn.execute(
-                "SELECT * FROM episodes WHERE scope = ? ORDER BY id DESC LIMIT ?",
-                (normalize_scope(scope), limit),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                "SELECT * FROM episodes ORDER BY id DESC LIMIT ?", (limit,)
-            ).fetchall()
-        return [dict(row) for row in rows]
+            conditions.append("scope = ?")
+            params.append(normalize_scope(scope))
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
     def list_open_loops(
         self, status: str = "open", limit: int = 50, *, scope: str = ""
@@ -1125,7 +1186,8 @@ class MemoryStore:
             "facts": count("SELECT COUNT(*) FROM facts WHERE status='active'"),
             "facts_retracted": count("SELECT COUNT(*) FROM facts WHERE status='retracted'"),
             "facts_by_kind": by_kind,
-            "episodes": count("SELECT COUNT(*) FROM episodes"),
+            "episodes": count("SELECT COUNT(*) FROM episodes WHERE status='active'"),
+            "episodes_archived": count("SELECT COUNT(*) FROM episodes WHERE status='archived'"),
             "open_loops_open": count("SELECT COUNT(*) FROM open_loops WHERE status='open'"),
             "open_loops_total": count("SELECT COUNT(*) FROM open_loops"),
             "conflicts_unresolved": count("SELECT COUNT(*) FROM conflicts WHERE resolved = 0"),

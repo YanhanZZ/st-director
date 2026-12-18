@@ -66,7 +66,25 @@ THIRD_PARTY_ATTRIBUTE_PREDICATES = (
 MAX_OBJECT_CHARS = 16
 
 # object 里出现这些词，说明塞进来的是一句问话或半句话，不是可长期保存的取值
-QUESTION_FRAGMENT_MARKERS = ("什么", "怎么", "多少", "如何", "吗", "呢", "啊", "吧", "?", "？")
+# 实测真实库漏放「用户/睡觉时间/几点钟」，补充无歧义疑问短语（避免单字「谁/哪」误杀片名「哪吒」）
+QUESTION_FRAGMENT_MARKERS = (
+    "什么", "怎么", "多少", "如何", "几点", "多久", "几岁", "哪里", "哪儿",
+    "为什么", "为何", "何时", "是否", "有没有", "能不能", "会不会",
+    "吗", "呢", "啊", "吧", "?", "？",
+)
+
+# 谓词以疑问前缀开头（「是否记得」「是否下雨」「能不能…」）：当原句是提问时，
+# 本质是把用户的问话写进了事实（如「你还记得我养的那只狗吗？」→ 是否记得）；
+# 若原句是陈述句（「我其实不讨厌香菜」→ 是否讨厌），则是小模型借用布尔谓词表达陈述，不误杀。
+INTERROGATIVE_PREDICATE_PREFIXES = ("是否", "有没有", "能不能", "会不会", "是不是")
+_QUESTION_USER_RE = re.compile(r"(?:[?？]|吗(?:$|[\s，。！？!?.])|是否|能不能|有没有|会不会|是不是)")
+
+# 陈述以「用户问 / 用户询问…」开头，属于把提问言语行为写进了事实
+QUESTION_STATEMENT_PREFIXES = ("用户问", "用户询问", "用户提问", "用户反问")
+
+# 系统提示词里带了「今天是 YYYY-MM-DD」，小模型偶发照抄成「用户/时间/2026-12-08」
+PROMPT_DATE_PREDICATES = {"时间", "日期", "今天", "当前日期", "当前时间"}
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # object 是指代词或泛指的类别词：写不出区分性内容，也没法长期保存
 # （「对这首歌不感兴趣」→ 讨厌/这首歌；「他可是我最喜欢的明星」→ 喜欢/明星）
@@ -243,9 +261,27 @@ def apply_guards(
         kind = str(fact.get("kind") or "")
         predicate = str(fact.get("predicate") or "")
         obj = str(fact.get("object") or "")
+        statement = str(fact.get("statement") or "")
 
         if speech_act and normalize(predicate) in {normalize(p) for p in SPEECH_ACT_PREDICATES}:
             warnings.append(f"facts[{index}] 谓词是言语行为（{predicate}），不是用户事实，已丢弃")
+            continue
+
+        if (
+            speech_act
+            and kind in ("user_fact", "user_preference")
+            and normalize(statement).startswith(QUESTION_STATEMENT_PREFIXES)
+        ):
+            warnings.append(f"facts[{index}] 陈述是提问言语行为（{statement}），不是用户事实，已丢弃")
+            continue
+
+        if (
+            predicate_guard
+            and kind in ("user_fact", "user_preference")
+            and normalize(predicate).startswith(INTERROGATIVE_PREDICATE_PREFIXES)
+            and _QUESTION_USER_RE.search(str(user_text or ""))
+        ):
+            warnings.append(f"facts[{index}] 原句是提问且谓词「{predicate}」为疑问形式，不是用户事实，已丢弃")
             continue
 
         # 只管用户事实：戏内设定（in_fiction / world_fact）本来就允许指代和泛指
@@ -253,6 +289,9 @@ def apply_guards(
             reason = object_is_unusable(obj)
             if reason:
                 warnings.append(f"facts[{index}] {reason}，已丢弃：{obj}")
+                continue
+            if len(normalize(obj)) > MAX_OBJECT_CHARS:
+                warnings.append(f"facts[{index}] 取值「{obj[:20]}…」是一整句话而不是取值，已丢弃")
                 continue
 
         if predicate_guard and len(normalize(predicate)) > MAX_PREDICATE_CHARS:
@@ -267,19 +306,20 @@ def apply_guards(
             if leaked:
                 warnings.append(f"facts[{index}] 照抄了提示词例子里的「{leaked}」，原文没有，已丢弃")
                 continue
+            if (
+                kind in ("user_fact", "user_preference")
+                and normalize(predicate) in PROMPT_DATE_PREDICATES
+                and _ISO_DATE_RE.fullmatch(obj.strip())
+                and normalize(obj) not in normalize(user_text)
+            ):
+                warnings.append(
+                    f"facts[{index}] 照抄了系统提示词里的当前日期（{predicate}/{obj}），原文没有，已丢弃"
+                )
+                continue
 
         if grounding and grounding_facts and not has_trace(fact, user_text):
             warnings.append(f"facts[{index}] 在这句话里找不到任何内容痕迹，已丢弃：{obj}")
             continue
-
-        if object_guard and kind in ("user_fact", "user_preference"):
-            reason = object_is_unusable(obj)
-            if reason:
-                warnings.append(f"facts[{index}] {reason}，已丢弃：{obj}")
-                continue
-            if len(normalize(obj)) > MAX_OBJECT_CHARS:
-                warnings.append(f"facts[{index}] 取值「{obj[:20]}…」是一整句话而不是取值，已丢弃")
-                continue
 
         # 确定性修复：内容是偏好、kind 却写成 user_fact（实测 4 例，类型准确率 0.73 -> 0.82）
         if kind_repair and kind == "user_fact" and normalize(predicate) in {
