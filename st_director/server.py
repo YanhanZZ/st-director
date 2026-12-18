@@ -426,6 +426,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(
                     200, {"flagged": flagged_turns(self.config.log_dir, limit=flag_limit)}
                 )
+            elif path == "/memory/diagnostics":
+                # 最近若干轮的实时诊断摘要（模型/耗时/截断/记忆注入/上下文压缩/审核重试）
+                from .reviewlog import recent_diagnostics
+
+                try:
+                    diag_limit = max(1, min(30, int(first("limit", "5") or 5)))
+                except ValueError:
+                    diag_limit = 5
+                self._send_json(
+                    200, {"turns": recent_diagnostics(self.config.log_dir, limit=diag_limit)}
+                )
             else:
                 self._oai_error(404, f"Unknown route: GET {self.path}", "invalid_request_error", "not_found")
 
@@ -732,6 +743,7 @@ class Handler(BaseHTTPRequestHandler):
             or config.memory_inject
             or config.intent_enabled
             or config.tool_routing_enabled
+            or getattr(config, "context_max_history_chars", 0) > 0
         ):
             try:
                 result = director.before_request(

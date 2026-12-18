@@ -258,8 +258,9 @@ async function refresh({ silent = false } = {}) {
         if (!silent) setStatus('加载中…');
         // 解构的名字必须和下面 Promise.all 的个数一一对应。之前漏了 intents（5 个名字对 6 个请求），
         // renderIntents(intents.intents) 直接 ReferenceError，整个刷新流程抛异常——面板实机验证时抓到的。
-        const [stats, healthPayload, facts, episodesPayload, loops, conflicts, flagged, intents] = await Promise.all([
+        const [stats, diagnosticsPayload, healthPayload, facts, episodesPayload, loops, conflicts, flagged, intents] = await Promise.all([
             api('/memory/stats'),
+            api('/memory/diagnostics?limit=5').catch(() => ({ turns: [] })),
             api('/memory/health').catch(() => ({ health: null })),
             api('/memory/facts?limit=100'),
             api('/memory/episodes?limit=30&include_archived=1').catch(() => ({ episodes: [] })),
@@ -272,6 +273,7 @@ async function refresh({ silent = false } = {}) {
             `事实 ${stats.facts}（已否认 ${stats.facts_retracted}）· 事件 ${stats.episodes} · `
             + `未闭合 ${stats.open_loops_open} · 冲突 ${stats.conflicts_unresolved}`,
         );
+        renderDiagnostics(diagnosticsPayload && diagnosticsPayload.turns ? diagnosticsPayload.turns : []);
         renderHealth(healthPayload && healthPayload.health);
         renderFacts(facts.facts || []);
         renderEpisodes(episodesPayload.episodes || []);
@@ -290,6 +292,116 @@ async function refresh({ silent = false } = {}) {
         setStatus(`${prefix}：${error.message}`, true);
         console.error('[st-director] refresh 出错：', error);
     }
+}
+
+// ---------- 本轮实时诊断 ----------
+
+const KIND_LABELS = {
+    ooc: '出戏',
+    repetition: '复读',
+    content: '越界',
+    safety_gap: '安全闭环',
+};
+
+function fmtDuration(ms) {
+    if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return '-';
+    const val = Number(ms);
+    return val >= 1000 ? `${(val / 1000).toFixed(1)}s` : `${Math.round(val)}ms`;
+}
+
+function renderDiagnostics(turns) {
+    const box = document.getElementById('std_diagnostics');
+    if (!box) return;
+    box.replaceChildren();
+    if (!Array.isArray(turns) || !turns.length) {
+        box.append(el('div', { class: 'std-empty', text: '暂无最近轮次诊断（发一条消息后自动更新）。' }));
+        return;
+    }
+
+    const latest = turns[0];
+    const statusMap = {
+        ok: { cls: 'std-health-badge ok', text: '正常' },
+        warn: { cls: 'std-health-badge warn', text: '告警' },
+        error: { cls: 'std-health-badge err', text: '异常' },
+    };
+    const st = statusMap[latest.status] || statusMap.ok;
+
+    const header = el('div', { class: 'std-conflict-side' }, [
+        el('span', { class: st.cls, text: st.text }),
+        el('span', {
+            text: `${latest.model || '未知模型'} · ${fmtDuration(latest.duration_ms)}`
+                + (latest.intent ? ` · ${latest.intent}` : ''),
+        }),
+    ]);
+
+    const tags = [];
+    if (latest.finish_reason && latest.finish_reason !== 'stop') {
+        tags.push(el('span', { class: 'std-conflict-tag', text: `finish:${latest.finish_reason}` }));
+    }
+    if (latest.empty_reply_retried) {
+        tags.push(el('span', {
+            class: 'std-conflict-tag',
+            text: latest.empty_reply_retry_fixed ? '空回复兜底已恢复' : '空回复兜底未恢复',
+        }));
+    }
+    if (latest.review_retried) {
+        const caught = (latest.review_first_kinds || []).map((k) => KIND_LABELS[k] || k).join('/');
+        tags.push(el('span', {
+            class: 'std-conflict-tag',
+            text: `${caught || '审核'}重试${latest.review_retry_fixed ? '已修好' : '仍异常'}`,
+        }));
+    } else if (latest.review_blocked) {
+        const caught = (latest.review_kinds || []).map((k) => KIND_LABELS[k] || k).join('/');
+        tags.push(el('span', { class: 'std-conflict-tag', text: `拦截:${caught || 'review'}` }));
+    }
+    if (latest.safety_appended) {
+        tags.push(el('span', { class: 'std-conflict-tag', text: '危机关怀已补发' }));
+    }
+    if (latest.memory && latest.memory.adaptive_skipped) {
+        tags.push(el('span', { class: 'std-conflict-tag', text: '寒暄跳过重检索' }));
+    }
+    if (latest.memory && latest.memory.contextual_used) {
+        tags.push(el('span', { class: 'std-conflict-tag', text: '指代补全' }));
+    }
+    if (latest.memory && latest.memory.graph_hits > 0) {
+        tags.push(el('span', { class: 'std-conflict-tag', text: `1-Hop+${latest.memory.graph_hits}` }));
+    }
+    if (latest.memory && latest.memory.reranked) {
+        tags.push(el('span', { class: 'std-conflict-tag', text: 'Rerank' }));
+    }
+
+    const lines = [header];
+    if (tags.length) {
+        lines.push(el('div', { class: 'std-diag-tags' }, tags));
+    }
+
+    const detailParts = [`正文 ${Number(latest.content_chars || 0)} 字`];
+    if (latest.reasoning_chars > 0) detailParts.push(`思考 ${Number(latest.reasoning_chars)} 字`);
+    if (latest.memory) {
+        const m = latest.memory;
+        detailParts.push(
+            `注入 ${m.chars} 字（档案 ${m.core} / 相关 ${m.relevant} / 事件 ${m.episodes} / 待办 ${m.open_loops}）`,
+        );
+    }
+    if (latest.context_compress) {
+        const cc = latest.context_compress;
+        detailParts.push(`前情压缩 ${cc.compressed_messages} 条（省 ${cc.saved_chars} 字）`);
+    }
+    lines.push(el('div', { class: 'std-item-meta', text: detailParts.join(' · ') }));
+
+    if (latest.error) {
+        lines.push(el('div', { class: 'std-error', text: `错误：${latest.error}` }));
+    }
+
+    if (turns.length > 1) {
+        const recentRow = turns.slice(1, 4).map((t) => {
+            const flag = t.status === 'error' ? '✕' : (t.status === 'warn' ? '!' : '✓');
+            return `${flag} ${String(t.ts || '').slice(11, 16)} ${fmtDuration(t.duration_ms)}`;
+        }).join('  |  ');
+        lines.push(el('div', { class: 'std-item-meta', text: `更早：${recentRow}` }));
+    }
+
+    box.append(el('div', { class: 'std-item' }, lines));
 }
 
 // ---------- 记忆健康与离线整理 ----------
@@ -765,7 +877,7 @@ function renderIntents(items) {
     }
 }
 
-// 被输出侧审核标记过的回复。出戏 / 内容越界 / 安全闭环没闭上都会落在这里。
+// 被输出侧审核标记过的回复。出戏 / 复读 / 内容越界 / 安全闭环没闭上都会落在这里。
 function renderFlagged(items) {
     const box = document.getElementById('std_flagged');
     if (!box) return;
@@ -775,20 +887,24 @@ function renderFlagged(items) {
         return;
     }
     for (const item of items) {
-        const tags = (item.kinds || []).map((kind) =>
-            el('span', { class: 'std-conflict-tag', text: kind }),
+        const rawKinds = (item.kinds && item.kinds.length)
+            ? item.kinds
+            : Array.from(new Set((item.first_findings || []).map((f) => f && f.kind).filter(Boolean)));
+        const tags = rawKinds.map((kind) =>
+            el('span', { class: 'std-conflict-tag', text: KIND_LABELS[kind] || kind }),
         );
         const meta = [];
         if (item.retried) {
             meta.push(item.retry_fixed ? '重试后已修好' : '重试后仍有问题');
         }
         if (item.hard) meta.push(`${item.hard} 条严重`);
+        if (item.ts) meta.push(String(item.ts).slice(0, 16).replace('T', ' '));
 
         box.append(
             el('div', { class: 'std-item' }, [
-                el('div', { class: 'std-conflict-side' }, tags),
+                tags.length ? el('div', { class: 'std-conflict-side' }, tags) : null,
                 el('div', { text: item.reply || '（无正文）' }),
-                el('div', { class: 'std-item-meta', text: meta.join(' · ') || String(item.ts || '').slice(0, 16).replace('T', ' ') }),
+                el('div', { class: 'std-item-meta', text: meta.join(' · ') }),
             ]),
         );
     }
@@ -920,9 +1036,10 @@ function buildPanel() {
     );
 
     for (const [id, title] of [
+        ['std_diagnostics', '本轮实时诊断'],
         ['std_health', '记忆健康与离线整理'],
         ['std_intents', '最近的意图判定'],
-        ['std_flagged', '被标记的回复（出戏 / 越界）'],
+        ['std_flagged', '被标记的回复（出戏 / 复读 / 越界）'],
         ['std_proactive', '主动消息（到点的事）'],
         ['std_loops', '还没完成的事'],
         ['std_facts', '长期记忆'],
@@ -978,7 +1095,14 @@ export async function init() {
         });
     }
     if (event_types.MESSAGE_RECEIVED) {
-        eventSource.on(event_types.MESSAGE_RECEIVED, rememberAssistantMessage);
+        let diagTimer = null;
+        eventSource.on(event_types.MESSAGE_RECEIVED, (messageId) => {
+            rememberAssistantMessage(messageId);
+            if (settings().enabled && settings().autoRefresh) {
+                if (diagTimer) clearTimeout(diagTimer);
+                diagTimer = setTimeout(() => refresh({ silent: true }), 450);
+            }
+        });
     }
     eventSource.on(event_types.MESSAGE_SWIPED, onSwiped);
     eventSource.on(event_types.MESSAGE_EDITED, onEdited);
