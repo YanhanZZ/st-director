@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from ..eval.matcher import hits, match
 from ..memory.extract import ParseError, parse_extraction
@@ -81,9 +81,7 @@ _GENERIC_GRAMS = {
 }
 
 
-def _bigrams(text: str) -> set[str]:
-    compact = "".join(str(text or "").split())
-    return {compact[i : i + 2] for i in range(len(compact) - 1)} if len(compact) >= 2 else set()
+from ..eval.longhorizon import _bigrams
 
 
 def junk_writes(statements: list[str]) -> list[str]:

@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 # 五个标签
 LABELS = ("倾诉", "闲聊", "求安慰", "提问", "命令")

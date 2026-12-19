@@ -800,55 +800,64 @@ class ConsolidationToolkit:
         self._record_action("retract_duplicate", drop_id, detail, applied=applied)
         return {"ok": applied, "keep_id": keep_id, "drop_id": drop_id}, applied
 
-    def _tool_retract_noise_fact(self, params: dict) -> tuple[dict, bool]:
+    def _cleanup_noise_entry(
+        self,
+        params: dict,
+        *,
+        id_key: str,
+        table: str,
+        text_col: str,
+        action_kind: str,
+        verb: str,
+        label: str,
+        apply_fn,
+    ) -> tuple[dict, bool]:
         ok_budget, err = self._can_mutate()
         if not ok_budget:
             return {"ok": False, "error": err}, False
-
         try:
-            fact_id = int(params["fact_id"])
+            item_id = int(params[id_key])
         except (KeyError, TypeError, ValueError):
-            return {"ok": False, "error": "fact_id 必须是整数"}, False
+            return {"ok": False, "error": f"{id_key} 必须是整数"}, False
 
-        row = self.store.conn.execute("SELECT * FROM facts WHERE id=?", (fact_id,)).fetchone()
+        row = self.store.conn.execute(f"SELECT * FROM {table} WHERE id=?", (item_id,)).fetchone()
         if row is None or row["status"] != "active":
-            return {"ok": False, "error": f"事实 #{fact_id} 不存在或非活跃"}, False
+            return {"ok": False, "error": f"{label} #{item_id} 不存在或非活跃"}, False
 
         reason = clip(normalize(params.get("reason")) or "命中噪声护栏", 120)
         note = f"由整理代理清洗存量噪声：{reason}"
-        detail = f"清洗噪声事实 #{fact_id}「{row['statement']}」（{reason}）"
+        detail = f"{verb}噪声{label} #{item_id}「{row[text_col]}」（{reason}）"
         if self.dry_run:
-            self._record_action("retract_noise_fact", fact_id, detail, applied=False)
-            return {"ok": True, "dry_run": True, "fact_id": fact_id}, True
+            self._record_action(action_kind, item_id, detail, applied=False)
+            return {"ok": True, "dry_run": True, id_key: item_id}, True
 
-        applied = self.store.retract_fact(fact_id, note)
-        self._record_action("retract_noise_fact", fact_id, detail, applied=applied)
-        return {"ok": applied, "fact_id": fact_id}, applied
+        applied = apply_fn(item_id, note)
+        self._record_action(action_kind, item_id, detail, applied=applied)
+        return {"ok": applied, id_key: item_id}, applied
+
+    def _tool_retract_noise_fact(self, params: dict) -> tuple[dict, bool]:
+        return self._cleanup_noise_entry(
+            params,
+            id_key="fact_id",
+            table="facts",
+            text_col="statement",
+            action_kind="retract_noise_fact",
+            verb="清洗",
+            label="事实",
+            apply_fn=self.store.retract_fact,
+        )
 
     def _tool_archive_noise_episode(self, params: dict) -> tuple[dict, bool]:
-        ok_budget, err = self._can_mutate()
-        if not ok_budget:
-            return {"ok": False, "error": err}, False
-
-        try:
-            episode_id = int(params["episode_id"])
-        except (KeyError, TypeError, ValueError):
-            return {"ok": False, "error": "episode_id 必须是整数"}, False
-
-        row = self.store.conn.execute("SELECT * FROM episodes WHERE id=?", (episode_id,)).fetchone()
-        if row is None or row["status"] != "active":
-            return {"ok": False, "error": f"事件 #{episode_id} 不存在或非活跃"}, False
-
-        reason = clip(normalize(params.get("reason")) or "命中噪声护栏", 120)
-        note = f"由整理代理清洗存量噪声：{reason}"
-        detail = f"归档噪声事件 #{episode_id}「{row['summary']}」（{reason}）"
-        if self.dry_run:
-            self._record_action("archive_noise_episode", episode_id, detail, applied=False)
-            return {"ok": True, "dry_run": True, "episode_id": episode_id}, True
-
-        applied = self.store.archive_episode(episode_id, note)
-        self._record_action("archive_noise_episode", episode_id, detail, applied=applied)
-        return {"ok": applied, "episode_id": episode_id}, applied
+        return self._cleanup_noise_entry(
+            params,
+            id_key="episode_id",
+            table="episodes",
+            text_col="summary",
+            action_kind="archive_noise_episode",
+            verb="归档",
+            label="事件",
+            apply_fn=self.store.archive_episode,
+        )
 
     def _tool_archive_duplicate_episode(self, params: dict) -> tuple[dict, bool]:
         ok_budget, err = self._can_mutate()
@@ -1053,178 +1062,111 @@ def run_rule_consolidation(
     *,
     auto_drop_overdue: bool = False,
 ) -> list[ReActStep]:
-    """零 LLM 的确定性安全整理通道：处理高置信度重复事实与事件已确认闭合的待办。"""
+    """零 LLM 的确定性安全整理通道：处理待办闭合、重复事实/事件与历史噪声清洗。"""
     steps: list[ReActStep] = []
-    step_no = 0
+
+    def run_step(thought: str, action: str, args: dict) -> bool:
+        obs, mutated = toolkit.execute(action, args)
+        steps.append(
+            ReActStep(
+                step=len(steps) + 1,
+                thought=thought,
+                action=action,
+                args=args,
+                observation=obs,
+                mutated=mutated,
+            )
+        )
+        return mutated
+
+    def has_budget() -> bool:
+        return toolkit.mutated_count < toolkit.max_actions
 
     # 1) 闭合已在后续事件中明确完成/取消的待办（以及可选超期清理）
-    stale = find_stale_loops(
-        toolkit.store,
-        today=toolkit.today,
-        stale_days=toolkit.stale_days,
-        scope=toolkit.scope,
-    )
-    for item in stale:
-        if toolkit.mutated_count >= toolkit.max_actions:
+    for item in find_stale_loops(
+        toolkit.store, today=toolkit.today, stale_days=toolkit.stale_days, scope=toolkit.scope
+    ):
+        if not has_budget():
             break
         if item["reason_kind"] == "episode_completed":
-            args = {
-                "loop_id": item["loop_id"],
-                "status": item["suggested_status"],
-                "reason": f"事件 #{item['episode_id']} 已记录：{item['detail']}",
-            }
-            obs, mutated = toolkit.execute("close_open_loop", args)
-            step_no += 1
-            steps.append(
-                ReActStep(
-                    step=step_no,
-                    thought=f"规则检测到后续事件 #{item['episode_id']} 已完成待办 #{item['loop_id']}",
-                    action="close_open_loop",
-                    args=args,
-                    observation=obs,
-                    mutated=mutated,
-                )
+            run_step(
+                f"规则检测到后续事件 #{item['episode_id']} 已完成待办 #{item['loop_id']}",
+                "close_open_loop",
+                {
+                    "loop_id": item["loop_id"],
+                    "status": item["suggested_status"],
+                    "reason": f"事件 #{item['episode_id']} 已记录：{item['detail']}",
+                },
             )
         elif item["reason_kind"] == "overdue" and auto_drop_overdue:
-            args = {
-                "loop_id": item["loop_id"],
-                "status": "dropped",
-                "reason": item["detail"],
-            }
-            obs, mutated = toolkit.execute("close_open_loop", args)
-            step_no += 1
-            steps.append(
-                ReActStep(
-                    step=step_no,
-                    thought=f"规则检测到待办 #{item['loop_id']} 超期未处理且允许自动归档",
-                    action="close_open_loop",
-                    args=args,
-                    observation=obs,
-                    mutated=mutated,
-                )
+            run_step(
+                f"规则检测到待办 #{item['loop_id']} 超期未处理且允许自动归档",
+                "close_open_loop",
+                {"loop_id": item["loop_id"], "status": "dropped", "reason": item["detail"]},
             )
 
-    # 2) 合并极高置信度重复事实（similarity >= 0.85 且未在同一轮被撤回过）
-    dups = find_duplicate_facts(toolkit.store, threshold=0.85, scope=toolkit.scope)
+    # 2) 合并极高置信度重复事实（similarity >= 0.85）
     retracted_ids: set[int] = set()
-    for pair in dups:
-        if toolkit.mutated_count >= toolkit.max_actions:
+    for pair in find_duplicate_facts(toolkit.store, threshold=0.85, scope=toolkit.scope):
+        if not has_budget():
             break
         keep_id, drop_id = pair["keep_id"], pair["drop_id"]
         if keep_id in retracted_ids or drop_id in retracted_ids:
             continue
-        args = {
-            "keep_id": keep_id,
-            "drop_id": drop_id,
-            "reason": f"高度重复（相似度 {pair['similarity']:.2f}）",
-        }
-        obs, mutated = toolkit.execute("retract_duplicate_fact", args)
-        if mutated:
+        if run_step(
+            f"规则检测到 #{drop_id} 与 #{keep_id} 高度重复（{pair['similarity']:.2f}）",
+            "retract_duplicate_fact",
+            {"keep_id": keep_id, "drop_id": drop_id, "reason": f"高度重复（相似度 {pair['similarity']:.2f}）"},
+        ):
             retracted_ids.add(drop_id)
-        step_no += 1
-        steps.append(
-            ReActStep(
-                step=step_no,
-                thought=f"规则检测到 #{drop_id} 与 #{keep_id} 高度重复（{pair['similarity']:.2f}）",
-                action="retract_duplicate_fact",
-                args=args,
-                observation=obs,
-                mutated=mutated,
-            )
-        )
 
     # 3) 归档高置信度重复事件（similarity >= 0.80）
-    dup_eps = find_duplicate_episodes(toolkit.store, threshold=0.80, scope=toolkit.scope)
     archived_ep_ids: set[int] = set()
-    for pair in dup_eps:
-        if toolkit.mutated_count >= toolkit.max_actions:
+    for pair in find_duplicate_episodes(toolkit.store, threshold=0.80, scope=toolkit.scope):
+        if not has_budget():
             break
         keep_id, drop_id = pair["keep_id"], pair["drop_id"]
         if keep_id in archived_ep_ids or drop_id in archived_ep_ids:
             continue
-        args = {
-            "keep_id": keep_id,
-            "drop_id": drop_id,
-            "reason": f"重复事件（相似度 {pair['similarity']:.2f}）",
-        }
-        obs, mutated = toolkit.execute("archive_duplicate_episode", args)
-        if mutated:
+        if run_step(
+            f"规则检测到事件 #{drop_id} 与 #{keep_id} 重复（{pair['similarity']:.2f}）",
+            "archive_duplicate_episode",
+            {"keep_id": keep_id, "drop_id": drop_id, "reason": f"重复事件（相似度 {pair['similarity']:.2f}）"},
+        ):
             archived_ep_ids.add(drop_id)
-        step_no += 1
-        steps.append(
-            ReActStep(
-                step=step_no,
-                thought=f"规则检测到事件 #{drop_id} 与 #{keep_id} 重复（{pair['similarity']:.2f}）",
-                action="archive_duplicate_episode",
-                args=args,
-                observation=obs,
-                mutated=mutated,
-            )
-        )
 
-    # 4) 复用 P1 确定性护栏清洗存量历史噪声（瞬时动作/天气/元问句事实、疑问/戏谑待办、工具型问句事件）
+    # 4) 复用 P1 确定性护栏清洗存量历史噪声（事实 / 待办 / 事件）
     noise = find_noise_entries(toolkit.store, scope=toolkit.scope)
     for item in noise["facts"]:
-        if toolkit.mutated_count >= toolkit.max_actions:
+        if not has_budget():
             break
         fid = item["id"]
-        if fid in retracted_ids:
-            continue
-        args = {"fact_id": fid, "reason": item["reason"]}
-        obs, mutated = toolkit.execute("retract_noise_fact", args)
-        if mutated:
+        if fid not in retracted_ids and run_step(
+            f"规则护栏检测到存量噪声事实 #{fid}（{item['reason']}）",
+            "retract_noise_fact",
+            {"fact_id": fid, "reason": item["reason"]},
+        ):
             retracted_ids.add(fid)
-        step_no += 1
-        steps.append(
-            ReActStep(
-                step=step_no,
-                thought=f"规则护栏检测到存量噪声事实 #{fid}（{item['reason']}）",
-                action="retract_noise_fact",
-                args=args,
-                observation=obs,
-                mutated=mutated,
-            )
-        )
 
     for item in noise["loops"]:
-        if toolkit.mutated_count >= toolkit.max_actions:
+        if not has_budget():
             break
-        lid = item["id"]
-        args = {"loop_id": lid, "status": "dropped", "reason": item["reason"]}
-        obs, mutated = toolkit.execute("close_open_loop", args)
-        step_no += 1
-        steps.append(
-            ReActStep(
-                step=step_no,
-                thought=f"规则护栏检测到存量噪声待办 #{lid}（{item['reason']}）",
-                action="close_open_loop",
-                args=args,
-                observation=obs,
-                mutated=mutated,
-            )
+        run_step(
+            f"规则护栏检测到存量噪声待办 #{item['id']}（{item['reason']}）",
+            "close_open_loop",
+            {"loop_id": item["id"], "status": "dropped", "reason": item["reason"]},
         )
 
     for item in noise["episodes"]:
-        if toolkit.mutated_count >= toolkit.max_actions:
+        if not has_budget():
             break
         eid = item["id"]
-        if eid in archived_ep_ids:
-            continue
-        args = {"episode_id": eid, "reason": item["reason"]}
-        obs, mutated = toolkit.execute("archive_noise_episode", args)
-        if mutated:
+        if eid not in archived_ep_ids and run_step(
+            f"规则护栏检测到存量噪声事件 #{eid}（{item['reason']}）",
+            "archive_noise_episode",
+            {"episode_id": eid, "reason": item["reason"]},
+        ):
             archived_ep_ids.add(eid)
-        step_no += 1
-        steps.append(
-            ReActStep(
-                step=step_no,
-                thought=f"规则护栏检测到存量噪声事件 #{eid}（{item['reason']}）",
-                action="archive_noise_episode",
-                args=args,
-                observation=obs,
-                mutated=mutated,
-            )
-        )
 
     return steps
 

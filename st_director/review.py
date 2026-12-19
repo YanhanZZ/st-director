@@ -329,23 +329,3 @@ def review(
     # hard 才算 blocked：明确出戏、内容越界、闭环没闭上、高度自复读
     result.blocked = any(f.level == "hard" for f in result.findings)
     return result
-
-
-def is_blocked(
-    text: str,
-    *,
-    level: str = "standard",
-    input_decision: dict | None = None,
-    previous_assistant: str | list[str] | tuple[str, ...] | None = None,
-    repetition_threshold: float = DEFAULT_REPETITION_THRESHOLD,
-    prefix_mode: bool = False,
-) -> bool:
-    """只要一个布尔值时用这个。"""
-    return review(
-        text,
-        level=level,
-        input_decision=input_decision,
-        previous_assistant=previous_assistant,
-        repetition_threshold=repetition_threshold,
-        prefix_mode=prefix_mode,
-    ).blocked

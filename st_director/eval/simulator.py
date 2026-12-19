@@ -95,9 +95,7 @@ def _facts_block(profile: dict) -> str:
     return "\n".join(lines) or "- （没有预设信息，随便聊）"
 
 
-def _bigrams(text: str) -> set[str]:
-    compact = "".join(str(text or "").split())
-    return {compact[i : i + 2] for i in range(len(compact) - 1)} if len(compact) >= 2 else set()
+from .longhorizon import _bigrams
 
 
 def _parse(text: str) -> dict | None:

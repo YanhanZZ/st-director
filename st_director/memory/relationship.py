@@ -28,9 +28,10 @@ stage 只是 closeness 的分档标签，方便注入时写人话。
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+
+from .store import parse_iso_ts as _parse_ts
 
 # 初始值：刚认识。刻意不从 0 开始，否则前几轮永远停在「初识」没有变化。
 INITIAL = {
@@ -139,15 +140,6 @@ def detect(user_text: str, *, facts: list[dict] | None = None, episodes: list[di
             signals.add(f"事件 valence {average:+.2f}", mood=max(-1.0, min(1.0, average)))
 
     return signals
-
-
-def _parse_ts(value: str | None):
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (AttributeError, ValueError):
-        return None
 
 
 def _decay(state: dict, now: datetime) -> tuple[dict, list[str]]:
