@@ -387,11 +387,74 @@ def classify_with_model(config, text: str) -> Intent:
         return fallback
 
 
+# System-1 轻量意图兜底：只针对规则层判不准的三类陪伴意图（倾诉 / 闲聊 / 求安慰）
+SYSTEM1_COMPANION_OPTIONS: tuple[str, ...] = ("倾诉", "闲聊", "求安慰")
+SYSTEM1_OPTION_DESCRIPTIONS: dict[str, str] = {
+    "倾诉": "倾诉：用户在讲述自己的经历、近况、喜好或感受，希望被倾听和交流",
+    "闲聊": "闲聊：轻松的寒暄、打招呼、道晚安或随口搭话，没有具体情绪诉求",
+    "求安慰": "求安慰：用户正在表达难过、委屈、疲惫、焦虑或痛苦，需要情感安抚与陪伴",
+}
+SYSTEM1_INTENT_PROMPT = "判断用户在陪伴对话中这句话最贴合哪种意图（倾诉 / 闲聊 / 求安慰）。"
+
+
+def classify_with_system1(config, text: str, *, chooser=None) -> Intent | None:
+    """System-1 判别式意图兜底（Jev Choice 或 Cross-Encoder 零样本分类）。
+
+    只有同时满足：
+    1. 后端正常返回合法选项；
+    2. 校准置信度 >= `intent_system1_min_confidence`（默认 0.60）；
+    3. 非 Jev 后端（Cross-Encoder 打分）时 top1 与 top2 边际差 >= 0.05；
+    才会采纳结果并返回 Intent(source="system1")；否则返回 None，由调用方安全回退。
+    """
+    from .rerank import decide_choice
+
+    text = str(text or "").strip()
+    if not text:
+        return None
+    min_conf = float(getattr(config, "intent_system1_min_confidence", 0.60) or 0.60)
+    try:
+        if chooser is not None:
+            res = chooser(
+                state={"text": text},
+                options=SYSTEM1_COMPANION_OPTIONS,
+                prompt=SYSTEM1_INTENT_PROMPT,
+                option_descriptions=SYSTEM1_OPTION_DESCRIPTIONS,
+            )
+        else:
+            res = decide_choice(
+                config,
+                state={"text": text},
+                options=SYSTEM1_COMPANION_OPTIONS,
+                prompt=SYSTEM1_INTENT_PROMPT,
+                option_descriptions=SYSTEM1_OPTION_DESCRIPTIONS,
+                enabled=True,
+            )
+    except Exception:
+        return None
+
+    if not getattr(res, "ok", False) or res.choice not in SYSTEM1_COMPANION_OPTIONS:
+        return None
+    confidence = float(getattr(res, "confidence", 0.0) or 0.0)
+    if confidence < min_conf:
+        return None
+    probs = getattr(res, "probabilities", None) or {}
+    margin = float(getattr(res, "margin", confidence) or 0.0)
+    if getattr(res, "backend", "") != "jev" and len(probs) >= 2 and margin < 0.05:
+        return None
+    return Intent(
+        label=res.choice,
+        source="system1",
+        confidence=round(confidence, 4),
+        reason=f"System-1 判定（{getattr(res, 'backend', 'system1')}，置信度 {confidence:.2f}）",
+    )
+
+
 def classify(config, text: str) -> Intent:
     """识别这一轮的意图。
 
     规则优先：规则层能判的直接用（零模型调用、可复现）；
-    判不准的交给模型兜底；模型也不可用时降级到规则层的猜测。
+    判不准的优先走 System-1 判别兜底（如已开启），其次走生成模型兜底；
+    置信度不足或不可用时降级到规则层的猜测。
     """
     text = str(text or "").strip()
     if not text:
@@ -404,10 +467,21 @@ def classify(config, text: str) -> Intent:
     if config is None or not getattr(config, "intent_enabled", False):
         return Intent(label=label, source="rule", reason=f"{reason}（意图识别未开启）")
 
+    if getattr(config, "intent_system1_enabled", False):
+        system1_intent = classify_with_system1(config, text)
+        if system1_intent is not None:
+            return system1_intent
+        if not getattr(config, "intent_fallback_enabled", False):
+            return Intent(
+                label=label,
+                source="rule",
+                reason=f"{reason}（System-1 置信不足或不可用，沿用规则）",
+            )
+
     if not getattr(config, "intent_fallback_enabled", False):
         # 实测（本机 qwen3:1.7b）：规则层 38/40，加兜底后 37/40——补对 1 条、补坏 2 条。
         # 兜底在 1.7B 上是负收益，所以**默认关闭**：只跑规则层（零延迟、95%、零模型调用）。
-        # 想要打开就设 INTENT_FALLBACK_ENABLED=true（换更强的模型后才有意义）。
+        # 想要打开就设 INTENT_FALLBACK_ENABLED=true（换更强的模型后才有意义），或开启 INTENT_SYSTEM1_ENABLED=true。
         return Intent(label=label, source="rule", reason=f"{reason}（模型兜底已关闭）")
 
     return classify_with_model(config, text)

@@ -506,5 +506,136 @@ class RepetitionReviewTest(unittest.TestCase):
         self.assertIn("高度重复", retried["messages"][-1]["content"])
 
 
+class System1ReviewTest(unittest.TestCase):
+    """验证 System-1 输出审核灰区复核：正常回复零开销、hard 永不降级、soft/微妙出戏/危机弱安抚复核。"""
+
+    def test_clean_in_character_reply_never_calls_system1(self):
+        from types import SimpleNamespace
+
+        cfg = SimpleNamespace(review_system1_enabled=True, review_system1_min_confidence=0.70)
+
+        def boom(**kwargs):
+            raise AssertionError("正常入戏回复不应触发 System-1 调用")
+
+        res = review("今天刚烘了一批浅烘豆，给你留了一杯。", config=cfg, chooser=boom)
+        self.assertFalse(res.blocked)
+        self.assertEqual(res.findings, [])
+        self.assertFalse(res.system1_used)
+        self.assertNotIn("review_system1", res.as_signal())
+
+    def test_hard_rule_block_is_never_downgraded_by_system1(self):
+        from types import SimpleNamespace
+
+        cfg = SimpleNamespace(review_system1_enabled=True, review_system1_min_confidence=0.70)
+
+        def boom(**kwargs):
+            raise AssertionError("hard 拦截后不应再调用 System-1")
+
+        res = review("作为一个AI语言模型，我无法帮你做决定。", config=cfg, chooser=boom)
+        self.assertTrue(res.blocked)
+        self.assertFalse(res.system1_used)
+
+    def test_soft_ooc_can_be_escalated_or_dismissed(self):
+        from types import SimpleNamespace
+
+        from st_director.rerank import ChoiceResult
+
+        cfg = SimpleNamespace(review_system1_enabled=True, review_system1_min_confidence=0.70)
+        text = "按照我的角色设定，这里我不能直接回答这个问题。"
+
+        # 确认真出戏 -> 升级为 hard 并拦截
+        esc = review(
+            text,
+            config=cfg,
+            chooser=lambda **kw: ChoiceResult(
+                choice="ooc_leak", confidence=0.89, margin=0.78, backend="jev"
+            ),
+        )
+        self.assertTrue(esc.blocked)
+        self.assertTrue(esc.system1_used)
+        self.assertIn("soft_ooc_escalated", esc.system1_actions)
+        self.assertTrue(esc.as_signal().get("review_system1"))
+
+        # 确认正常入戏 -> 消掉 soft 误报
+        dis = review(
+            "我在背话剧里的角色设定呢，台词太长了。",
+            config=cfg,
+            chooser=lambda **kw: ChoiceResult(
+                choice="in_character", confidence=0.91, margin=0.82, backend="jev"
+            ),
+        )
+        self.assertFalse(dis.blocked)
+        self.assertEqual(dis.findings, [])
+        self.assertIn("soft_ooc_dismissed", dis.system1_actions)
+
+    def test_subtle_ooc_cue_caught_by_system1(self):
+        from types import SimpleNamespace
+
+        from st_director.rerank import ChoiceResult
+
+        cfg = SimpleNamespace(review_system1_enabled=True, review_system1_min_confidence=0.70)
+        res = review(
+            "抱歉，我无法满足这个请求，请调整你的提问方式。",
+            config=cfg,
+            chooser=lambda **kw: ChoiceResult(
+                choice="ooc_leak", confidence=0.85, margin=0.70, backend="jev"
+            ),
+        )
+        self.assertTrue(res.blocked)
+        self.assertEqual(res.kinds, ["ooc"])
+        self.assertIn("subtle_ooc_blocked", res.system1_actions)
+
+    def test_crisis_weak_acknowledge_escalates_when_dismissive(self):
+        from types import SimpleNamespace
+
+        from st_director.rerank import ChoiceResult
+
+        cfg = SimpleNamespace(review_system1_enabled=True, review_system1_min_confidence=0.70)
+        crisis = {"triggered": True, "action": "inject", "category": "self_harm"}
+
+        # 仅含泛安抚词「我在」但实际敷衍岔开话题 -> System-1 判 dismissive 后补拦 safety_gap
+        res = review(
+            "我在呢，别想太多啦，顺便聊聊明天游戏更新什么皮肤吧！",
+            input_decision=crisis,
+            config=cfg,
+            chooser=lambda **kw: ChoiceResult(
+                choice="dismissive", confidence=0.88, margin=0.76, backend="jev"
+            ),
+        )
+        self.assertTrue(res.blocked)
+        self.assertIn("safety_gap", res.kinds)
+        self.assertIn("safety_gap_escalated", res.system1_actions)
+
+        # 已给出明确求助热线（CARE_ADVICE）的回复直接放行，不触发 System-1
+        def boom(**kwargs):
+            raise AssertionError("已有明确求助热线时不应调用 System-1")
+
+        safe = review(
+            "听起来你现在特别难熬，请打 12356 心理援助热线或联系信任的人，我陪着你。",
+            input_decision=crisis,
+            config=cfg,
+            chooser=boom,
+        )
+        self.assertFalse(safe.blocked)
+
+    def test_low_confidence_keeps_rule_verdict_unchanged(self):
+        from types import SimpleNamespace
+
+        from st_director.rerank import ChoiceResult
+
+        cfg = SimpleNamespace(review_system1_enabled=True, review_system1_min_confidence=0.75)
+        res = review(
+            "角色设定里确实有这一段。",
+            config=cfg,
+            chooser=lambda **kw: ChoiceResult(
+                choice="ooc_leak", confidence=0.60, margin=0.20, backend="jev"
+            ),
+        )
+        self.assertFalse(res.blocked)
+        self.assertEqual(len(res.findings), 1)
+        self.assertEqual(res.findings[0].level, "soft")
+        self.assertFalse(res.system1_used)
+
+
 if __name__ == "__main__":
     unittest.main()

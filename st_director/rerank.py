@@ -49,6 +49,7 @@ DEFAULT_RUBRIC = "判断候选记忆条目是否与用户当前这轮对话直�
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[tuple, dict[int, float]] = {}
+_CHOICE_CACHE: dict[tuple, "ChoiceResult"] = {}
 _CACHE_MAX = 64
 
 
@@ -74,9 +75,11 @@ class ChoiceResult:
 
     choice: str | None = None
     confidence: float = 0.0
+    margin: float = 0.0
     probabilities: dict[str, float] = field(default_factory=dict)
     backend: str = "off"
     latency_ms: int = 0
+    cached: bool = False
     error: str | None = None
 
     @property
@@ -87,6 +90,7 @@ class ChoiceResult:
 def clear_cache() -> None:
     with _CACHE_LOCK:
         _CACHE.clear()
+        _CHOICE_CACHE.clear()
 
 
 def _normalize_score(raw: float) -> float:
@@ -101,8 +105,11 @@ def _normalize_score(raw: float) -> float:
     return 1.0 / (1.0 + math.exp(-clamped))
 
 
-def _resolve_backend(config) -> str:
-    if config is None or not getattr(config, "rerank_enabled", False):
+def _resolve_backend(config, *, enabled: bool | None = None) -> str:
+    if config is None:
+        return "off"
+    is_enabled = bool(getattr(config, "rerank_enabled", False)) if enabled is None else bool(enabled)
+    if not is_enabled:
         return "off"
     backend = str(getattr(config, "rerank_backend", "") or "cohere").strip().lower()
     return backend if backend in BACKENDS else "off"
@@ -200,9 +207,10 @@ def rerank_documents(
     documents: list[str],
     *,
     rubric: str = DEFAULT_RUBRIC,
+    enabled: bool | None = None,
 ) -> RerankResult:
     """对候选文本列表做 System-1 重排打分。任何失败都降级为空结果，不抛异常。"""
-    backend = _resolve_backend(config)
+    backend = _resolve_backend(config, enabled=enabled)
     model = str(getattr(config, "rerank_model", "") or "").strip()
     if backend == "off" or not documents or not str(query or "").strip():
         return RerankResult(backend=backend, model=model)
@@ -268,21 +276,56 @@ def rerank_scores(config, query: str, documents: list[str]) -> dict[int, float]:
     return rerank_documents(config, query, documents).scores
 
 
+def _state_to_query(state: dict | str, prompt: str = "") -> str:
+    """把 Choice 的 state 规整成 Cross-Encoder 可打分的紧凑查询文本。"""
+    if isinstance(state, str):
+        base = state.strip()
+    elif isinstance(state, dict):
+        parts: list[str] = []
+        for primary in ("text", "reply", "user", "query", "content"):
+            val = state.get(primary)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        if not parts:
+            for key, val in state.items():
+                if val is not None and str(val).strip():
+                    parts.append(f"{key}: {val}")
+        base = "\n".join(parts)
+    else:
+        base = str(state or "").strip()
+    if prompt and base:
+        return f"{prompt.strip()}\n{base}"
+    return base or prompt.strip()
+
+
+def _compute_margin(probs: dict[str, float], best_score: float) -> float:
+    if len(probs) < 2:
+        return best_score
+    ordered = sorted(probs.values(), reverse=True)
+    return max(0.0, ordered[0] - ordered[1])
+
+
 def decide_choice(
     config,
     *,
     state: dict | str,
     options: list[str] | tuple[str, ...],
     prompt: str = "",
+    option_descriptions: dict[str, str] | None = None,
+    enabled: bool | None = None,
 ) -> ChoiceResult:
-    """System-1 离散分类原语（`Choice`）：输出选中的选项与校准置信度。
+    """System-1 离散分类原语（`Choice`）：输出选中的选项、校准置信度与边际差（margin）。
 
-    仅在 `RERANK_BACKEND=jev`（或支持 Choice 协议的 System-1 端点）启用时生效；
-    其他情况安静返回空 ChoiceResult，由调用方回退规则层。
+    同时兼容两种 System-1 后端：
+    - `RERANK_BACKEND=jev`：直接调用原生 `Choice` 决策端点；
+    - `RERANK_BACKEND=cohere|http|ollama`：通过 Cross-Encoder 零样本选项打分实现分类
+      （用 `option_descriptions` 描述各选项，对输入逐项打分并计算 top1-top2 margin）。
+
+    超时、未配置或后端异常时安静返回空 `ChoiceResult`，由调用方无损回退规则层。
     """
-    backend = _resolve_backend(config)
+    backend = _resolve_backend(config, enabled=enabled)
     opts = [str(o) for o in options if str(o)]
-    if backend != "jev" or not opts:
+    if backend == "off" or not opts:
         return ChoiceResult(backend=backend)
 
     url = _resolve_url(config, backend, primitive="choice")
@@ -290,12 +333,75 @@ def decide_choice(
         return ChoiceResult(backend=backend, error="未配置 System-1 决策地址")
 
     model = str(getattr(config, "rerank_model", "") or "").strip()
+    desc_map = {str(k): str(v) for k, v in (option_descriptions or {}).items()}
+    state_key = (
+        json.dumps(state, ensure_ascii=False, sort_keys=True)
+        if isinstance(state, dict)
+        else str(state)
+    )
+    cache_key = (
+        backend,
+        url,
+        model,
+        state_key,
+        tuple(opts),
+        str(prompt),
+        tuple((o, desc_map.get(o, o)) for o in opts),
+    )
+    with _CACHE_LOCK:
+        cached = _CHOICE_CACHE.get(cache_key)
+        if cached is not None:
+            return ChoiceResult(
+                choice=cached.choice,
+                confidence=cached.confidence,
+                margin=cached.margin,
+                probabilities=dict(cached.probabilities),
+                backend=cached.backend,
+                latency_ms=0,
+                cached=True,
+            )
+
+    # 非 Jev 后端（cohere / http / ollama）：复用 Cross-Encoder 做零样本选项打分分类
+    if backend != "jev":
+        query = _state_to_query(state, prompt=prompt)
+        docs = [desc_map.get(o, o) for o in opts]
+        rr = rerank_documents(config, query, docs, enabled=True)
+        if not rr.ok:
+            return ChoiceResult(
+                backend=backend,
+                latency_ms=rr.latency_ms,
+                error=rr.error or "rerank 分类返回为空",
+            )
+        probs = {opts[idx]: score for idx, score in rr.scores.items() if 0 <= idx < len(opts)}
+        if not probs:
+            return ChoiceResult(
+                backend=backend, latency_ms=rr.latency_ms, error="未匹配到任何有效选项分数"
+            )
+        best = max(probs, key=lambda k: probs[k])
+        conf = probs[best]
+        margin = _compute_margin(probs, conf)
+        result = ChoiceResult(
+            choice=best,
+            confidence=conf,
+            margin=margin,
+            probabilities=probs,
+            backend=backend,
+            latency_ms=rr.latency_ms,
+        )
+        with _CACHE_LOCK:
+            if len(_CHOICE_CACHE) >= _CACHE_MAX and cache_key not in _CHOICE_CACHE:
+                _CHOICE_CACHE.pop(next(iter(_CHOICE_CACHE)))
+            _CHOICE_CACHE[cache_key] = result
+        return result
+
     payload: dict = {
         "primitive": "choice",
         "state": state,
         "options": opts,
         "prompt": prompt,
     }
+    if desc_map:
+        payload["option_descriptions"] = {o: desc_map.get(o, o) for o in opts}
     if model:
         payload["model"] = model
 
@@ -307,7 +413,7 @@ def decide_choice(
         elapsed = int((time.monotonic() - t0) * 1000)
         if not isinstance(raw, dict):
             return ChoiceResult(backend=backend, latency_ms=elapsed, error="响应不是 JSON 对象")
-        probs: dict[str, float] = {}
+        probs = {}
         raw_probs = raw.get("probabilities") or raw.get("scores")
         if isinstance(raw_probs, dict):
             for key, val in raw_probs.items():
@@ -325,13 +431,20 @@ def decide_choice(
             )
         raw_conf = raw.get("confidence", probs.get(choice, 0.0))
         confidence = _normalize_score(float(raw_conf)) if raw_conf is not None else 0.0
-        return ChoiceResult(
+        margin = _compute_margin(probs, confidence)
+        result = ChoiceResult(
             choice=str(choice),
             confidence=confidence,
+            margin=margin,
             probabilities=probs,
             backend=backend,
             latency_ms=elapsed,
         )
+        with _CACHE_LOCK:
+            if len(_CHOICE_CACHE) >= _CACHE_MAX and cache_key not in _CHOICE_CACHE:
+                _CHOICE_CACHE.pop(next(iter(_CHOICE_CACHE)))
+            _CHOICE_CACHE[cache_key] = result
+        return result
     except Exception as err:
         elapsed = int((time.monotonic() - t0) * 1000)
         return ChoiceResult(

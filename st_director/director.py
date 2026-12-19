@@ -558,7 +558,7 @@ def _already_reviewed(notes: list) -> bool:
     return False
 
 
-def after_response(*, request: dict, response: dict | None, notes: list) -> dict:
+def after_response(*, request: dict, response: dict | None, notes: list, config=None) -> dict:
     """响应拼装完成后、写日志前调用。
 
     返回值会原样存进 record["signals"] —— 之后的奖励信号都放这里。
@@ -619,7 +619,9 @@ def after_response(*, request: dict, response: dict | None, notes: list) -> dict
             if isinstance(note, dict) and "safety_level" in note:
                 level = note["safety_level"]
 
-        result = review_output(content, level=level, input_decision=input_decision)
+        result = review_output(
+            content, level=level, input_decision=input_decision, config=config
+        )
     except Exception as err:  # 审核出错不能影响主链路
         return {"review_error": f"{type(err).__name__}: {err}"}
 

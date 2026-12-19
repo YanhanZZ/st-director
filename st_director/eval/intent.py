@@ -102,10 +102,20 @@ def run_intent(
                 final = recorded.get("label") or result
                 source = recorded.get("source") or "default"
             else:
-                from ..intent import classify_with_model
+                from ..intent import classify_with_model, classify_with_system1
 
-                outcome = classify_with_model(config, text)
-                final, source = outcome.label, outcome.source
+                outcome = None
+                if getattr(config, "intent_system1_enabled", False):
+                    outcome = classify_with_system1(config, text)
+                if outcome is None:
+                    if getattr(config, "intent_fallback_enabled", False) or not getattr(
+                        config, "intent_system1_enabled", False
+                    ):
+                        outcome = classify_with_model(config, text)
+                if outcome is not None:
+                    final, source = outcome.label, outcome.source
+                else:
+                    final, source = result, "default"
                 if collector is not None:
                     collector[case_id] = {"label": final, "source": source, "text": text}
 
