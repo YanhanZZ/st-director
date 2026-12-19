@@ -64,7 +64,12 @@ python -m st_director proactive ack 3 sent        # 标记已发 / dismissed / s
 HTTP：`GET /proactive/pending`、`GET /proactive/state`、`POST /proactive/plan`、
 `POST /proactive/ack`、`POST /proactive/draft`、`POST /proactive/reminders`。
 
-后台轮询：`PROACTIVE_ENABLED=true` 时代理里起一个线程，默认每 60 秒查一次。
+后台轮询：`PROACTIVE_ENABLED=true` 时代理里起一个线程，默认每 60 秒查一次；仅在前台无对话进行中且满 `BACKGROUND_IDLE_SECONDS`（默认 15s）静默冷却后才执行拟稿与送达。
+
+多角色隔离与拟稿兜底：
+
+- `proactive_messages` 记录对应待办的 `scope`，`/proactive/pending`、`/proactive/state`、`/proactive/plan`、`/proactive/reminders` 均支持按请求头 `X-St-Director-Character` 或 `scope` 参数隔离；`draft_message()` 优先按该 `scope` 从轨迹中提取对应角色设定，避免多角色串台。
+- 开启 `PROACTIVE_DRAFT=true` 时，若拟稿超时、出错或返回空串，会**暂缓送达**（绝不裸发原始 `【导演指令】` 到通知栏），并在后续空闲周期自动补拟稿成功后再送达。
 
 ## 评估
 
