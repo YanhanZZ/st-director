@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS proactive_messages (
     draft       TEXT,
     status      TEXT NOT NULL DEFAULT 'pending',
     note        TEXT,
+    scope       TEXT NOT NULL DEFAULT 'default',
     created_at  TEXT NOT NULL,
     acted_at    TEXT
 );
@@ -269,6 +270,7 @@ class MemoryStore:
             ("proactive_messages", "delivered_at", "delivered_at TEXT"),
             ("proactive_messages", "delivered_via", "delivered_via TEXT"),
             ("proactive_messages", "delivered_detail", "delivered_detail TEXT"),
+            ("proactive_messages", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
             ("conflicts", "resolved_by", "resolved_by TEXT"),
             ("conflicts", "decision", "decision TEXT"),
             ("conflicts", "note", "note TEXT"),
@@ -432,26 +434,46 @@ class MemoryStore:
             ).fetchone()
             if dup:
                 continue
-            # 同日同 scope 下忽略「今天/现在/说」等时间前缀抖动的语义去重（防 swipe 重答与降级写入产生重复事件）
+            # 1) 同日同 scope 下忽略「今天/现在/说」等时间前缀抖动的语义去重（防 swipe 重答与降级写入产生重复事件）
+            # 2) 跨天仅对「完全相同的中性（valence=0）摘要」去重，保留带情绪或不同天的真实复发事件交给 consolidate(max_day_gap=2) 处理
             canon = normalize_episode_summary(summary)
+            new_val = float(episode.get("valence", 0.0))
+            matched = None
             if len(day_prefix) == 10 and len(canon) >= 4:
                 same_day = self.conn.execute(
-                    "SELECT id, summary, valence FROM episodes WHERE scope=? AND status='active' AND turn_ts LIKE ?",
+                    "SELECT id, summary, valence, turn_ts FROM episodes WHERE scope=? AND status='active' AND turn_ts LIKE ?",
                     (ep_scope, f"{day_prefix}%"),
                 ).fetchall()
                 matched = next(
                     (row for row in same_day if normalize_episode_summary(row["summary"]) == canon),
                     None,
                 )
-                if matched is not None:
-                    # 若旧记录 valence 为 0（如瞬时事实降级）而新记录带情绪，顺手补全情绪分
-                    new_val = float(episode.get("valence", 0.0))
-                    if abs(float(matched["valence"] or 0.0)) < 1e-6 and abs(new_val) > 1e-6:
-                        self.conn.execute(
-                            "UPDATE episodes SET valence=? WHERE id=?",
-                            (new_val, int(matched["id"])),
-                        )
-                    continue
+            if matched is None and abs(new_val) < 1e-6 and len(canon) >= 4:
+                recent_neutral = self.conn.execute(
+                    "SELECT id, summary, valence, turn_ts FROM episodes "
+                    "WHERE scope=? AND status='active' AND ABS(valence) < 1e-6 ORDER BY id DESC LIMIT 30",
+                    (ep_scope,),
+                ).fetchall()
+                matched = next(
+                    (row for row in recent_neutral if row["summary"] == summary),
+                    None,
+                )
+            if matched is not None:
+                updates: list[str] = []
+                params: list = []
+                if abs(float(matched["valence"] or 0.0)) < 1e-6 and abs(new_val) > 1e-6:
+                    updates.append("valence=?")
+                    params.append(new_val)
+                if turn_ts and str(turn_ts) > str(matched["turn_ts"] or ""):
+                    updates.append("turn_ts=?")
+                    params.append(turn_ts)
+                if updates:
+                    params.append(int(matched["id"]))
+                    self.conn.execute(
+                        f"UPDATE episodes SET {', '.join(updates)} WHERE id=?",
+                        params,
+                    )
+                continue
             actors = episode.get("actors") or []
             self.conn.execute(
                 """INSERT INTO episodes (turn_id, turn_ts, summary, actors, valence, status, scope, created_at)
@@ -713,11 +735,13 @@ class MemoryStore:
         due: str | None,
         directive: str,
         created_at: str | None = None,
+        scope: str = DEFAULT_SCOPE,
     ) -> int:
         """排一条待发的主动消息。同一条未闭合事件只允许一条 pending。
 
         created_at 默认取现在；评估和测试要回放「过去某个时刻排的队」，所以可以显式传。
         """
+        scope_val = normalize_scope(scope)
         if loop_id is not None:
             existing = self.conn.execute(
                 "SELECT id FROM proactive_messages WHERE loop_id=? AND status='pending'", (loop_id,)
@@ -725,22 +749,145 @@ class MemoryStore:
             if existing:
                 return int(existing["id"])
         cursor = self.conn.execute(
-            """INSERT INTO proactive_messages (loop_id, kind, intent, due, directive, status, created_at)
-               VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
-            (loop_id, kind, intent, due, directive, created_at or now_iso()),
+            """INSERT INTO proactive_messages (loop_id, kind, intent, due, directive, status, scope, created_at)
+               VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)""",
+            (loop_id, kind, intent, due, directive, scope_val, created_at or now_iso()),
         )
         self.conn.commit()
         return int(cursor.lastrowid)
 
-    def list_proactive(self, status: str = "pending", limit: int = 20) -> list[dict]:
+    def list_proactive(
+        self, status: str = "pending", limit: int = 20, *, scope: str = "", strict_scope: bool = False
+    ) -> list[dict]:
         sql = "SELECT * FROM proactive_messages"
+        where: list[str] = []
         params: list = []
         if status:
-            sql += " WHERE status = ?"
+            where.append("status = ?")
             params.append(status)
+        if scope and scope != "*":
+            scope_val = normalize_scope(scope)
+            if strict_scope or scope_val == DEFAULT_SCOPE:
+                where.append("scope = ?")
+                params.append(scope_val)
+            else:
+                where.append("scope IN (?, ?)")
+                params.extend([scope_val, DEFAULT_SCOPE])
+        if where:
+            sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(limit)
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
+    def list_undelivered_pending(self, limit: int = 10) -> list[dict]:
+        """列出尚未送达的 pending 主动消息（按 id 升序），供后台重试补拟稿与送达。"""
+        rows = self.conn.execute(
+            """SELECT * FROM proactive_messages
+               WHERE status='pending' AND delivered_at IS NULL
+               ORDER BY id ASC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def migrate_scope(
+        self, source_scope: str, target_scope: str, *, dry_run: bool = False
+    ) -> dict:
+        """把 source_scope 下的记忆迁移到 target_scope（跳过目标里已存在的活跃重复项）。"""
+        src = normalize_scope(source_scope)
+        dst = normalize_scope(target_scope)
+        report = {
+            "source_scope": src,
+            "target_scope": dst,
+            "dry_run": bool(dry_run),
+            "facts": 0,
+            "open_loops": 0,
+            "episodes": 0,
+            "proactive_messages": 0,
+            "skipped_duplicates": 0,
+        }
+        if src == dst:
+            return report
+
+        # 1. facts：按 (kind, subject, predicate, object) 跳过目标里已有的活跃重复
+        existing_facts = {
+            (r["kind"], r["subject"], r["predicate"], r["object"])
+            for r in self.conn.execute(
+                "SELECT kind, subject, predicate, object FROM facts WHERE scope=? AND status='active'",
+                (dst,),
+            ).fetchall()
+        }
+        for row in self.conn.execute(
+            "SELECT id, kind, subject, predicate, object, status FROM facts WHERE scope=?",
+            (src,),
+        ).fetchall():
+            key = (row["kind"], row["subject"], row["predicate"], row["object"])
+            if row["status"] == "active" and key in existing_facts:
+                report["skipped_duplicates"] += 1
+                continue
+            if not dry_run:
+                self.conn.execute("UPDATE facts SET scope=? WHERE id=?", (dst, int(row["id"])))
+            if row["status"] == "active":
+                existing_facts.add(key)
+            report["facts"] += 1
+
+        # 2. open_loops：按 (subject, intent) 跳过目标里已存在的 open 重复
+        existing_loops = {
+            (r["subject"], r["intent"])
+            for r in self.conn.execute(
+                "SELECT subject, intent FROM open_loops WHERE scope=? AND status='open'",
+                (dst,),
+            ).fetchall()
+        }
+        for row in self.conn.execute(
+            "SELECT id, subject, intent, status FROM open_loops WHERE scope=?",
+            (src,),
+        ).fetchall():
+            key = (row["subject"], row["intent"])
+            if row["status"] == "open" and key in existing_loops:
+                report["skipped_duplicates"] += 1
+                continue
+            if not dry_run:
+                self.conn.execute("UPDATE open_loops SET scope=? WHERE id=?", (dst, int(row["id"])))
+            if row["status"] == "open":
+                existing_loops.add(key)
+            report["open_loops"] += 1
+
+        # 3. episodes：按归一化摘要跳过目标里已存在的 active 重复
+        existing_eps = {
+            normalize_episode_summary(r["summary"])
+            for r in self.conn.execute(
+                "SELECT summary FROM episodes WHERE scope=? AND status='active'",
+                (dst,),
+            ).fetchall()
+        }
+        for row in self.conn.execute(
+            "SELECT id, summary, status FROM episodes WHERE scope=?",
+            (src,),
+        ).fetchall():
+            canon = normalize_episode_summary(row["summary"])
+            if row["status"] == "active" and canon and canon in existing_eps:
+                report["skipped_duplicates"] += 1
+                continue
+            if not dry_run:
+                self.conn.execute("UPDATE episodes SET scope=? WHERE id=?", (dst, int(row["id"])))
+            if row["status"] == "active" and canon:
+                existing_eps.add(canon)
+            report["episodes"] += 1
+
+        # 4. proactive_messages：直接随 scope 迁移
+        proactive_rows = self.conn.execute(
+            "SELECT id FROM proactive_messages WHERE scope=?", (src,)
+        ).fetchall()
+        for row in proactive_rows:
+            if not dry_run:
+                self.conn.execute(
+                    "UPDATE proactive_messages SET scope=? WHERE id=?", (dst, int(row["id"]))
+                )
+            report["proactive_messages"] += 1
+
+        if not dry_run:
+            self.conn.commit()
+        return report
 
     def get_proactive(self, message_id: int) -> dict | None:
         row = self.conn.execute("SELECT * FROM proactive_messages WHERE id=?", (message_id,)).fetchone()

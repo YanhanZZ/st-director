@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 import re
 
 # 谓词是「说话这个动作」而不是「用户是什么样的人」
@@ -36,6 +37,16 @@ SPEECH_ACT_PREDICATES = {
     "说", "说话", "说话者", "陈述", "表示", "提到", "提及", "询问", "问", "回答", "答",
     "知道", "听说", "认为", "觉得", "声称", "表达", "描述", "评价", "评论", "吐槽",
 }
+
+# 一次性互动动作 / 天气 / 记忆确认元问句，绝不是用户的长期档案事实
+# （真实库曾把「捏捏你的脸 / 揣大衣兜里 / 下雨 / 养的那只狗」抽成 predicate=动作/天气/是否记得）
+TRANSIENT_ACTION_PREDICATES = {"动作", "行为", "互动", "天气", "气温", "气候"}
+META_QUESTION_PREDICATES = {"是否记得", "记不记得", "还记得"}
+
+# 待办意图里出现明显疑问词，说明是提问而不是可跟进的计划（如「去哪座寺庙化缘」）
+OPEN_LOOP_QUESTION_MARKERS = ("?", "？", "哪座", "哪里", "哪儿", "什么", "怎么", "为何", "为什么", "吗", "嘛")
+# 纯戏谑/无具体目标的单动词短语，不应作为定时待办入库并触发主动提醒
+RP_GAG_INTENTS = {"逃跑", "跑路", "发呆", "摸鱼", "躺平", "溜了", "溜达"}
 
 # 抽取提示词 few-shot 例子里出现过的具体内容。模型会照抄它们（实测在无关轮次里
 # 凭空抽出「周五面试 due=2026-12-12」），所以这些词在原文里没出现时一律不算数。
@@ -93,6 +104,15 @@ _EPISODE_QUESTION_RE = re.compile(
 _EPISODE_USER_SUBJECT_RE = re.compile(r"^(?:用户|对方)")
 _EPISODE_QUESTION_SPEECH_ACT_RE = re.compile(
     r"^(?:用户|对方)(?:今天|今日|刚才|刚刚|现在|最近|这会儿)?(?:问|询问|提问|打听|反问)"
+)
+# 纯查时间 / 日期 / 天气等工具型短问句，不应作为长期近期事件入库（真实库曾连续两天写入「用户现在是几点钟」）
+_EPISODE_UTILITY_RE = re.compile(
+    r"^(?:用户|对方)?(?:今天|今日|刚才|刚刚|现在|此刻|目前)?(?:是|在问|问|想看|想知道)?(?:现在)?(?:是)?"
+    r"(?:几点|几点钟|几号|星期几|周几|礼拜几|什么时间|具体时间|什么日期|天气怎么样|天气如何|下雨了吗)"
+)
+_USER_UTILITY_QUERY_RE = re.compile(
+    r"^(?:请问|告诉我|我想知道|想知道|帮我看看)?(?:现在|今天|此刻)?(?:是)?"
+    r"(?:几点|几点钟|具体时间|具体的时间|几号|星期几|周几|礼拜几|什么时间|什么日期)[呀啊吗嘛呢？?。！!\s]*$"
 )
 
 # 陈述以「用户问 / 用户询问…」开头，属于把提问言语行为写进了事实
@@ -241,6 +261,31 @@ def _leaks_example(fact: dict, user_text: str) -> str | None:
     return None
 
 
+def repair_relative_due(
+    intent: str,
+    user_text: str,
+    due: str | None,
+    reference_date: date | None,
+) -> tuple[str | None, str | None]:
+    """纠正小模型把「明天/后天/大后天」错填成当天的 due 偏差。
+
+    返回 `(修正后的 due, 命中的相对词或 None)`；仅当 `due` 恰好等于 `reference_date`
+    且原文/意图明确不含「今天/今晚/今早」而含相对日期词时才修正，避免误伤多事件句子。
+    """
+    if not due or reference_date is None or due != reference_date.isoformat():
+        return due, None
+    blob = f"{intent} {user_text}"
+    if any(tok in blob for tok in ("今天", "今晚", "今早")):
+        return due, None
+    if "大后天" in blob and "明天" not in blob and "后天" not in blob.replace("大后天", ""):
+        return (reference_date + timedelta(days=3)).isoformat(), "大后天"
+    if "后天" in blob and "大后天" not in blob and "明天" not in blob:
+        return (reference_date + timedelta(days=2)).isoformat(), "后天"
+    if any(tok in blob for tok in ("明天", "明早", "明晚")) and "后天" not in blob:
+        return (reference_date + timedelta(days=1)).isoformat(), "明天"
+    return due, None
+
+
 def apply_guards(
     facts: list[dict],
     loops: list[dict],
@@ -257,6 +302,7 @@ def apply_guards(
     object_guard: bool = True,
     habit_guard: bool = True,
     kind_repair: bool = True,
+    reference_date: date | None = None,
 ) -> tuple[list[dict], list[dict], list[str]]:
     """返回 (保留的 facts, 保留的 loops, 告警)。不修改传入的对象。
 
@@ -289,6 +335,22 @@ def apply_guards(
             and normalize(statement).startswith(QUESTION_STATEMENT_PREFIXES)
         ):
             warnings.append(f"facts[{index}] 陈述是提问言语行为（{statement}），不是用户事实，已丢弃")
+            continue
+
+        if (
+            predicate_guard
+            and kind in ("user_fact", "user_preference")
+            and normalize(predicate) in TRANSIENT_ACTION_PREDICATES
+        ):
+            warnings.append(f"facts[{index}] 谓词「{predicate}」是瞬时互动动作或天气，不是长期事实，已丢弃")
+            continue
+
+        if (
+            predicate_guard
+            and kind in ("user_fact", "user_preference")
+            and normalize(predicate) in META_QUESTION_PREDICATES
+        ):
+            warnings.append(f"facts[{index}] 谓词「{predicate}」是记忆确认问句，不是用户事实，已丢弃")
             continue
 
         if (
@@ -382,6 +444,12 @@ def apply_guards(
             continue
         if habit_guard:
             text = str(user_text or "")
+            if any(marker in intent for marker in OPEN_LOOP_QUESTION_MARKERS):
+                warnings.append(f"open_loops[{index}] 意图含疑问词，不是待办计划，已丢弃：{intent}")
+                continue
+            if normalize(intent) in RP_GAG_INTENTS:
+                warnings.append(f"open_loops[{index}] 意图是戏谑/泛动词短语，不是真实待办，已丢弃：{intent}")
+                continue
             habitual = any(marker in text or marker in intent for marker in HABIT_MARKERS)
             committed = any(marker in text for marker in COMMITMENT_MARKERS)
             if habitual and not committed:
@@ -395,6 +463,13 @@ def apply_guards(
                 f"open_loops[{index}] 原文没有具体时间线索，due={loop['due']} 是编的，已置空：{intent}"
             )
             loop = {**loop, "due": None}
+        elif due_guard and loop.get("due") and reference_date is not None:
+            fixed_due, rel_word = repair_relative_due(intent, user_text, loop.get("due"), reference_date)
+            if rel_word and fixed_due != loop.get("due"):
+                warnings.append(
+                    f"open_loops[{index}] 含相对词「{rel_word}」，due 从 {loop['due']} 修正为 {fixed_due}：{intent}"
+                )
+                loop = {**loop, "due": fixed_due}
         kept_loops.append(loop)
 
     return kept_facts, kept_loops, warnings
@@ -406,13 +481,15 @@ def apply_episode_guards(
     *,
     second_person_question: bool = True,
     speech_act_question: bool = True,
+    utility_query: bool = True,
 ) -> tuple[list[dict], list[str]]:
     """对抽出的近期事件（episodes）做确定性护栏过滤。
 
-    拦截两类在真实对话库中高频出现的噪声：
+    拦截三类在真实对话库中高频出现的噪声：
     1. 第二人称问句错归因：用户问角色「你今天出去玩了嘛」（不含第一人称），
        小模型错写成「用户今天出去玩了」并注入回下一轮把角色带偏。
     2. 纯提问言语行为：「用户今天问天气」这类只记录“问过话”的噪声条目。
+    3. 工具型短问句：「现在几点钟」「今天星期几」等纯查时间/日期的问答，不是有价值的近期事件。
     """
     warnings: list[str] = []
     kept: list[dict] = []
@@ -424,10 +501,14 @@ def apply_episode_guards(
         and bool(_SECOND_PERSON_RE.search(text))
         and bool(_EPISODE_QUESTION_RE.search(text))
     )
+    is_utility_user_q = bool(text) and len(text) <= 18 and bool(_USER_UTILITY_QUERY_RE.match(text))
 
     for index, ep in enumerate(episodes or []):
         summary = str(ep.get("summary") or "").strip()
         if not summary:
+            continue
+        if utility_query and (is_utility_user_q or _EPISODE_UTILITY_RE.match(summary)):
+            warnings.append(f"episodes[{index}] 是纯工具型时间/日期问句（{summary}），不是近期事件，已丢弃")
             continue
         if speech_act_question and _EPISODE_QUESTION_SPEECH_ACT_RE.match(summary):
             warnings.append(f"episodes[{index}] 是纯提问言语行为（{summary}），不是近期事件，已丢弃")

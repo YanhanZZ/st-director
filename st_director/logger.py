@@ -30,12 +30,19 @@ def log_file_for(config: Config, iso_ts: str) -> Path:
 def write_turn(config: Config, record: dict) -> None:
     if not config.log_enabled:
         return
-    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     try:
         with _write_lock:
             path = log_file_for(config, record["ts_start"])
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
+            # 无缓冲二进制追加，避免文本缓冲把一行 JSON 拆成多次写入导致并发读到半行
+            with path.open("ab", buffering=0) as handle:
+                view = memoryview(payload)
+                written = 0
+                while written < len(payload):
+                    n = handle.write(view[written:])
+                    if not n:
+                        break
+                    written += n
     except OSError as err:
         print(f"[logger] 写轨迹日志失败: {err}", file=sys.stderr)

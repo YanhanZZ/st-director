@@ -162,8 +162,18 @@ def call_stream(path: str, payload=None):
 
 def all_records() -> list[dict]:
     files = sorted(STATE["log_dir"].glob("trajectory-*.jsonl"))
-    lines = [line for f in files for line in f.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return [json.loads(line) for line in lines]
+    records: list[dict] = []
+    for f in files:
+        raw = f.read_text(encoding="utf-8")
+        for line in raw.splitlines(keepends=True):
+            # 流式请求刚结束时日志可能仍在落盘：忽略尚未带换行的半行，交给 record_for 轮询重试
+            if not line.endswith("\n") or not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return records
 
 
 def record_for(marker: str, timeout: float = 10.0) -> dict:
