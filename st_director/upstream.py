@@ -15,6 +15,95 @@ CHAT_PATH = "/chat/completions"
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_OLLAMA_THINK_SUPPORT_CACHE: dict[tuple[str, str], bool | None] = {}
+
+
+def clear_ollama_probe_cache() -> None:
+    """清空 Ollama 模型模板探测缓存（供测试使用）。"""
+    _OLLAMA_THINK_SUPPORT_CACHE.clear()
+
+
+def resolve_reasoning_effort(spec: str, model: str | None) -> str:
+    """解析 `UPSTREAM_REASONING_EFFORT`：支持单值（如 `none`）或按模型映射（如 `qwen3:1.7b=none,qwen3:4b=`）。
+
+    按模型映射时，显式把某个模型设为空值（`qwen3:4b=`）表示该模型保持透传不注入；
+    可用 `*=<val>` 或 `default=<val>` 指定未列出模型的兜底值。
+    """
+    raw = str(spec or "").strip()
+    if not raw:
+        return ""
+    if "=" not in raw:
+        return raw
+
+    mapping: dict[str, str] = {}
+    for pair in raw.split(","):
+        if "=" not in pair:
+            continue
+        key, val = pair.split("=", 1)
+        k = key.strip()
+        if k:
+            mapping[k] = val.strip()
+
+    target = str(model or "").strip()
+    if target and target in mapping:
+        return mapping[target]
+    if "*" in mapping:
+        return mapping["*"]
+    if "default" in mapping:
+        return mapping["default"]
+    return ""
+
+
+def _ollama_origin(base_url: str) -> str:
+    """若 base_url 指向本机回环或 Ollama 默认端口 11434，返回其 origin，否则返回空串。"""
+    raw = str(base_url or "").strip()
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    if is_loopback_url(raw) or parsed.port == 11434:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return ""
+
+
+def ollama_supports_disable_thinking(config: Config, model: str | None) -> bool | None:
+    """探测本机 Ollama 模型模板是否真正支持关闭思考（带内存缓存）。
+
+    - 返回 `False`：确认模板硬编码 `<think>` 且不含 `$.Think`/`IsThinkSet` 条件（例如 Ollama `qwen3:4b`
+      Thinking-2507），此时传 `reasoning_effort="none"` 只会关闭 `<think>` 剥离器导致思考泄进正文。
+    - 返回 `True`：模板支持关思考或本身是非思考模型。
+    - 返回 `None`：非 Ollama / 探测失败（不阻断原配置）。
+    """
+    model_name = str(model or "").strip()
+    origin = _ollama_origin(getattr(config, "upstream_base_url", ""))
+    if not model_name or not origin:
+        return None
+    cache_key = (origin, model_name)
+    if cache_key in _OLLAMA_THINK_SUPPORT_CACHE:
+        return _OLLAMA_THINK_SUPPORT_CACHE[cache_key]
+
+    result: bool | None = None
+    try:
+        req = urllib.request.Request(
+            f"{origin}/api/show",
+            data=json.dumps({"name": model_name}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen_smart(req, timeout=1.5) as resp:
+            if getattr(resp, "status", 200) == 200:
+                payload = json.loads(resp.read().decode("utf-8"))
+                template = str(payload.get("template") or "")
+                if "<think>" in template:
+                    result = any(tok in template for tok in ("$.Think", ".Think", "IsThinkSet"))
+                elif template:
+                    result = True
+    except Exception:
+        result = None
+
+    _OLLAMA_THINK_SUPPORT_CACHE[cache_key] = result
+    return result
 
 
 def is_loopback_url(url: str) -> bool:
@@ -49,13 +138,25 @@ def apply_upstream_options(config: Config, body: dict) -> tuple[dict, list[str]]
     """按配置为对话热路径补充思考控制与最小 `max_tokens` 保底，返回 `(新请求体, 代理注入的字段名列表)`。
 
     - 不覆盖客户端已显式传入的 `reasoning_effort` / `chat_template_kwargs`。
+    - `UPSTREAM_REASONING_EFFORT` 支持单值或按模型映射（如 `qwen3:1.7b=none,qwen3:4b=`）。
+    - 当试图向本机 Ollama 注入关闭思考参数，但 `/api/show` 确认该模型模板硬编码 `<think>`
+      （如 `qwen3:4b` Thinking-2507）时，自动跳过注入，避免思考内容泄入正文。
     - 返回注入字段列表是为了在上游不支持该字段返回 400/422 时能只剥离代理注入的字段降级重试。
     """
     out = dict(body)
     injected: list[str] = []
 
+    model_name = out.get("model")
     disable_thinking = bool(getattr(config, "upstream_disable_thinking", False))
-    reasoning_effort = str(getattr(config, "upstream_reasoning_effort", "") or "").strip()
+    raw_effort = str(getattr(config, "upstream_reasoning_effort", "") or "").strip()
+    reasoning_effort = resolve_reasoning_effort(raw_effort, model_name)
+
+    wants_disable = disable_thinking or reasoning_effort.lower() == "none"
+    if wants_disable and ollama_supports_disable_thinking(config, model_name) is False:
+        disable_thinking = False
+        if reasoning_effort.lower() == "none":
+            reasoning_effort = ""
+
     if disable_thinking:
         if "chat_template_kwargs" not in out:
             out["chat_template_kwargs"] = {"enable_thinking": False}

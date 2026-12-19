@@ -229,6 +229,7 @@ def run_extract(
     max_attempts: int = 0,
     records=None,
     force: bool = False,
+    should_continue=None,
 ) -> Report:
     """config 只需要有 log_dir 和 memory_db 两个属性，测试里可以用 SimpleNamespace 顶替。"""
     directory = Path(log_dir) if log_dir else Path(config.log_dir)
@@ -237,6 +238,8 @@ def run_extract(
         raise ValueError(f"--since 不是合法时间：{since}（用 2026-12-07T08:00:00Z 这种格式）")
 
     report = Report(log_dir=str(directory), dry_run=dry_run)
+    if should_continue is not None and not should_continue():
+        return report
     store = MemoryStore(config.memory_db)
     call = llm or make_llm(config)
     try:
@@ -267,6 +270,8 @@ def run_extract(
                 report.skipped["超过 --limit"] = report.skipped.get("超过 --limit", 0) + 1
                 continue
 
+            if records is not None and should_continue is not None and not should_continue():
+                break
             result = extract_turn(
                 store,
                 record,
@@ -290,6 +295,9 @@ def run_extract(
                     print(f"    error   {clip_error(result.error)}")
             if cursor is not None and limit and len(report.results) >= limit:
                 # 达成 batch 上限立刻停止拉取下一行，保证 LogCursor 停在下一条记录的起点
+                break
+            if should_continue is not None and not should_continue():
+                # 前台对话已发起，立刻让路并保持 LogCursor 停在下一条记录的起点
                 break
     finally:
         store.close()

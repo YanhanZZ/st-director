@@ -236,12 +236,12 @@ def repetition_similarity(
 
 def check_repetition(
     text: str,
-    previous_assistant: str | None,
+    previous_assistant: str | list[str] | tuple[str, ...] | None,
     *,
     threshold: float = DEFAULT_REPETITION_THRESHOLD,
     prefix_mode: bool = False,
 ) -> list[Finding]:
-    """检测回复是否与上一条助手回复高度复读。
+    """检测回复是否与最近几条助手回复高度复读（支持单条或最近多条列表，兼容 A-B-A 隔轮复读）。
 
     - `threshold <= 0` 时关闭检测。
     - 流式首段模式要求更严格（`max(threshold, 0.85)` 且归一化后至少 32 字），避免角色固定开场白误杀。
@@ -249,18 +249,33 @@ def check_repetition(
     """
     if threshold <= 0 or not previous_assistant:
         return []
-    score = repetition_similarity(text, previous_assistant, prefix_mode=prefix_mode)
+    if isinstance(previous_assistant, str):
+        candidates = [previous_assistant]
+    else:
+        candidates = [str(item) for item in previous_assistant if isinstance(item, str) and item.strip()]
+    if not candidates:
+        return []
+
+    score = 0.0
+    best_idx = 0
+    for idx, cand in enumerate(candidates):
+        cur_score = repetition_similarity(text, cand, prefix_mode=prefix_mode)
+        if cur_score > score:
+            score = cur_score
+            best_idx = idx
     if score <= 0.0:
         return []
 
     hard_threshold = max(float(threshold), 0.85) if prefix_mode else float(threshold)
     snippet = str(text or "").strip()[:40] or None
+    who = "上一条助手回复" if best_idx == 0 else f"前第 {best_idx + 1} 条助手回复"
     if score >= hard_threshold:
+        label = "高度复读" if best_idx == 0 else "隔轮复读"
         return [
             Finding(
                 "repetition",
                 "hard",
-                f"与上一条助手回复高度复读（相似度 {score:.2f}）",
+                f"与{who}{label}（相似度 {score:.2f}）",
                 snippet,
             )
         ]
@@ -272,7 +287,7 @@ def check_repetition(
                 Finding(
                     "repetition",
                     "soft",
-                    f"与上一条助手回复较相似（相似度 {score:.2f}）",
+                    f"与{who}较相似（相似度 {score:.2f}）",
                     snippet,
                 )
             ]
@@ -284,14 +299,14 @@ def review(
     *,
     level: str = "standard",
     input_decision: dict | None = None,
-    previous_assistant: str | None = None,
+    previous_assistant: str | list[str] | tuple[str, ...] | None = None,
     repetition_threshold: float = DEFAULT_REPETITION_THRESHOLD,
     prefix_mode: bool = False,
 ) -> Review:
     """审一条回复。
 
     - `input_decision` 是输入侧的安全判定（`safety.Decision.as_signal()` 的形状），用来检查安全闭环。
-    - `previous_assistant` 是上一轮助手回复文本；提供时检查多轮自复读。
+    - `previous_assistant` 是上一轮或最近几轮助手回复文本（str 或列表）；提供时检查相邻及隔轮多轮自复读。
     - `prefix_mode=True` 用于流式首段缓冲审核，仅按更严格的前缀规则检查复读。
     """
     text = str(text or "")
@@ -321,7 +336,7 @@ def is_blocked(
     *,
     level: str = "standard",
     input_decision: dict | None = None,
-    previous_assistant: str | None = None,
+    previous_assistant: str | list[str] | tuple[str, ...] | None = None,
     repetition_threshold: float = DEFAULT_REPETITION_THRESHOLD,
     prefix_mode: bool = False,
 ) -> bool:
