@@ -100,6 +100,7 @@ class Config:
     memory_extract_assistant: bool
     memory_auto: bool
     memory_poll_seconds: float
+    background_idle_seconds: float
     memory_max_attempts: int
     memory_batch: int
     memory_inject: bool
@@ -231,6 +232,7 @@ class Config:
             "memory_contextual_query": self.memory_contextual_query,
             "memory_graph_expand": self.memory_graph_expand,
             "memory_poll_seconds": self.memory_poll_seconds,
+            "background_idle_seconds": self.background_idle_seconds,
             "memory_guard_grounding": self.memory_guard_grounding,
             "memory_guard_grounding_facts": self.memory_guard_grounding_facts,
             "memory_guard_predicate": self.memory_guard_predicate,
@@ -335,6 +337,8 @@ def load_config() -> Config:
         memory_extract_assistant=_bool(env.get("MEMORY_EXTRACT_ASSISTANT"), False),
         memory_auto=_bool(env.get("MEMORY_AUTO"), True),
         memory_poll_seconds=_num(env.get("MEMORY_POLL_SECONDS"), 20.0),
+        # 前台对话结束后静默多少秒才允许后台 memory / proactive worker 调模型，避免连续聊天时抢 GPU/显存
+        background_idle_seconds=max(0.0, float(_num(env.get("BACKGROUND_IDLE_SECONDS"), 15.0))),
         memory_max_attempts=_num(env.get("MEMORY_MAX_ATTEMPTS"), 3),
         memory_batch=_num(env.get("MEMORY_BATCH"), 2),
         memory_inject=_bool(env.get("MEMORY_INJECT"), True),

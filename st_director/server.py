@@ -180,7 +180,8 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
 
     config: Config  # 由 create_server 注入
-    inflight = 0  # 正在处理的对话请求数，后台抽取靠它判断是否空闲
+    inflight = 0  # 正在处理的对话请求数，后台 worker 靠它判断是否空闲（必须操作 Handler 类属性，不能写 BoundHandler）
+    last_chat_finished_at = 0.0  # 最近一次前台对话结束的单调时钟时间戳，用于错峰冷却窗口
     inflight_lock = threading.Lock()
 
     def log_message(self, fmt: str, *args) -> None:
@@ -725,13 +726,14 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- chat/completions ----------
 
     def _handle_chat(self, incoming: dict) -> None:
-        with type(self).inflight_lock:
-            type(self).inflight += 1
+        with Handler.inflight_lock:
+            Handler.inflight += 1
         try:
             self._handle_chat_inner(incoming)
         finally:
-            with type(self).inflight_lock:
-                type(self).inflight -= 1
+            with Handler.inflight_lock:
+                Handler.inflight = max(0, Handler.inflight - 1)
+                Handler.last_chat_finished_at = time.monotonic()
 
     def _handle_chat_inner(self, incoming: dict) -> None:
         config = self.config
@@ -910,7 +912,7 @@ class Handler(BaseHTTPRequestHandler):
         # 输出侧审核 + 可选重试。必须在把响应发给客户端**之前**做完：
         # 流式路径只能在首段缓冲窗口内重试（见 _stream_to_client）。
         if config.output_review_enabled:
-            prev_assistant = self._last_assistant_text(forward_body.get("messages"))
+            prev_assistant = self._recent_assistant_texts(forward_body.get("messages"))
             review_result = self._review_output(record, previous_assistant=prev_assistant)
             if review_result.get("blocked"):
                 raw, record = self._maybe_retry(
@@ -1045,14 +1047,10 @@ class Handler(BaseHTTPRequestHandler):
         return raw2, record
 
     @staticmethod
-    def _last_assistant_text(messages: list | None) -> str:
-        """从对话上下文里提取上一条助手回复文本（用于多轮自复读检测）。
-
-        只看最后一条 `user` 消息之前的最近一条非空 `assistant` 消息，
-        避免把 ST 续写（Continue / prefill）末尾的 `assistant` 当作上一轮回复。
-        """
-        if not isinstance(messages, list) or not messages:
-            return ""
+    def _recent_assistant_texts(messages: list | None, limit: int = 3) -> list[str]:
+        """提取最后一条 user 之前最近 `limit` 条非空助手回复（按从近到远排序），用于相邻及隔轮（A-B-A）复读检测。"""
+        if not isinstance(messages, list) or not messages or limit <= 0:
+            return []
         last_user_idx = -1
         for idx in range(len(messages) - 1, -1, -1):
             msg = messages[idx]
@@ -1060,6 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                 last_user_idx = idx
                 break
         search_end = last_user_idx if last_user_idx >= 0 else len(messages)
+        found: list[str] = []
         for idx in range(search_end - 1, -1, -1):
             msg = messages[idx]
             if not isinstance(msg, dict) or msg.get("role") != "assistant":
@@ -1077,8 +1076,20 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 text = ""
             if text:
-                return text
-        return ""
+                found.append(text)
+                if len(found) >= limit:
+                    break
+        return found
+
+    @staticmethod
+    def _last_assistant_text(messages: list | None) -> str:
+        """从对话上下文里提取上一条助手回复文本（用于多轮自复读检测）。
+
+        只看最后一条 `user` 消息之前的最近一条非空 `assistant` 消息，
+        避免把 ST 续写（Continue / prefill）末尾的 `assistant` 当作上一轮回复。
+        """
+        recent = Handler._recent_assistant_texts(messages, limit=1)
+        return recent[0] if recent else ""
 
     @staticmethod
     def _build_retry_body(
@@ -1133,7 +1144,9 @@ class Handler(BaseHTTPRequestHandler):
                 retry_body["presence_penalty"] = 0.8
         return retry_body
 
-    def _review_output(self, record: dict, *, previous_assistant: str | None = None) -> dict:
+    def _review_output(
+        self, record: dict, *, previous_assistant: str | list[str] | None = None
+    ) -> dict:
         """输出侧审核。只检测，不改台词。
 
         两条路径都要过这一关：流式和非流式。非流式还能重试（见 _maybe_retry），
@@ -1148,7 +1161,7 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
         if previous_assistant is None:
-            previous_assistant = self._last_assistant_text((record.get("request") or {}).get("messages"))
+            previous_assistant = self._recent_assistant_texts((record.get("request") or {}).get("messages"))
 
         try:
             from .review import DEFAULT_REPETITION_THRESHOLD, review as review_output
@@ -1198,7 +1211,7 @@ class Handler(BaseHTTPRequestHandler):
         raw: bytes,
         ts_start: float,
         *,
-        previous_assistant: str | None = None,
+        previous_assistant: str | list[str] | None = None,
     ):
         """输出侧审核不通过时，重新请求一次上游。
 
@@ -1220,7 +1233,7 @@ class Handler(BaseHTTPRequestHandler):
         from .review import DEFAULT_REPETITION_THRESHOLD, review as review_output
 
         if previous_assistant is None:
-            previous_assistant = self._last_assistant_text(forward_body.get("messages"))
+            previous_assistant = self._recent_assistant_texts(forward_body.get("messages"))
         rep_threshold = float(
             getattr(config, "output_repetition_threshold", DEFAULT_REPETITION_THRESHOLD)
         )
@@ -1489,11 +1502,11 @@ class Handler(BaseHTTPRequestHandler):
         empty_retry_enabled = (
             bool(getattr(config, "output_empty_retry_enabled", True)) and forward_body is not None
         )
-        prev_assistant = self._last_assistant_text(
+        prev_assistant = self._recent_assistant_texts(
             (forward_body or {}).get("messages") if isinstance(forward_body, dict) else None
         )
         if not prev_assistant:
-            prev_assistant = self._last_assistant_text((record.get("request") or {}).get("messages"))
+            prev_assistant = self._recent_assistant_texts((record.get("request") or {}).get("messages"))
 
         assembler = SseAssembler()
         buffering = buffer_chars > 0
@@ -1784,7 +1797,21 @@ def create_server(config: Config) -> ThreadingHTTPServer:
 
 
 def _inflight() -> int:
-    return Handler.inflight
+    with Handler.inflight_lock:
+        return Handler.inflight
+
+
+def _background_can_run(config: Config, *, now: float | None = None) -> bool:
+    """前后台错峰让路判定：无前台对话进行中，且距离上一轮对话结束已满静默冷却窗口才允许后台调模型。"""
+    idle_s = max(0.0, float(getattr(config, "background_idle_seconds", 0.0) or 0.0))
+    cur = time.monotonic() if now is None else now
+    with Handler.inflight_lock:
+        if Handler.inflight > 0:
+            return False
+        finished_at = Handler.last_chat_finished_at
+    if idle_s > 0.0 and finished_at > 0.0 and (cur - finished_at) < idle_s:
+        return False
+    return True
 
 
 def run(config: Config) -> int:
@@ -1800,7 +1827,7 @@ def run(config: Config) -> int:
             target=run_proactive_worker,
             kwargs={
                 "config": config,
-                "should_run": lambda: _inflight() == 0,
+                "should_run": lambda: _background_can_run(config),
                 "stop": stop,
                 "on_report": lambda text: print(text, file=sys.stderr, flush=True),
             },
@@ -1813,7 +1840,7 @@ def run(config: Config) -> int:
             target=run_worker,
             kwargs={
                 "config": config,
-                "should_run": lambda: _inflight() == 0,
+                "should_run": lambda: _background_can_run(config),
                 "stop": stop,
                 "on_report": lambda text: print(text, file=sys.stderr, flush=True),
             },

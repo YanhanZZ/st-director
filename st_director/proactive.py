@@ -335,24 +335,29 @@ def run_worker(
                             if on_report:
                                 on_report(f"[proactive] 排队一条主动消息：{item['intent']}（{item['reason']}）")
                             if config.proactive_draft and row and not row.get("draft"):
-                                try:
-                                    draft = draft_message(config, row)
-                                    store.set_proactive_draft(item["id"], draft)
-                                    item["draft"] = draft
-                                except Exception as err:
-                                    print(f"[proactive] 拟稿出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
+                                if should_run():
+                                    try:
+                                        draft = draft_message(config, row)
+                                        store.set_proactive_draft(item["id"], draft)
+                                        item["draft"] = draft
+                                    except Exception as err:
+                                        print(f"[proactive] 拟稿出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
+                                else:
+                                    # 前台对话刚好进来，本周期暂缓拟稿与送达，等下一轮空闲再处理
+                                    row = None
                             # 真实送达：webhook / macOS 通知。失败只记一行，不影响主流程。
-                            try:
-                                from .delivery import deliver
+                            if row is not None:
+                                try:
+                                    from .delivery import deliver
 
-                                for outcome in deliver(config, item):
-                                    if outcome["ok"]:
-                                        store.mark_delivered(item["id"], outcome["via"], outcome["detail"])
-                                    if on_report:
-                                        mark = "已送达" if outcome["ok"] else "送达失败"
-                                        on_report(f"[proactive] {mark}（{outcome['via']}）：{outcome['detail']}")
-                            except Exception as err:
-                                print(f"[proactive] 送达出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
+                                    for outcome in deliver(config, item):
+                                        if outcome["ok"]:
+                                            store.mark_delivered(item["id"], outcome["via"], outcome["detail"])
+                                        if on_report:
+                                            mark = "已送达" if outcome["ok"] else "送达失败"
+                                            on_report(f"[proactive] {mark}（{outcome['via']}）：{outcome['detail']}")
+                                except Exception as err:
+                                    print(f"[proactive] 送达出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
         except Exception as err:  # 崩了不能带走代理
             print(f"[proactive] 出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
         if max_cycles is not None:

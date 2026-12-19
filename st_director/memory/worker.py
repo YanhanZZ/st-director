@@ -63,6 +63,7 @@ def run_worker(
                     limit=config.memory_batch,
                     cursor=cursor,
                     llm=call,
+                    should_continue=should_run,
                 )
                 pending.extend(r.record for r in fresh.results if r.status in FAILED and r.record)
 
@@ -74,8 +75,9 @@ def run_worker(
                         retry_failed=True,
                         max_attempts=config.memory_max_attempts,
                         llm=call,
+                        should_continue=should_run,
                     )
-                    if retryable
+                    if retryable and should_run()
                     else None
                 )
                 if retried is not None:

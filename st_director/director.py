@@ -13,6 +13,7 @@ Phase 2 起 before_request 负责把检索到的长期记忆注入请求：
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
@@ -237,6 +238,45 @@ def resolve_scope(body: dict, config=None, header_scope: str = "") -> str:
     return "default"
 
 
+def _extract_repeated_phrase(a: str, b: str, *, min_len: int = 6, max_len: int = 24) -> str:
+    """从两条重复回复的开头或正文中抽出最具代表性的公共套话片段（用于动态禁用提示）。"""
+    head_a = " ".join(str(a or "").split())[:80]
+    head_b = " ".join(str(b or "").split())[:80]
+    if not head_a or not head_b:
+        return ""
+    match = difflib.SequenceMatcher(None, head_a, head_b, autojunk=False).find_longest_match(
+        0, len(head_a), 0, len(head_b)
+    )
+    if match.size < min_len:
+        return ""
+    phrase = head_a[match.a : match.a + match.size].strip(" \t\r\n*\"'“”‘’()（）[]【】，。！？、；：~～…—·-")
+    if len(phrase) < min_len:
+        return ""
+    if len(phrase) > max_len:
+        phrase = phrase[:max_len].rstrip("，。！？、；：* ")
+    return phrase
+
+
+def _build_anticliche_hint(groove: dict) -> str:
+    """按检测结果生成「表达微调」导演提示，命中具体套话片段时明确点名禁用。"""
+    phrases = [p for p in (groove.get("repeated_phrases") or []) if isinstance(p, str) and p.strip()]
+    if not phrases and groove.get("repeated_phrase"):
+        phrases = [str(groove["repeated_phrase"]).strip()]
+    pair_gap = int(groove.get("pair_gap") or 1)
+    if phrases:
+        quoted = "、".join(f"「{p}」" for p in phrases[:2])
+        if pair_gap > 1:
+            return (
+                f"【表达微调】最近几轮回复已出现隔轮循环的套路化重复（尤其反复使用{quoted}等固定开场/意象）。"
+                "本轮严禁再使用上述动作描写或句式，请换一种全新的表达方式，直接紧扣对方最新这句话自然接话。"
+            )
+        return (
+            f"【表达微调】前几轮回复的开头动作与意象已出现套路化重复（如{quoted}）。"
+            "本轮严禁再使用上述动作描写或口头禅，请换一种全新的表达方式，直接紧扣对方最新这句话自然接话。"
+        )
+    return _ANTICLICHE_HINT
+
+
 def detect_cliche_groove(
     messages: list | None,
     *,
@@ -244,12 +284,14 @@ def detect_cliche_groove(
     opening_threshold: float = 0.45,
     opening_chars: int = 34,
     min_opening_chars: int = 16,
+    window: int = 4,
 ) -> dict | None:
-    """检测最近两轮助手回复是否陷入开场动作或句式套路化（零模型、零延迟）。
+    """检测最近几轮助手回复是否陷入相邻或隔轮（A-B-A）开场动作/句式套路化（零模型、零延迟）。
 
+    扫描最后一条 user 之前的最近 `window`（默认 4）条非空助手回复，对窗口内所有配对做两两比对：
     - 整体 3-gram 相似度 >= `overall_threshold`，或
     - 归一化后的前 `opening_chars` 字开场白 3-gram 相似度 >= `opening_threshold`
-    命中时返回诊断 dict，供 `before_request` 注入轻量「表达微调」导演提示。
+    命中时返回诊断 dict（含 `pair_gap` 与抽出的 `repeated_phrases`），供 `before_request` 注入针对性微调提示。
     """
     if not isinstance(messages, list) or len(messages) < 3:
         return None
@@ -265,6 +307,7 @@ def detect_cliche_groove(
     if last_user_idx < 0:
         return None
 
+    limit = max(2, int(window))
     assts: list[str] = []
     for idx in range(last_user_idx - 1, -1, -1):
         msg = messages[idx]
@@ -272,29 +315,45 @@ def detect_cliche_groove(
             text = content_to_text(msg.get("content")).strip()
             if text:
                 assts.append(text)
-                if len(assts) >= 2:
+                if len(assts) >= limit:
                     break
     if len(assts) < 2:
         return None
 
-    prev1, prev2 = assts[0], assts[1]
-    overall = repetition_similarity(prev1, prev2, prefix_mode=False)
+    best_hit: tuple[float, int, int, float, float] | None = None
+    phrases: list[str] = []
+    for i in range(len(assts)):
+        for j in range(i + 1, len(assts)):
+            a, b = assts[i], assts[j]
+            overall = repetition_similarity(a, b, prefix_mode=False)
+            n1 = _normalize_for_repetition(a)[:opening_chars]
+            n2 = _normalize_for_repetition(b)[:opening_chars]
+            opening = 0.0
+            if len(n1) >= min_opening_chars and len(n2) >= min_opening_chars:
+                g1, g2 = _char_ngrams(n1), _char_ngrams(n2)
+                union = g1 | g2
+                if union:
+                    opening = len(g1 & g2) / len(union)
+            if overall >= overall_threshold or opening >= opening_threshold:
+                score = max(overall, opening)
+                phrase = _extract_repeated_phrase(a, b)
+                if phrase and not any(phrase in existing or existing in phrase for existing in phrases):
+                    phrases.append(phrase)
+                if best_hit is None or score > best_hit[0] or (score == best_hit[0] and i < best_hit[1]):
+                    best_hit = (score, i, j, overall, opening)
 
-    n1 = _normalize_for_repetition(prev1)[:opening_chars]
-    n2 = _normalize_for_repetition(prev2)[:opening_chars]
-    opening = 0.0
-    if len(n1) >= min_opening_chars and len(n2) >= min_opening_chars:
-        g1, g2 = _char_ngrams(n1), _char_ngrams(n2)
-        union = g1 | g2
-        if union:
-            opening = len(g1 & g2) / len(union)
-
-    if overall >= overall_threshold or opening >= opening_threshold:
-        return {
+    if best_hit is not None:
+        _, bi, bj, best_overall, best_opening = best_hit
+        result: dict = {
             "triggered": True,
-            "similarity": round(overall, 3),
-            "opening_similarity": round(opening, 3),
+            "similarity": round(best_overall, 3),
+            "opening_similarity": round(best_opening, 3),
+            "pair_gap": bj - bi,
         }
+        if phrases:
+            result["repeated_phrase"] = phrases[0]
+            result["repeated_phrases"] = phrases[:2]
+        return result
     return None
 
 
@@ -466,16 +525,17 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
         except Exception as err:  # 注入失败不能影响对话
             notes.append({"memory_error": f"{type(err).__name__}: {err}"})
 
-    # 抗套路微调：连续两轮回复出现高度相似开场动作/句式时，注入极短导演提示打断复读惯性
+    # 抗套路微调：最近几轮回复出现相邻或隔轮（A-B-A）相似开场动作/句式时，注入针对性导演提示打断复读惯性
     try:
         if config is not None and getattr(config, "director_anticliche_enabled", True):
             groove = detect_cliche_groove(body.get("messages"))
             if groove is not None:
                 inject_pos = getattr(config, "inject_position", "tail_system")
+                hint = _build_anticliche_hint(groove)
                 body = {
                     **body,
                     "messages": inject_system_messages(
-                        body.get("messages") or [], [_ANTICLICHE_HINT], position=inject_pos
+                        body.get("messages") or [], [hint], position=inject_pos
                     ),
                 }
                 notes.append({"anti_cliche": groove})
