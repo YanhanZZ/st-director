@@ -1008,7 +1008,7 @@ function renderProactive(messages) {
                 el('div', { text: message.intent }),
                 el('div', {
                     class: 'std-item-meta',
-                    text: `${message.due ? '日期 ' + message.due + ' · ' : ''}${message.kind}`,
+                    text: `${message.scope && message.scope !== 'default' ? '角色 ' + message.scope + ' · ' : ''}${message.due ? '日期 ' + message.due + ' · ' : ''}${message.kind}`,
                 }),
                 el('div', { class: 'std-item-meta', text: message.directive }),
                 message.draft ? el('div', { class: 'std-draft', text: '草稿：' + message.draft }) : null,

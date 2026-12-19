@@ -42,6 +42,7 @@ class Candidate:
     due: str | None
     directive: str
     reason: str
+    scope: str = "default"
 
 
 def parse_quiet_hours(spec: str) -> tuple[int, int] | None:
@@ -167,12 +168,13 @@ def find_candidates(
     *,
     now: datetime | None = None,
     today: date | None = None,
+    scope: str = "",
 ) -> list[Candidate]:
     """找出到点 / 逾期的未闭合事件。还没到期的、已经提够次数的都不算。"""
     now = now or datetime.now(timezone.utc)
     today = today or local(now).date()  # 到期日按本地日期算
     candidates: list[Candidate] = []
-    for loop in store.list_open_loops("open", limit=200):
+    for loop in store.list_open_loops("open", limit=200, scope=scope):
         due = loop.get("due")
         if not due:
             continue  # 没有日期的事没法定时，只能等用户自己提
@@ -197,6 +199,7 @@ def find_candidates(
                 due=str(due),
                 directive=build_directive(loop["intent"], str(due), kind=kind, today=today),
                 reason=f"{'逾期' if overdue > 0 else '今天到期'} {overdue} 天" if overdue else "今天到期",
+                scope=str(loop.get("scope") or "default"),
             )
         )
     return candidates
@@ -209,10 +212,11 @@ def plan(
     now: datetime | None = None,
     today: date | None = None,
     force: bool = False,
+    scope: str = "",
 ) -> dict:
     """把到点的事件排成待发的主动消息。返回 {created, skipped, reason}。"""
     now = now or datetime.now(timezone.utc)
-    candidates = find_candidates(config, store, now=now, today=today)
+    candidates = find_candidates(config, store, now=now, today=today, scope=scope)
     if not candidates:
         return {"created": [], "skipped": [], "reason": "没有到点的未闭合事件"}
 
@@ -231,6 +235,7 @@ def plan(
             due=candidate.due,
             directive=candidate.directive,
             created_at=created_at,
+            scope=candidate.scope,
         )
         created.append({"id": message_id, **candidate.__dict__})
     return {
@@ -243,11 +248,39 @@ def plan(
 _INJECTED_SYSTEM_TAGS = ("【长期记忆】", "【关系状态】", "【安全边界", "【表达微调】", "【前情提要】", "【当前时间】")
 
 
+def _extract_persona_from_record(record: dict) -> str:
+    systems = []
+    for m in (record.get("request") or {}).get("messages") or []:
+        if not isinstance(m, dict) or m.get("role") != "system":
+            continue
+        s = str(m.get("content") or "")
+        if "[Example Chat]" in s or "[Start a new Chat]" in s:
+            break
+        if any(tag in s for tag in _INJECTED_SYSTEM_TAGS):
+            continue
+        systems.append(s)
+    return "\n\n".join(systems)
+
+
+def _record_matches_scope(record: dict, target_scope: str) -> bool:
+    from .director import extract_character_name
+
+    client_scope = str((record.get("client") or {}).get("scope") or "").strip()
+    if client_scope and client_scope == target_scope:
+        return True
+    messages = (record.get("request") or {}).get("messages") or []
+    char_name = extract_character_name(messages)
+    return bool(char_name and char_name == target_scope)
+
+
 def draft_message(config: Config, message: dict, *, llm=None) -> str:
-    """按最近一次轨迹里的角色设定拟一稿台词。没有轨迹就用中性口吻。"""
+    """按对应角色 scope（优先）或最近一次轨迹里的角色设定拟一稿台词。没有轨迹就用中性口吻。"""
     from .upstream import open_upstream, resolve_model
 
+    target_scope = str(message.get("scope") or "default").strip()
+    want_scoped = bool(target_scope and target_scope != "default")
     persona = ""
+    fallback_persona = ""
     for path in sorted(Path(config.log_dir).glob("trajectory-*.jsonl"), reverse=True):
         try:
             lines = path.read_text(encoding="utf-8").strip().splitlines()
@@ -258,21 +291,18 @@ def draft_message(config: Config, message: dict, *, llm=None) -> str:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            systems = []
-            for m in (record.get("request") or {}).get("messages") or []:
-                if not isinstance(m, dict) or m.get("role") != "system":
-                    continue
-                s = str(m.get("content") or "")
-                if "[Example Chat]" in s or "[Start a new Chat]" in s:
-                    break
-                if any(tag in s for tag in _INJECTED_SYSTEM_TAGS):
-                    continue
-                systems.append(s)
-            persona = "\n\n".join(systems)
-            if persona:
+            cand = _extract_persona_from_record(record)
+            if not cand:
+                continue
+            if not fallback_persona:
+                fallback_persona = cand
+            if not want_scoped or _record_matches_scope(record, target_scope):
+                persona = cand
                 break
         if persona:
             break
+    if not persona:
+        persona = fallback_persona
 
     messages = [
         {
@@ -328,36 +358,59 @@ def run_worker(
             if should_run():
                 with MemoryStore(config.memory_db) as store:
                     result = plan(config, store)
+                    target_row = None
+                    reason_text = ""
                     if result["created"]:
                         item = result["created"][0]
-                        row = store.get_proactive(item["id"])
-                        if not (row and row.get("delivered_at")):
-                            if on_report:
-                                on_report(f"[proactive] 排队一条主动消息：{item['intent']}（{item['reason']}）")
-                            if config.proactive_draft and row and not row.get("draft"):
-                                if should_run():
-                                    try:
-                                        draft = draft_message(config, row)
-                                        store.set_proactive_draft(item["id"], draft)
-                                        item["draft"] = draft
-                                    except Exception as err:
-                                        print(f"[proactive] 拟稿出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
-                                else:
-                                    # 前台对话刚好进来，本周期暂缓拟稿与送达，等下一轮空闲再处理
-                                    row = None
-                            # 真实送达：webhook / macOS 通知。失败只记一行，不影响主流程。
-                            if row is not None:
-                                try:
-                                    from .delivery import deliver
+                        target_row = store.get_proactive(item["id"])
+                        reason_text = str(item.get("reason") or "")
+                    elif config.proactive_draft:
+                        # 上一轮因前台让路或拟稿超时而暂缓送达的消息，在空闲周期自动补拟稿并送达
+                        undelivered = store.list_undelivered_pending(limit=1)
+                        if undelivered:
+                            target_row = undelivered[0]
 
-                                    for outcome in deliver(config, item):
-                                        if outcome["ok"]:
-                                            store.mark_delivered(item["id"], outcome["via"], outcome["detail"])
-                                        if on_report:
-                                            mark = "已送达" if outcome["ok"] else "送达失败"
-                                            on_report(f"[proactive] {mark}（{outcome['via']}）：{outcome['detail']}")
+                    if target_row and not target_row.get("delivered_at"):
+                        if on_report and result["created"]:
+                            on_report(f"[proactive] 排队一条主动消息：{target_row['intent']}（{reason_text}）")
+                        ready_to_deliver = True
+                        if config.proactive_draft and not (target_row.get("draft") or "").strip():
+                            if not should_run():
+                                # 前台对话刚好进来，本周期暂缓拟稿与送达，等下一轮空闲再处理
+                                ready_to_deliver = False
+                            else:
+                                try:
+                                    draft = (draft_message(config, target_row) or "").strip()
+                                    if draft:
+                                        store.set_proactive_draft(target_row["id"], draft)
+                                        target_row["draft"] = draft
+                                    else:
+                                        ready_to_deliver = False
+                                        print(
+                                            f"[proactive] 拟稿为空，暂缓送达 #{target_row['id']}（避免裸发导演指令）",
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
                                 except Exception as err:
-                                    print(f"[proactive] 送达出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
+                                    ready_to_deliver = False
+                                    print(
+                                        f"[proactive] 拟稿出错，暂缓送达 #{target_row['id']}：{type(err).__name__}: {err}",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                        # 真实送达：webhook / macOS 通知。开启拟稿时绝不裸发原始导演指令。
+                        if ready_to_deliver:
+                            try:
+                                from .delivery import deliver
+
+                                for outcome in deliver(config, target_row):
+                                    if outcome["ok"]:
+                                        store.mark_delivered(target_row["id"], outcome["via"], outcome["detail"])
+                                    if on_report:
+                                        mark = "已送达" if outcome["ok"] else "送达失败"
+                                        on_report(f"[proactive] {mark}（{outcome['via']}）：{outcome['detail']}")
+                            except Exception as err:
+                                print(f"[proactive] 送达出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
         except Exception as err:  # 崩了不能带走代理
             print(f"[proactive] 出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
         if max_cycles is not None:

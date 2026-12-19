@@ -563,13 +563,22 @@ class Handler(BaseHTTPRequestHandler):
 
         from . import proactive
 
+        scope = first("scope") or self._header_scope()
+        strict_scope = bool(getattr(self.config, "memory_scope_strict", False))
         with MemoryStore(self.config.memory_db) as store:
             if path == "/proactive/pending":
-                self._send_json(200, {"messages": store.list_proactive(first("status", "pending"), 20)})
+                self._send_json(
+                    200,
+                    {
+                        "messages": store.list_proactive(
+                            first("status", "pending"), 20, scope=scope, strict_scope=strict_scope
+                        )
+                    },
+                )
             elif path == "/proactive/state":
                 now = datetime.now(timezone.utc)
                 allowed, why = proactive.gate(self.config, store, now)
-                candidates = proactive.find_candidates(self.config, store, now=now)
+                candidates = proactive.find_candidates(self.config, store, now=now, scope=scope)
                 self._send_json(
                     200,
                     {
@@ -577,8 +586,8 @@ class Handler(BaseHTTPRequestHandler):
                         "can_send": allowed,
                         "reason": why,
                         "candidates": [c.__dict__ for c in candidates],
-                        "pending": len(store.list_proactive("pending", 50)),
-                        "sent": len(store.list_proactive("sent", 50)),
+                        "pending": len(store.list_proactive("pending", 50, scope=scope, strict_scope=strict_scope)),
+                        "sent": len(store.list_proactive("sent", 50, scope=scope, strict_scope=strict_scope)),
                     },
                 )
             else:
@@ -590,7 +599,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with MemoryStore(self.config.memory_db) as store:
                 if path == "/proactive/plan":
-                    result = proactive.plan(self.config, store, force=bool(body.get("force")))
+                    scope = str(body.get("scope") or self._header_scope() or "")
+                    result = proactive.plan(
+                        self.config, store, force=bool(body.get("force")), scope=scope
+                    )
                     self._send_json(200, result)
                     return
                 if path == "/proactive/ack":
@@ -609,12 +621,14 @@ class Handler(BaseHTTPRequestHandler):
                     if not intent or not due:
                         self._oai_error(400, "需要 intent 和 due（YYYY-MM-DD）", "invalid_request_error")
                         return
+                    scope = str(body.get("scope") or self._header_scope() or "default")
                     added = store.add_open_loops(
                         "manual",
                         datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
                         [{"subject": "用户", "intent": intent, "due": due}],
+                        scope=scope,
                     )
-                    self._send_json(200, {"added": added, "intent": intent, "due": due})
+                    self._send_json(200, {"added": added, "intent": intent, "due": due, "scope": scope})
                     return
                 if path == "/proactive/draft":
                     try:

@@ -669,8 +669,22 @@ def extract_turn(
     turn_ts = record.get("ts_start", "")
     user_text, assistant_text = turn_texts(record)
 
+    turn_date: date | None = None
+    if turn_ts:
+        try:
+            turn_date = datetime.fromisoformat(str(turn_ts).replace("Z", "+00:00")).astimezone().date()
+        except ValueError:
+            turn_date = None
+
     try:
-        raw = llm(build_messages(user_text, assistant_text, include_assistant=include_assistant))
+        raw = llm(
+            build_messages(
+                user_text,
+                assistant_text,
+                today=turn_date.isoformat() if turn_date is not None else None,
+                include_assistant=include_assistant,
+            )
+        )
     except Exception as err:  # 网络、HTTP、空正文都归为 llm_error，不中断整批
         message = f"{type(err).__name__}: {err}"
         if not dry_run:
@@ -685,8 +699,10 @@ def extract_turn(
             store.mark_processed(turn_id, "parse_error", error=str(err), raw_output=clipped)
         return TurnResult(turn_id, "parse_error", error=str(err), raw_output=clipped, record=record)
 
-    # 第二道防线：可追溯 / 言语行为 / 主体必须是用户。评估侧走同一个函数，口径一致。
-    facts, loops, guard_warnings = apply_guards(facts, loops, user_text, **(guards or {}))
+    # 第二道防线：可追溯 / 言语行为 / 主体必须是用户 / 相对日期纠偏。评估侧走同一个函数，口径一致。
+    facts, loops, guard_warnings = apply_guards(
+        facts, loops, user_text, reference_date=turn_date, **(guards or {})
+    )
     episodes, ep_guard_warnings = apply_episode_guards(episodes, user_text)
     warnings = [*warnings, *guard_warnings, *ep_guard_warnings]
 

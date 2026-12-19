@@ -139,9 +139,13 @@ def read_records(minimum: int, timeout: float = 5.0) -> list[dict]:
     while True:
         records = []
         for path in sorted(STATE["log_dir"].glob("trajectory-*.jsonl")):
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
+            for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+                if not line.endswith("\n") or not line.strip():
+                    continue
+                try:
                     records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
         if len(records) >= minimum or time.time() > deadline:
             return records
         time.sleep(0.15)

@@ -257,6 +257,14 @@ def build_parser() -> argparse.ArgumentParser:
     consolidate_cmd.add_argument("--scope", default="", help="只整理指定角色 scope；留空表示全部")
     consolidate_cmd.add_argument("--model", default="", help="指定整理代理使用的模型名")
     consolidate_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出完整整理报告与步进轨迹")
+
+    migrate_cmd = memory_commands.add_parser(
+        "migrate-scope", help="把旧 scope（如 default）下的事实/待办/事件迁移合并到目标角色 scope"
+    )
+    migrate_cmd.add_argument("--from", dest="source_scope", default="default", help="源 scope（默认 default）")
+    migrate_cmd.add_argument("--to", dest="target_scope", required=True, help="目标角色 scope（如 鼠宝）")
+    migrate_cmd.add_argument("--dry-run", action="store_true", help="只预览迁移条数，不写库")
+    migrate_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     return parser
 
 
@@ -290,6 +298,26 @@ def _cmd_explain(config, turn_id: str) -> int:
             print(f"  - {note}")
     else:
         print("诊断：这条记录看起来正常。")
+    return 0
+
+
+def cmd_memory_migrate_scope(config, args) -> int:
+    """把旧 scope（如 default）下的事实/待办/事件/主动消息迁移合并到目标角色 scope。"""
+    from .memory.store import MemoryStore
+
+    with MemoryStore(config.memory_db) as store:
+        report = store.migrate_scope(
+            args.source_scope, args.target_scope, dry_run=bool(getattr(args, "dry_run", False))
+        )
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    prefix = "[预览] " if report["dry_run"] else ""
+    print(
+        f"{prefix}scope 迁移：{report['source_scope']} -> {report['target_scope']} | "
+        f"事实 {report['facts']}，待办 {report['open_loops']}，事件 {report['episodes']}，"
+        f"主动消息 {report['proactive_messages']}（跳过重复 {report['skipped_duplicates']}）"
+    )
     return 0
 
 
@@ -617,6 +645,7 @@ def main(argv: list[str] | None = None) -> int:
             "vectors": cmd_memory_vectors,
             "feedback": cmd_memory_feedback,
             "consolidate": memory_consolidate.cmd_consolidate,
+            "migrate-scope": cmd_memory_migrate_scope,
         }
         return handlers[args.memory_command](config, args)
     return run(config)
