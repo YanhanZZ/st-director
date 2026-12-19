@@ -294,15 +294,6 @@ def redraft(
     return result
 
 
-def write_skills(skills: list[dict], path: Path | str) -> int:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        for item in skills:
-            handle.write(json.dumps(item, ensure_ascii=False) + "\n")
-    return len(skills)
-
-
 def read_jsonl(path: Path | str) -> list[dict]:
     return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
 

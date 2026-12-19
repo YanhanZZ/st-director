@@ -29,10 +29,7 @@ ST 自己有完整的工具机制（`ToolManager`）：注册、执行、递归�
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
-
-from .intent import LABELS
 
 # 这些意图下，工具是相关的
 TOOL_INTENTS = ("提问", "命令")

@@ -12,7 +12,6 @@ import signal
 import sys
 import threading
 import time
-import urllib.error
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -21,6 +20,7 @@ from . import diagnose, director, safety
 from .config import Config
 from .logger import new_turn_id, write_turn
 from .memory import feedback as feedback_log
+from .memory.extract import content_to_text
 from .memory.store import MemoryStore
 from .memory.worker import run_worker
 from .upstream import apply_upstream_options, open_upstream, resolve_model
@@ -35,6 +35,13 @@ CORS = {
     "Access-Control-Allow-Headers": "*",
     "Access-Control-Expose-Headers": "*",
     "Access-Control-Max-Age": "86400",
+}
+_SSE_HEADERS = {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+    "Transfer-Encoding": "chunked",
 }
 
 
@@ -216,6 +223,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _oai_error(self, status: int, message: str, type_: str = "proxy_error", code: str | None = None) -> None:
         self._send_json(status, {"error": {"message": message, "type": type_, "code": code, "param": None}})
+
+    def _parse_int_id(self, raw, label: str) -> int | None:
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            self._oai_error(400, f"{label} 必须是数字", "invalid_request_error")
+            return None
+
+    @staticmethod
+    def _safety_context(notes: list | None) -> tuple[dict | None, str]:
+        input_decision = None
+        level = "standard"
+        for note in notes or []:
+            if isinstance(note, dict) and "safety" in note:
+                input_decision = note["safety"]
+            if isinstance(note, dict) and "safety_level" in note:
+                level = note["safety_level"]
+        return input_decision, level
 
     def _check_auth(self) -> bool:
         if not self.config.proxy_api_key:
@@ -499,10 +524,8 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in path.split("/") if p]  # ['memory', 'facts', '12', 'retract']
         with MemoryStore(self.config.memory_db) as store:
             if len(parts) == 4 and parts[1] == "facts" and parts[3] in ("retract", "edit", "restore"):
-                try:
-                    fact_id = int(parts[2])
-                except ValueError:
-                    self._oai_error(400, "fact id 必须是数字", "invalid_request_error")
+                fact_id = self._parse_int_id(parts[2], "fact id")
+                if fact_id is None:
                     return
                 if parts[3] == "retract":
                     ok = store.retract_fact(fact_id, str(body.get("note") or ""))
@@ -513,10 +536,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": ok, "id": fact_id})
                 return
             if len(parts) == 4 and parts[1] == "episodes" and parts[3] in ("archive", "restore"):
-                try:
-                    episode_id = int(parts[2])
-                except ValueError:
-                    self._oai_error(400, "episode id 必须是数字", "invalid_request_error")
+                episode_id = self._parse_int_id(parts[2], "episode id")
+                if episode_id is None:
                     return
                 if parts[3] == "archive":
                     ok = store.archive_episode(episode_id, str(body.get("note") or ""))
@@ -525,10 +546,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": ok, "id": episode_id})
                 return
             if len(parts) == 4 and parts[1] == "conflicts" and parts[3] in ("resolve", "reopen"):
-                try:
-                    conflict_id = int(parts[2])
-                except ValueError:
-                    self._oai_error(400, "conflict id 必须是数字", "invalid_request_error")
+                conflict_id = self._parse_int_id(parts[2], "conflict id")
+                if conflict_id is None:
                     return
                 if parts[3] == "reopen":
                     ok = store.reopen_conflict(conflict_id)
@@ -542,10 +561,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, result)
                 return
             if len(parts) == 4 and parts[1] == "open-loops" and parts[3] == "close":
-                try:
-                    loop_id = int(parts[2])
-                except ValueError:
-                    self._oai_error(400, "loop id 必须是数字", "invalid_request_error")
+                loop_id = self._parse_int_id(parts[2], "loop id")
+                if loop_id is None:
                     return
                 ok = store.close_open_loop(
                     loop_id, str(body.get("status") or "done"), str(body.get("note") or "")
@@ -606,10 +623,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(200, result)
                     return
                 if path == "/proactive/ack":
-                    try:
-                        message_id = int(body.get("id"))
-                    except (TypeError, ValueError):
-                        self._oai_error(400, "id 必须是数字", "invalid_request_error")
+                    message_id = self._parse_int_id(body.get("id"), "id")
+                    if message_id is None:
                         return
                     action = str(body.get("action") or "sent")
                     ok = store.set_proactive_status(message_id, action, str(body.get("note") or ""))
@@ -631,10 +646,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(200, {"added": added, "intent": intent, "due": due, "scope": scope})
                     return
                 if path == "/proactive/draft":
-                    try:
-                        message_id = int(body.get("id"))
-                    except (TypeError, ValueError):
-                        self._oai_error(400, "id 必须是数字", "invalid_request_error")
+                    message_id = self._parse_int_id(body.get("id"), "id")
+                    if message_id is None:
                         return
                     message = store.get_proactive(message_id)
                     if not message:
@@ -1077,18 +1090,7 @@ class Handler(BaseHTTPRequestHandler):
             msg = messages[idx]
             if not isinstance(msg, dict) or msg.get("role") != "assistant":
                 continue
-            raw_content = msg.get("content")
-            if isinstance(raw_content, str):
-                text = raw_content.strip()
-            elif isinstance(raw_content, list):
-                parts = [
-                    str(item.get("text") or "")
-                    for item in raw_content
-                    if isinstance(item, dict) and item.get("type") == "text"
-                ]
-                text = "".join(parts).strip()
-            else:
-                text = ""
+            text = content_to_text(msg.get("content")).strip()
             if text:
                 found.append(text)
                 if len(found) >= limit:
@@ -1180,14 +1182,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             from .review import DEFAULT_REPETITION_THRESHOLD, review as review_output
 
-            input_decision = None
-            level = "standard"
-            for note in record["director"]["notes"]:
-                if isinstance(note, dict) and "safety" in note:
-                    input_decision = note["safety"]
-                if isinstance(note, dict) and "safety_level" in note:
-                    level = note["safety_level"]
-
+            input_decision, level = self._safety_context(record["director"]["notes"])
             rep_threshold = float(
                 getattr(config, "output_repetition_threshold", DEFAULT_REPETITION_THRESHOLD)
             )
@@ -1252,14 +1247,7 @@ class Handler(BaseHTTPRequestHandler):
             getattr(config, "output_repetition_threshold", DEFAULT_REPETITION_THRESHOLD)
         )
 
-        input_decision = None
-        level = "standard"
-        for note in record["director"]["notes"]:
-            if isinstance(note, dict) and "safety" in note:
-                input_decision = note["safety"]
-            if isinstance(note, dict) and "safety_level" in note:
-                level = note["safety_level"]
-
+        input_decision, level = self._safety_context(record["director"]["notes"])
         result = review_output(
             content,
             level=level,
@@ -1363,26 +1351,10 @@ class Handler(BaseHTTPRequestHandler):
     def _send_synthetic(self, text: str, model: str | None, stream: bool, completion_id: str) -> None:
         """不调用上游，直接把固定话术按 OpenAI 兼容格式返回（流式 / 非流式都支持）。"""
         if not stream:
-            payload = json.dumps(
-                safety.synthetic_completion(text, model, completion_id), ensure_ascii=False
-            ).encode("utf-8")
-            self._send_headers(
-                200,
-                {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(payload))},
-            )
-            self.wfile.write(payload)
+            self._send_json(200, safety.synthetic_completion(text, model, completion_id))
             return
 
-        self._send_headers(
-            200,
-            {
-                "Content-Type": "text/event-stream; charset=utf-8",
-                "Cache-Control": "no-cache, no-transform",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-                "Transfer-Encoding": "chunked",
-            },
-        )
+        self._send_headers(200, _SSE_HEADERS)
         self.wfile.flush()
         try:
             for chunk in safety.synthetic_stream(text, model, completion_id):
@@ -1476,16 +1448,7 @@ class Handler(BaseHTTPRequestHandler):
            在 `data: [DONE]` 之前补发一条温和的关怀提示 chunk。
         """
         config = self.config
-        self._send_headers(
-            200,
-            {
-                "Content-Type": "text/event-stream; charset=utf-8",
-                "Cache-Control": "no-cache, no-transform",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-                "Transfer-Encoding": "chunked",
-            },
-        )
+        self._send_headers(200, _SSE_HEADERS)
         self.wfile.flush()
 
         def write_chunk(data: bytes) -> None:
@@ -1494,13 +1457,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
             self.wfile.flush()
 
-        input_decision = None
-        level = "standard"
-        for note in record["director"]["notes"]:
-            if isinstance(note, dict) and "safety" in note:
-                input_decision = note["safety"]
-            if isinstance(note, dict) and "safety_level" in note:
-                level = note["safety_level"]
+        input_decision, level = self._safety_context(record["director"]["notes"])
 
         hold_done = bool(
             config.output_review_enabled

@@ -15,7 +15,6 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from pathlib import Path
 
 from .config import Config
 from .upstream import open_upstream, resolve_model, urlopen_smart

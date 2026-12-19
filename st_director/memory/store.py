@@ -177,6 +177,16 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def parse_iso_ts(value: str | None) -> datetime | None:
+    """容错解析 ISO-8601 时间戳（支持末尾 Z）；解析失败返回 None。"""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+
+
 def normalize(text) -> str:
     """去掉多余空白，让「用户 是 插画师」和「用户 是插画师」算同一条。"""
     return " ".join(str(text or "").split())
@@ -789,12 +799,46 @@ class MemoryStore:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def _migrate_table_scope(
+        self,
+        table: str,
+        src: str,
+        dst: str,
+        *,
+        active_status: str,
+        select_cols: str,
+        key_fn,
+        dry_run: bool,
+    ) -> tuple[int, int]:
+        """按活跃唯一键去重迁移单张表中的 scope，返回 (迁移数, 跳过重复数)。"""
+        existing = {
+            k
+            for r in self.conn.execute(
+                f"SELECT {select_cols} FROM {table} WHERE scope=? AND status=?",
+                (dst, active_status),
+            ).fetchall()
+            if (k := key_fn(r)) is not None
+        }
+        moved = skipped = 0
+        for row in self.conn.execute(
+            f"SELECT id, status, {select_cols} FROM {table} WHERE scope=?", (src,)
+        ).fetchall():
+            key = key_fn(row)
+            if row["status"] == active_status and key is not None and key in existing:
+                skipped += 1
+                continue
+            if not dry_run:
+                self.conn.execute(f"UPDATE {table} SET scope=? WHERE id=?", (dst, int(row["id"])))
+            if row["status"] == active_status and key is not None:
+                existing.add(key)
+            moved += 1
+        return moved, skipped
+
     def migrate_scope(
         self, source_scope: str, target_scope: str, *, dry_run: bool = False
     ) -> dict:
         """把 source_scope 下的记忆迁移到 target_scope（跳过目标里已存在的活跃重复项）。"""
-        src = normalize_scope(source_scope)
-        dst = normalize_scope(target_scope)
+        src, dst = normalize_scope(source_scope), normalize_scope(target_scope)
         report = {
             "source_scope": src,
             "target_scope": dst,
@@ -808,84 +852,25 @@ class MemoryStore:
         if src == dst:
             return report
 
-        # 1. facts：按 (kind, subject, predicate, object) 跳过目标里已有的活跃重复
-        existing_facts = {
-            (r["kind"], r["subject"], r["predicate"], r["object"])
-            for r in self.conn.execute(
-                "SELECT kind, subject, predicate, object FROM facts WHERE scope=? AND status='active'",
-                (dst,),
-            ).fetchall()
-        }
-        for row in self.conn.execute(
-            "SELECT id, kind, subject, predicate, object, status FROM facts WHERE scope=?",
-            (src,),
-        ).fetchall():
-            key = (row["kind"], row["subject"], row["predicate"], row["object"])
-            if row["status"] == "active" and key in existing_facts:
-                report["skipped_duplicates"] += 1
-                continue
-            if not dry_run:
-                self.conn.execute("UPDATE facts SET scope=? WHERE id=?", (dst, int(row["id"])))
-            if row["status"] == "active":
-                existing_facts.add(key)
-            report["facts"] += 1
+        specs = (
+            ("facts", "active", "kind, subject, predicate, object", lambda r: (r["kind"], r["subject"], r["predicate"], r["object"])),
+            ("open_loops", "open", "subject, intent", lambda r: (r["subject"], r["intent"])),
+            ("episodes", "active", "summary", lambda r: normalize_episode_summary(r["summary"]) or None),
+        )
+        for table, active_status, cols, key_fn in specs:
+            moved, skipped = self._migrate_table_scope(
+                table, src, dst, active_status=active_status, select_cols=cols, key_fn=key_fn, dry_run=dry_run
+            )
+            report[table] = moved
+            report["skipped_duplicates"] += skipped
 
-        # 2. open_loops：按 (subject, intent) 跳过目标里已存在的 open 重复
-        existing_loops = {
-            (r["subject"], r["intent"])
-            for r in self.conn.execute(
-                "SELECT subject, intent FROM open_loops WHERE scope=? AND status='open'",
-                (dst,),
-            ).fetchall()
-        }
-        for row in self.conn.execute(
-            "SELECT id, subject, intent, status FROM open_loops WHERE scope=?",
-            (src,),
-        ).fetchall():
-            key = (row["subject"], row["intent"])
-            if row["status"] == "open" and key in existing_loops:
-                report["skipped_duplicates"] += 1
-                continue
-            if not dry_run:
-                self.conn.execute("UPDATE open_loops SET scope=? WHERE id=?", (dst, int(row["id"])))
-            if row["status"] == "open":
-                existing_loops.add(key)
-            report["open_loops"] += 1
-
-        # 3. episodes：按归一化摘要跳过目标里已存在的 active 重复
-        existing_eps = {
-            normalize_episode_summary(r["summary"])
-            for r in self.conn.execute(
-                "SELECT summary FROM episodes WHERE scope=? AND status='active'",
-                (dst,),
-            ).fetchall()
-        }
-        for row in self.conn.execute(
-            "SELECT id, summary, status FROM episodes WHERE scope=?",
-            (src,),
-        ).fetchall():
-            canon = normalize_episode_summary(row["summary"])
-            if row["status"] == "active" and canon and canon in existing_eps:
-                report["skipped_duplicates"] += 1
-                continue
-            if not dry_run:
-                self.conn.execute("UPDATE episodes SET scope=? WHERE id=?", (dst, int(row["id"])))
-            if row["status"] == "active" and canon:
-                existing_eps.add(canon)
-            report["episodes"] += 1
-
-        # 4. proactive_messages：直接随 scope 迁移
-        proactive_rows = self.conn.execute(
-            "SELECT id FROM proactive_messages WHERE scope=?", (src,)
-        ).fetchall()
-        for row in proactive_rows:
-            if not dry_run:
-                self.conn.execute(
-                    "UPDATE proactive_messages SET scope=? WHERE id=?", (dst, int(row["id"]))
-                )
-            report["proactive_messages"] += 1
-
-        if not dry_run:
+        if dry_run:
+            report["proactive_messages"] = int(
+                self.conn.execute("SELECT COUNT(*) FROM proactive_messages WHERE scope=?", (src,)).fetchone()[0]
+            )
+        else:
+            cur = self.conn.execute("UPDATE proactive_messages SET scope=? WHERE scope=?", (dst, src))
+            report["proactive_messages"] = int(cur.rowcount or 0)
             self.conn.commit()
         return report
 

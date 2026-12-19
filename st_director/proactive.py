@@ -25,11 +25,11 @@ import json
 import sys
 import threading
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .config import Config
-from .memory.store import MemoryStore
+from .memory.store import MemoryStore, parse_iso_ts as _parse_ts
 
 KINDS = ("open_loop_due", "open_loop_overdue", "manual")
 
@@ -77,15 +77,6 @@ def local(now: datetime) -> datetime:
     而时间戳是 UTC 存的——不换算的话，国内用户会在早上 7 点收到「半夜」消息。
     """
     return now.astimezone()
-
-
-def _parse_ts(value: str | None):
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (AttributeError, ValueError):
-        return None
 
 
 def last_user_activity(config: Config, now: datetime) -> datetime | None:
