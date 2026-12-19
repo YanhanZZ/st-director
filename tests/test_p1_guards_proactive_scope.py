@@ -259,17 +259,16 @@ class ProactiveScopeAndDraftGuardTest(unittest.TestCase):
             delivered_items.append(dict(item))
             return [{"via": "macos", "ok": True, "detail": "osascript"}]
 
-        # 用 15:00 本地中午避开 quiet hours，且无近期聊天
-        midday_utc = datetime(2026, 12, 19, 7, 0, tzinfo=timezone.utc)
+        # 用本机时区 14:00 避开 quiet hours（23-8），兼容 UTC / UTC+8 等任意 CI 时区
+        midday_local = datetime(2026, 12, 19, 14, 0).astimezone()
         with (
             mock.patch("st_director.proactive.draft_message", side_effect=flaky_draft),
             mock.patch("st_director.delivery.deliver", side_effect=fake_deliver),
-            mock.patch("st_director.proactive.plan", wraps=proactive.plan) as _p,
         ):
             orig_plan = proactive.plan
 
             def fixed_plan(cfg, store, **kw):
-                return orig_plan(cfg, store, now=midday_utc, today=date(2026, 12, 19), **kw)
+                return orig_plan(cfg, store, now=midday_local, today=date(2026, 12, 19), **kw)
 
             with mock.patch("st_director.proactive.plan", side_effect=fixed_plan):
                 # 第 1 个周期：拟稿超时 -> 绝不裸发送达
