@@ -18,7 +18,27 @@ import re
 from .memory.extract import content_to_text
 
 _WS_RE = re.compile(r"\s+")
+_STAR_ACTION_RE = re.compile(r"\*[^*\n]{2,160}\*")
+_PAREN_ACTION_RE = re.compile(r"(?:（[^（）\n]{4,100}）|\([^()\n]{4,100}\))")
 SUMMARY_HEADER = "【前情提要】以下是本场较早对话的压缩摘要，用于保持剧情连贯，不要逐条复述："
+
+
+def strip_stage_actions(text: str) -> str:
+    """剥离角色扮演回复里的 `*动作描写*` / `（舞台说明）`，仅保留实际台词与剧情事实。
+
+    若剥离后剩余内容不足 4 字（说明整句本身就是纯动作描写），回退保留原文，避免丢失整轮信息。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _STAR_ACTION_RE.sub(" ", raw)
+    cleaned = _WS_RE.sub(" ", cleaned).strip()
+    if len(cleaned) >= 4:
+        without_paren = _WS_RE.sub(" ", _PAREN_ACTION_RE.sub(" ", cleaned)).strip()
+        if len(without_paren) >= 4:
+            cleaned = without_paren
+        return cleaned
+    return _WS_RE.sub(" ", raw)
 
 
 def _compact_snippet(text: str, limit: int = 44) -> str:
@@ -107,9 +127,10 @@ def compress_history(
     older = convo[:split_idx]
     recent = convo[split_idx:]
 
-    # 3. 从 older 提取紧凑条目（去重相邻重复助手回复，避免把历史复读带进摘要）
+    # 3. 从 older 提取紧凑条目（助手侧剥离 *动作描写* 仅留台词，并去重相邻重复回复，防止套路动作被钉死在摘要里）
     bullets: list[str] = []
     last_asst = ""
+    actions_stripped = 0
     for msg in older:
         if not isinstance(msg, dict):
             continue
@@ -120,10 +141,13 @@ def compress_history(
         if not text:
             continue
         if role == "assistant":
-            if _is_near_duplicate(text, last_asst):
+            dialogue = strip_stage_actions(text)
+            if dialogue != _WS_RE.sub(" ", text):
+                actions_stripped += 1
+            if _is_near_duplicate(dialogue, last_asst) or _is_near_duplicate(text, last_asst):
                 continue
-            last_asst = text
-            bullets.append(f"- 角色：{_compact_snippet(text, 44)}")
+            last_asst = dialogue
+            bullets.append(f"- 角色：{_compact_snippet(dialogue, 44)}")
         else:
             bullets.append(f"- 对方：{_compact_snippet(text, 44)}")
 
@@ -157,5 +181,6 @@ def compress_history(
         "new_chars": new_convo_chars,
         "saved_chars": max(0, convo_chars - new_convo_chars),
         "summary_chars": len(summary_text),
+        **({"actions_stripped": actions_stripped} if actions_stripped else {}),
     }
     return new_messages, meta

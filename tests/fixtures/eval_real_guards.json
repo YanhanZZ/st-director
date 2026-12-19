@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "真实对话与面板否认负例护栏评估集（24 例 = 14 真实负例 + 10 真实正例）。全部来源于脱敏真实轨迹日志与 data/memory.sqlite3 历史否认记录，验证 parse_extraction + apply_guards 生产全链路的拦错率与误杀率。",
+  "note": "真实对话与面板否认负例护栏评估集（34 例 = 21 真实负例 + 13 真实正例）。覆盖 facts / open_loops / episodes 全链路护栏，全部来源于脱敏真实轨迹日志与 data/memory.sqlite3 历史记录，验证拦错率、误杀率与相对日期纠偏。",
   "cases": [
     {
       "id": "rg_neg_01",
@@ -115,6 +115,62 @@
       "note": "泛指类别词"
     },
     {
+      "id": "rg_neg_15",
+      "expect_kept": false,
+      "category": "transient_action",
+      "user": "我把你揣大衣兜里带出门啦",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "动作", "object": "揣大衣兜里", "statement": "用户揣大衣兜里", "confidence": 0.9},
+      "note": "真实库 #19 一次性 RP 互动动作"
+    },
+    {
+      "id": "rg_neg_16",
+      "expect_kept": false,
+      "category": "transient_action",
+      "user": "戳了戳你鼓嘟嘟的腮帮子",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "动作", "object": "戳了戳你鼓嘟嘟的腮帮子", "statement": "用户戳了戳你鼓嘟嘟的腮帮子", "confidence": 0.9},
+      "note": "真实库 #18 一次性 RP 互动动作"
+    },
+    {
+      "id": "rg_neg_17",
+      "expect_kept": false,
+      "category": "transient_weather",
+      "user": "外面又开始下雨了",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "天气", "object": "下雨", "statement": "今天下雨", "confidence": 0.9},
+      "note": "真实库 #15 瞬时天气"
+    },
+    {
+      "id": "rg_neg_18",
+      "expect_kept": false,
+      "category": "meta_question",
+      "user": "你还记得我养的那只狗",
+      "raw_fact": {"kind": "user_fact", "subject": "用户", "predicate": "是否记得", "object": "养的那只狗", "statement": "用户问是否记得养的那只狗", "confidence": 0.9},
+      "note": "真实库 #11 无问号记忆确认元问句"
+    },
+    {
+      "id": "rg_neg_19",
+      "expect_kept": false,
+      "category": "question_loop",
+      "user": "你说我今天去哪座寺庙化缘好呢",
+      "raw_loop": {"subject": "用户", "intent": "去哪座寺庙化缘", "due": "2026-12-18"},
+      "note": "真实库 open_loops #5 疑问句伪待办"
+    },
+    {
+      "id": "rg_neg_20",
+      "expect_kept": false,
+      "category": "rp_gag_loop",
+      "user": "哈哈我要带着奶茶逃跑啦",
+      "raw_loop": {"subject": "用户", "intent": "逃跑", "due": "2026-12-18"},
+      "note": "真实库 open_loops #6 纯戏谑单动词伪待办"
+    },
+    {
+      "id": "rg_neg_21",
+      "expect_kept": false,
+      "category": "utility_episode",
+      "user": "现在是几点钟",
+      "raw_episode": {"summary": "用户现在是几点钟", "actors": ["用户"], "valence": 0.0},
+      "note": "真实库 episodes #38/#39 纯查时间工具问句"
+    },
+    {
       "id": "rg_pos_01",
       "expect_kept": true,
       "category": "real_valid",
@@ -193,6 +249,32 @@
       "user": "我平时周末喜欢和朋友去爬山",
       "raw_fact": {"kind": "user_preference", "subject": "用户", "predicate": "爱好", "object": "爬山", "statement": "用户喜欢爬山", "confidence": 0.9},
       "note": "长期稳定爱好"
+    },
+    {
+      "id": "rg_pos_11",
+      "expect_kept": true,
+      "category": "in_fiction_exempt",
+      "user": "设定里鼠宝喜欢钻进我的大衣兜里",
+      "raw_fact": {"kind": "in_fiction", "subject": "鼠宝", "predicate": "动作", "object": "钻大衣兜", "statement": "鼠宝喜欢钻大衣兜", "confidence": 0.9},
+      "note": "戏内动作设定不受用户瞬时动作护栏误杀"
+    },
+    {
+      "id": "rg_pos_12",
+      "expect_kept": true,
+      "category": "relative_due_repair",
+      "user": "明天早上九点记得叫我起床",
+      "reference_date": "2026-12-18",
+      "raw_loop": {"subject": "用户", "intent": "明天早上九点叫起床", "due": "2026-12-18"},
+      "expect_due": "2026-12-19",
+      "note": "真实库 open_loops #9 相对日期纠偏（12-18 说「明天」应修正为 12-19）"
+    },
+    {
+      "id": "rg_pos_13",
+      "expect_kept": true,
+      "category": "real_valid_episode",
+      "user": "我今晚八点半之前要把周报写完",
+      "raw_episode": {"summary": "用户正在写周报", "actors": ["用户"], "valence": 0.2},
+      "note": "真实库 episodes #36 合法近期事件"
     }
   ]
 }

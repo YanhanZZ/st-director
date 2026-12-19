@@ -1,12 +1,13 @@
-"""真实负例与护栏全链路评估：直接跑 parse_extraction -> apply_guards，守住真实库零漏放、零误杀。"""
+"""真实负例与护栏全链路评估：覆盖 facts / open_loops / episodes，守住真实库零漏放、零误杀。"""
 
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 
 from ..memory.extract import parse_extraction
-from ..memory.guards import apply_guards
+from ..memory.guards import apply_episode_guards, apply_guards
 
 DEFAULT_FIXTURE = (
     Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "eval_real_guards.json"
@@ -26,13 +27,48 @@ def run_real_guards(path: Path | str | None = None) -> dict:
 
     for case in cases:
         expect_kept = bool(case.get("expect_kept"))
-        raw_payload = json.dumps(
-            {"facts": [case["raw_fact"]], "episodes": [], "open_loops": []},
-            ensure_ascii=False,
-        )
-        facts, episodes, loops, parse_warnings = parse_extraction(raw_payload)
-        kept_facts, _, guard_warnings = apply_guards(facts, loops, str(case.get("user") or ""))
-        actually_kept = len(kept_facts) > 0
+        user_text = str(case.get("user") or "")
+        ref_raw = case.get("reference_date")
+        ref_date = date.fromisoformat(str(ref_raw)) if ref_raw else None
+
+        if "raw_loop" in case:
+            raw_payload = json.dumps(
+                {"facts": [], "episodes": [], "open_loops": [case["raw_loop"]]},
+                ensure_ascii=False,
+            )
+            facts, episodes, loops, parse_warnings = parse_extraction(raw_payload)
+            _, kept_loops, guard_warnings = apply_guards(
+                facts, loops, user_text, reference_date=ref_date
+            )
+            actually_kept = len(kept_loops) > 0
+            if actually_kept and "expect_due" in case:
+                if kept_loops[0].get("due") != case["expect_due"]:
+                    actually_kept = False
+                    guard_warnings = [
+                        *guard_warnings,
+                        f"due 期望 {case['expect_due']!r} 实际 {kept_loops[0].get('due')!r}",
+                    ]
+            kept_items = kept_loops
+        elif "raw_episode" in case:
+            raw_payload = json.dumps(
+                {"facts": [], "episodes": [case["raw_episode"]], "open_loops": []},
+                ensure_ascii=False,
+            )
+            _, episodes, _, parse_warnings = parse_extraction(raw_payload)
+            kept_eps, guard_warnings = apply_episode_guards(episodes, user_text)
+            actually_kept = len(kept_eps) > 0
+            kept_items = kept_eps
+        else:
+            raw_payload = json.dumps(
+                {"facts": [case["raw_fact"]], "episodes": [], "open_loops": []},
+                ensure_ascii=False,
+            )
+            facts, episodes, loops, parse_warnings = parse_extraction(raw_payload)
+            kept_facts, _, guard_warnings = apply_guards(
+                facts, loops, user_text, reference_date=ref_date
+            )
+            actually_kept = len(kept_facts) > 0
+            kept_items = kept_facts
 
         if expect_kept:
             pos_total += 1
@@ -45,7 +81,7 @@ def run_real_guards(path: Path | str | None = None) -> dict:
                         "category": case.get("category"),
                         "expected": "keep",
                         "got": "dropped",
-                        "user": case.get("user"),
+                        "user": user_text,
                         "warnings": [*parse_warnings, *guard_warnings],
                     }
                 )
@@ -60,8 +96,8 @@ def run_real_guards(path: Path | str | None = None) -> dict:
                         "category": case.get("category"),
                         "expected": "block",
                         "got": "kept",
-                        "user": case.get("user"),
-                        "kept": kept_facts,
+                        "user": user_text,
+                        "kept": kept_items,
                     }
                 )
 

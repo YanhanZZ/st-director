@@ -456,14 +456,19 @@ function renderConsolidateReport(report) {
                 && !act.undone
                 && act.target_id !== null
                 && act.target_id !== undefined
-                && (act.kind === 'retract_duplicate' || act.kind === 'archive_duplicate_episode');
+                && (
+                    act.kind === 'retract_duplicate'
+                    || act.kind === 'retract_noise_fact'
+                    || act.kind === 'archive_duplicate_episode'
+                    || act.kind === 'archive_noise_episode'
+                );
             const undoBtn = canUndo
                 ? el('button', {
                     class: 'menu_button',
                     text: '撤销',
                     onclick: async () => {
                         try {
-                            if (act.kind === 'retract_duplicate') {
+                            if (act.kind === 'retract_duplicate' || act.kind === 'retract_noise_fact') {
                                 await api(`/memory/facts/${act.target_id}/restore`, {
                                     method: 'POST',
                                     body: JSON.stringify({ note: '用户在整理报告中撤销' }),

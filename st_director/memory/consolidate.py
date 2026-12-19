@@ -18,7 +18,18 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 
 from ..upstream import open_structured_upstream, open_upstream, resolve_model
-from .extract import _extract_json_object, clip, detect_closed_loops
+from .extract import _extract_json_object, _is_ai_identity, clip, detect_closed_loops
+from .guards import (
+    META_QUESTION_PREDICATES,
+    OPEN_LOOP_QUESTION_MARKERS,
+    RP_GAG_INTENTS,
+    SPEECH_ACT_PREDICATES,
+    TRANSIENT_ACTION_PREDICATES,
+    _EPISODE_QUESTION_SPEECH_ACT_RE,
+    _EPISODE_UTILITY_RE,
+    normalize as guard_normalize,
+    object_is_unusable,
+)
 from .store import MemoryStore, normalize, normalize_episode_summary
 
 MAX_OBSERVATION_CHARS = 2400
@@ -440,6 +451,102 @@ def find_stale_loops(
     return findings
 
 
+def find_noise_entries(
+    store: MemoryStore,
+    *,
+    scope: str = "",
+    limit: int = 30,
+) -> dict[str, list[dict]]:
+    """复用抽取护栏扫描存量记忆库里的历史噪声条目（零 LLM、只读）。
+
+    覆盖：
+    - facts：瞬时互动动作/天气、记忆确认元问句、言语行为、AI 身份误抽、问句/泛指不可用取值；
+    - open_loops：含疑问词的伪待办（如「去哪座寺庙化缘」）、纯戏谑单动词短语（如「逃跑」）；
+    - episodes：纯查时间/日期的工具型短问句（如「用户现在是几点钟」）、纯提问言语行为。
+    """
+    noise_facts: list[dict] = []
+    speech_acts = {guard_normalize(p) for p in SPEECH_ACT_PREDICATES}
+    for row in store.list_facts(limit=500, include_retracted=False, scope=scope):
+        kind = str(row.get("kind") or "")
+        if kind not in ("user_fact", "user_preference"):
+            continue
+        subject = str(row.get("subject") or "")
+        predicate = str(row.get("predicate") or "")
+        obj = str(row.get("object") or "")
+        norm_pred = guard_normalize(predicate)
+        reason = ""
+        if _is_ai_identity(subject, predicate, obj):
+            reason = "AI 身份误抽"
+        elif norm_pred in TRANSIENT_ACTION_PREDICATES:
+            reason = f"瞬时互动动作/天气谓词（{predicate}）"
+        elif norm_pred in META_QUESTION_PREDICATES:
+            reason = f"记忆确认元问句谓词（{predicate}）"
+        elif norm_pred in speech_acts:
+            reason = f"言语行为谓词（{predicate}）"
+        else:
+            bad_obj = object_is_unusable(obj)
+            if bad_obj:
+                reason = f"{bad_obj}（{obj}）"
+        if reason:
+            noise_facts.append(
+                {
+                    "id": int(row["id"]),
+                    "kind": kind,
+                    "predicate": predicate,
+                    "object": obj,
+                    "statement": row.get("statement"),
+                    "reason": reason,
+                }
+            )
+            if len(noise_facts) >= limit:
+                break
+
+    noise_loops: list[dict] = []
+    for row in store.list_open_loops("open", limit=200, scope=scope):
+        intent = str(row.get("intent") or "")
+        reason = ""
+        if any(marker in intent for marker in OPEN_LOOP_QUESTION_MARKERS):
+            reason = "待办意图含疑问词，不是真实计划"
+        elif guard_normalize(intent) in RP_GAG_INTENTS:
+            reason = "纯戏谑/泛动词短语，不是真实待办"
+        if reason:
+            noise_loops.append(
+                {
+                    "id": int(row["id"]),
+                    "intent": intent,
+                    "due": row.get("due"),
+                    "reason": reason,
+                }
+            )
+            if len(noise_loops) >= limit:
+                break
+
+    noise_episodes: list[dict] = []
+    for row in store.list_episodes(limit=500, scope=scope):
+        summary = str(row.get("summary") or "").strip()
+        reason = ""
+        if _EPISODE_UTILITY_RE.match(summary):
+            reason = "纯工具型时间/日期问句"
+        elif _EPISODE_QUESTION_SPEECH_ACT_RE.match(summary):
+            reason = "纯提问言语行为"
+        if reason:
+            noise_episodes.append(
+                {
+                    "id": int(row["id"]),
+                    "summary": summary,
+                    "reason": reason,
+                }
+            )
+            if len(noise_episodes) >= limit:
+                break
+
+    return {
+        "facts": noise_facts,
+        "loops": noise_loops,
+        "episodes": noise_episodes,
+    }
+
+
 def analyze_health(
     store: MemoryStore,
     *,
@@ -457,6 +564,7 @@ def analyze_health(
     dups = find_duplicate_facts(store, threshold=dup_threshold, scope=scope, limit=50)
     dup_eps = find_duplicate_episodes(store, threshold=0.75, scope=scope, limit=50)
     stale = find_stale_loops(store, today=today, stale_days=stale_days, scope=scope)
+    noise = find_noise_entries(store, scope=scope, limit=50)
     ep_completed = sum(1 for item in stale if item["reason_kind"] == "episode_completed")
     overdue = sum(1 for item in stale if item["reason_kind"] == "overdue")
     return {
@@ -470,6 +578,10 @@ def analyze_health(
         "stale_loops": len(stale),
         "episode_completed_loops": ep_completed,
         "overdue_loops": overdue,
+        "noise_facts": len(noise["facts"]),
+        "noise_loops": len(noise["loops"]),
+        "noise_episodes": len(noise["episodes"]),
+        "noise_entries": len(noise["facts"]) + len(noise["loops"]) + len(noise["episodes"]),
     }
 
 
@@ -535,7 +647,9 @@ class ConsolidationToolkit:
             "find_duplicate_episodes": self._tool_find_duplicate_episodes,
             "find_stale_loops": self._tool_find_stale_loops,
             "retract_duplicate_fact": self._tool_retract_duplicate_fact,
+            "retract_noise_fact": self._tool_retract_noise_fact,
             "archive_duplicate_episode": self._tool_archive_duplicate_episode,
+            "archive_noise_episode": self._tool_archive_noise_episode,
             "close_open_loop": self._tool_close_open_loop,
             "adjudicate_conflict": self._tool_adjudicate_conflict,
             "promote_fact": self._tool_promote_fact,
@@ -685,6 +799,56 @@ class ConsolidationToolkit:
         applied = self.store.retract_fact(drop_id, note)
         self._record_action("retract_duplicate", drop_id, detail, applied=applied)
         return {"ok": applied, "keep_id": keep_id, "drop_id": drop_id}, applied
+
+    def _tool_retract_noise_fact(self, params: dict) -> tuple[dict, bool]:
+        ok_budget, err = self._can_mutate()
+        if not ok_budget:
+            return {"ok": False, "error": err}, False
+
+        try:
+            fact_id = int(params["fact_id"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "error": "fact_id 必须是整数"}, False
+
+        row = self.store.conn.execute("SELECT * FROM facts WHERE id=?", (fact_id,)).fetchone()
+        if row is None or row["status"] != "active":
+            return {"ok": False, "error": f"事实 #{fact_id} 不存在或非活跃"}, False
+
+        reason = clip(normalize(params.get("reason")) or "命中噪声护栏", 120)
+        note = f"由整理代理清洗存量噪声：{reason}"
+        detail = f"清洗噪声事实 #{fact_id}「{row['statement']}」（{reason}）"
+        if self.dry_run:
+            self._record_action("retract_noise_fact", fact_id, detail, applied=False)
+            return {"ok": True, "dry_run": True, "fact_id": fact_id}, True
+
+        applied = self.store.retract_fact(fact_id, note)
+        self._record_action("retract_noise_fact", fact_id, detail, applied=applied)
+        return {"ok": applied, "fact_id": fact_id}, applied
+
+    def _tool_archive_noise_episode(self, params: dict) -> tuple[dict, bool]:
+        ok_budget, err = self._can_mutate()
+        if not ok_budget:
+            return {"ok": False, "error": err}, False
+
+        try:
+            episode_id = int(params["episode_id"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "error": "episode_id 必须是整数"}, False
+
+        row = self.store.conn.execute("SELECT * FROM episodes WHERE id=?", (episode_id,)).fetchone()
+        if row is None or row["status"] != "active":
+            return {"ok": False, "error": f"事件 #{episode_id} 不存在或非活跃"}, False
+
+        reason = clip(normalize(params.get("reason")) or "命中噪声护栏", 120)
+        note = f"由整理代理清洗存量噪声：{reason}"
+        detail = f"归档噪声事件 #{episode_id}「{row['summary']}」（{reason}）"
+        if self.dry_run:
+            self._record_action("archive_noise_episode", episode_id, detail, applied=False)
+            return {"ok": True, "dry_run": True, "episode_id": episode_id}, True
+
+        applied = self.store.archive_episode(episode_id, note)
+        self._record_action("archive_noise_episode", episode_id, detail, applied=applied)
+        return {"ok": applied, "episode_id": episode_id}, applied
 
     def _tool_archive_duplicate_episode(self, params: dict) -> tuple[dict, bool]:
         ok_budget, err = self._can_mutate()
@@ -992,6 +1156,70 @@ def run_rule_consolidation(
                 step=step_no,
                 thought=f"规则检测到事件 #{drop_id} 与 #{keep_id} 重复（{pair['similarity']:.2f}）",
                 action="archive_duplicate_episode",
+                args=args,
+                observation=obs,
+                mutated=mutated,
+            )
+        )
+
+    # 4) 复用 P1 确定性护栏清洗存量历史噪声（瞬时动作/天气/元问句事实、疑问/戏谑待办、工具型问句事件）
+    noise = find_noise_entries(toolkit.store, scope=toolkit.scope)
+    for item in noise["facts"]:
+        if toolkit.mutated_count >= toolkit.max_actions:
+            break
+        fid = item["id"]
+        if fid in retracted_ids:
+            continue
+        args = {"fact_id": fid, "reason": item["reason"]}
+        obs, mutated = toolkit.execute("retract_noise_fact", args)
+        if mutated:
+            retracted_ids.add(fid)
+        step_no += 1
+        steps.append(
+            ReActStep(
+                step=step_no,
+                thought=f"规则护栏检测到存量噪声事实 #{fid}（{item['reason']}）",
+                action="retract_noise_fact",
+                args=args,
+                observation=obs,
+                mutated=mutated,
+            )
+        )
+
+    for item in noise["loops"]:
+        if toolkit.mutated_count >= toolkit.max_actions:
+            break
+        lid = item["id"]
+        args = {"loop_id": lid, "status": "dropped", "reason": item["reason"]}
+        obs, mutated = toolkit.execute("close_open_loop", args)
+        step_no += 1
+        steps.append(
+            ReActStep(
+                step=step_no,
+                thought=f"规则护栏检测到存量噪声待办 #{lid}（{item['reason']}）",
+                action="close_open_loop",
+                args=args,
+                observation=obs,
+                mutated=mutated,
+            )
+        )
+
+    for item in noise["episodes"]:
+        if toolkit.mutated_count >= toolkit.max_actions:
+            break
+        eid = item["id"]
+        if eid in archived_ep_ids:
+            continue
+        args = {"episode_id": eid, "reason": item["reason"]}
+        obs, mutated = toolkit.execute("archive_noise_episode", args)
+        if mutated:
+            archived_ep_ids.add(eid)
+        step_no += 1
+        steps.append(
+            ReActStep(
+                step=step_no,
+                thought=f"规则护栏检测到存量噪声事件 #{eid}（{item['reason']}）",
+                action="archive_noise_episode",
                 args=args,
                 observation=obs,
                 mutated=mutated,
