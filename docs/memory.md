@@ -96,10 +96,28 @@ MEMORY_REASONING_EFFORT=none
 - **1-Hop 实体图扩展（`MEMORY_GRAPH_EXPAND=true`，`MEMORY_GRAPH_BOOST=0.25`）**：纯 SQLite 三元组 1 跳邻接扩展，仅从高相关种子实体（`relevance >= 0.15` 或原句显式提及）出发扩散，避免把无关近期事实拉进来。
 - **二阶段重排（`RERANK_ENABLED=true`）**：对第一阶段混合召回的 Top-N（默认 15）候选做精排，兼容 `cohere`/`http`（vLLM/TEI/Jina/SiliconFlow `/v1/rerank`）、`ollama`（`/api/rerank`）与 `jev`（System-1 `Score`/`Choice` 原语），自带 64 条 LRU 缓存与 `2.5s` 短超时，不可用时静默退回第一阶段召回。
 
-### 待办（`open_loops`）自动闭合与 vLLM 400 独立降级
+### 待办（`open_loops`）自动闭合与严格 JSON Schema 约束解码
 
 - **自动闭合（`MEMORY_AUTO_CLOSE_LOOPS=true`）**：`extract_turn` 会对早于当前轮的同 `scope` 活跃待办执行确定性闭合检测（`detect_closed_loops`），区分完成（`done`）与取消（`dropped`），严防问句、假设愿望、将来计划、否定句与同轮误关；闭合为 `done` 时自动把 `loops_closed` 传给关系层提升 `trust`。
-- **结构化上游独立降级（`upstream.open_structured_upstream`）**：解决 vLLM 0.11 + Qwen3 拒收 `reasoning_effort="none"` 返回 400 时旧逻辑一次性丢弃 `response_format` 导致重新进入 `<think>` 烧光 token 的问题。只在 `400`/`422` 时按字段逐步独立降级（`reasoning_effort="none"` → 自动切换 `chat_template_kwargs={"enable_thinking": False}` 且**保留** `response_format`）；vLLM 用户也可直接设 `MEMORY_DISABLE_THINKING=true` 首轮生效。
+- **严格 JSON Schema 约束解码 + 独立降级链（`MEMORY_JSON_SCHEMA=true`，`upstream.open_structured_upstream`）**：记忆抽取（`EXTRACTION_JSON_SCHEMA`）、离线整理 ReAct（`CONSOLIDATE_REACT_JSON_SCHEMA`，锁定合法工具名枚举）与意图兜底统一发送 `response_format={"type": "json_schema", ...}`，在 Ollama / vLLM / OpenAI 采样层直接 100% 强制合法字段名与枚举；遇到 `400`/`422` 时按错误提示独立降级（拒收 `json_schema` 时先平滑退回 `json_object` 且保留关思考参数；vLLM 0.11 拒收 `reasoning_effort="none"` 时保留 `json_schema` 自动切换 `chat_template_kwargs={"enable_thinking": False}`）。
+
+### 双时态记忆账本（Bi-Temporal Memory）
+
+借鉴 Zep / Graphiti 范式，为 `facts` 增加 `valid_from`、`valid_until`、`superseded_by` 三列（自动无感迁移存量库），解决「用户换工作、搬家、改偏好后只能暴力覆盖或悬置冲突」的问题：
+
+- **区分「错误否认」与「事实演进」**：用户否认/清洗噪声走 `retract_fact()`（`superseded_by IS NULL`，永不进入历史）；冲突裁决采信较新事实、或调用 `supersede_fact()`、或开启 `MEMORY_BITEMPORAL_AUTO_EVOLVE=true`（职业/城市/公司等单值属性）时，优雅闭合旧事实的 `valid_until` 并指向新事实 `superseded_by`，保留完整时间线。
+- **时间点快照与回溯召回**：支持 `st-director memory timeline [--predicate 职业] [--as-of 2026-06-01]` 与 `GET /memory/timeline`；检索侧 `is_retrospective_query()` 在普通对话零开销，仅当用户询问「以前 / 曾经 / 之前 / 换工作前…」时自动召回 `【历史演进】`（含生效区间与变更后现状）。
+
+### Sleep-Time Compute（空闲期反思与预编译记忆卡）
+
+借鉴 Letta / UC Berkeley《Sleep-Time Compute》范式，利用已有前台空闲窗口（`BACKGROUND_IDLE_SECONDS`）把记忆整理与画像综合离线预计算（`st_director/memory/sleeptime.py`）：
+
+```bash
+python -m st_director memory sleeptime [--scope 鼠宝] [--llm] [--force]
+```
+
+- **指纹幂等与空闲调度**：后台 worker 按 `SLEEPTIME_INTERVAL_MINUTES=30` 自动执行零模型规则清理 + 编译紧凑「核心记忆简报」存入 `compiled_memory_cards`；通过 `memory_fingerprint()` 校验记忆库快照，无变动时 0ms 跳过不唤醒模型。
+- **双模式与热路径 0ms 注入**：默认采用零模型确定性 `rule` 编译，也可开启 `SLEEPTIME_USE_LLM=true` 用本地小模型做自然语言反思编译（失败或含 AI 元话术自动兜底回退 `rule`）；开启 `SLEEPTIME_CARD_INJECT=true` 后热路径按主键 0ms 读取 `【核心记忆简报】` 稳定注入，自动替代碎片化的核心档案列表并保留动态待办与相关事件召回。
 
 ### 后台离线记忆整理 ReAct Agent
 
@@ -125,6 +143,9 @@ python -m st_director memory feedback --analyze                  # 汇总用户�
 | GET | `/memory/diagnostics?limit=` | 最近轮次实时诊断摘要（模型 / 耗时 / 截断 / 记忆注入 / 上下文压缩 / 重试状态） |
 | GET | `/memory/health` | 零模型健康度盘点（重复事实对 / 重复事件 / 已完成或超期待办 / 未决冲突） |
 | POST | `/memory/consolidate` | 触发离线记忆整理（默认 `mode="rule"`, `dry_run=true` 防误触） |
+| GET | `/memory/timeline?scope=&predicate=&as_of=` | 双时态事实演进时间线，或指定日期/时间点（`as_of`）的有效事实快照 |
+| GET | `/memory/card?scope=` | 查询 SQLite 中缓存的 Sleep-Time 预编译核心记忆简报 |
+| POST | `/memory/sleeptime` | 手动触发一次 Sleep-Time 空闲规则清理与记忆简报预编译 |
 | GET | `/memory/facts?kind=&limit=&include_retracted=` | 事实列表 |
 | POST | `/memory/facts` | 手动写入事实（ST 扩展 `st_remember` 工具走这里） |
 | POST | `/memory/facts/<id>/retract` | 用户否认，之后不再注入 |
@@ -181,7 +202,8 @@ curl -X POST http://127.0.0.1:8787/memory/conflicts/1/resolve \
 
 | 表 | 内容 |
 |---|---|
-| `facts` | 事实三元组：`kind` / `subject` / `predicate` / `object`，外加 `statement`、`confidence`、`turn_id`、`turn_ts`（provenance） |
+| `facts` | 双时态事实三元组：`kind` / `subject` / `predicate` / `object`，外加 `statement`、`confidence`、`valid_from`、`valid_until`、`superseded_by`、`turn_id`、`turn_ts`（provenance） |
+| `compiled_memory_cards` | Sleep-Time 离线预编译核心记忆简报：按 `scope` 缓存 `card_text`、`source_hash`（指纹幂等）、`mode` 与统计计数 |
 | `episodes` | 事件卡片：`summary`、`actors`（JSON）、`valence`（-1..1）、`turn_id` |
 | `conflicts` | 同一 `kind+subject+predicate` 但取值不同的事实对，**不自动覆盖**，留给后续裁决。另有 `resolved_by`（自动 / 人工）、`decision`、`note` 记录裁决痕迹 |
 | `processed_turns` | 每轮的处理状态、计数、以及截断后的模型原始输出（`raw_output`，排错和以后算奖励用） |
