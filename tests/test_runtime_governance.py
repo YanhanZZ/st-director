@@ -16,7 +16,14 @@ from unittest import mock
 
 from st_director import cli, director, logger, review, server, upstream
 from st_director.config import load_config
-from st_director.context import SUMMARY_HEADER, compress_history, strip_stage_actions
+from st_director.context import (
+    SUMMARY_HEADER,
+    clear_context_caches,
+    compress_history,
+    context_session_key,
+    stabilize_prefix,
+    strip_stage_actions,
+)
 from st_director.director import detect_cliche_groove, extract_character_name, resolve_scope
 from st_director.memory.feedback import analyze_feedback, render_feedback_analysis
 from st_director.memory.runner import LogCursor, run_extract
@@ -1054,6 +1061,243 @@ class LoggerWriteSafetyTest(unittest.TestCase):
             raw = files[0].read_text(encoding="utf-8")
             self.assertTrue(raw.endswith("\n"))
             self.assertEqual(json.loads(raw), rec)
+
+
+class KVCachePrefixAndEpochCompactionTest(unittest.TestCase):
+    def setUp(self):
+        clear_context_caches()
+        self.addCleanup(clear_context_caches)
+
+    def test_stabilize_prefix_relocates_oscillating_world_info_and_keeps_static_prefix_identical(self):
+        s0 = {"role": "system", "content": "Write 鼠宝's next reply in a fictional chat between 鼠宝 and Hayne."}
+        s2 = {"role": "system", "content": "# 角色档案：奶茶鼠\n喜欢珍珠奶茶和芝士蛋糕。"}
+        s3 = {"role": "system", "content": "[Start a new Chat]"}
+        wi_a = {"role": "system", "content": "[背景彩蛋：外星小白鼠的地球滞留事件] " + "设定" * 40}
+        wi_b = {"role": "system", "content": "[互动指引：阿鼠的治愈与废话哲学] " + "指引" * 40}
+
+        key = context_session_key([s0, wi_a, s2, s3], scope="鼠宝")
+
+        # Turn 1：首次观测不做猜测
+        t1 = [s0, wi_a, s2, s3, {"role": "user", "content": "你好"}]
+        out1, meta1 = stabilize_prefix(t1, session_key=key)
+        self.assertIsNone(meta1)
+        self.assertEqual(out1, t1)
+
+        # Turn 2：World Info 从 wi_a 切换成 wi_b -> 立刻识别 wi_a / wi_b 易变并把 wi_b 移至尾部
+        t2 = [s0, wi_b, s2, s3, {"role": "user", "content": "你好"}, {"role": "assistant", "content": "吱～"}, {"role": "user", "content": "今天好累"}]
+        out2, meta2 = stabilize_prefix(t2, session_key=key)
+        self.assertIsNotNone(meta2)
+        self.assertEqual(meta2["relocated"], 1)
+        self.assertEqual(out2[:3], [s0, s2, s3])
+        self.assertEqual(out2[-1], wi_b)
+
+        # Turn 3：World Info 又切回 wi_a -> wi_a 同样移至尾部，静态前缀与 Turn 2 逐字节一致
+        t3 = [s0, wi_a, s2, s3, *t2[4:], {"role": "assistant", "content": "摸摸头"}, {"role": "user", "content": "吃啥"}]
+        out3, meta3 = stabilize_prefix(t3, session_key=key)
+        self.assertIsNotNone(meta3)
+        self.assertEqual(out3[:3], out2[:3])
+        self.assertEqual(out3[-1], wi_a)
+
+        # Turn 4：未触发任何 World Info -> 前缀仍然与 Turn 2/3 完全一致
+        t4 = [s0, s2, s3, *t3[4:], {"role": "assistant", "content": "芝士蛋糕"}, {"role": "user", "content": "好呀"}]
+        out4, meta4 = stabilize_prefix(t4, session_key=key)
+        self.assertIsNone(meta4)
+        self.assertEqual(out4[:3], out3[:3])
+
+    def test_stabilize_prefix_respects_before_last_user_and_skips_merge_first_system(self):
+        s0 = {"role": "system", "content": "main"}
+        s2 = {"role": "system", "content": "card"}
+        wi1 = {"role": "system", "content": "lore-1"}
+        wi2 = {"role": "system", "content": "lore-2"}
+        key = "s:pos"
+
+        stabilize_prefix([s0, wi1, s2, {"role": "user", "content": "u1"}], session_key=key, inject_position="before_last_user")
+        out, meta = stabilize_prefix(
+            [s0, wi2, s2, {"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "u2"}],
+            session_key=key,
+            inject_position="before_last_user",
+        )
+        self.assertIsNotNone(meta)
+        self.assertEqual(out[:2], [s0, s2])
+        self.assertEqual(out[-2], wi2)
+        self.assertEqual(out[-1]["content"], "u2")
+
+        # merge_first_system 必须跳过重排
+        raw = [s0, wi1, s2, {"role": "user", "content": "u3"}]
+        out_m, meta_m = stabilize_prefix(raw, session_key=key, inject_position="merge_first_system")
+        self.assertIsNone(meta_m)
+        self.assertEqual(out_m, raw)
+
+    def test_stabilize_prefix_promotes_permanently_edited_persona_after_streak(self):
+        s0 = {"role": "system", "content": "main"}
+        card_v1 = {"role": "system", "content": "card v1"}
+        card_v2 = {"role": "system", "content": "card v2 edited"}
+        key = "s:edit"
+
+        stabilize_prefix([s0, card_v1, {"role": "user", "content": "u1"}], session_key=key)
+        # 永久修改角色卡后，连续稳定出现 3 轮即自动晋升回静态前缀
+        out1, meta1 = stabilize_prefix([s0, card_v2, {"role": "user", "content": "u2"}], session_key=key)
+        self.assertIsNotNone(meta1)
+        out2, meta2 = stabilize_prefix([s0, card_v2, {"role": "user", "content": "u3"}], session_key=key)
+        self.assertIsNotNone(meta2)
+        out3, meta3 = stabilize_prefix([s0, card_v2, {"role": "user", "content": "u4"}], session_key=key)
+        self.assertIsNone(meta3)
+        self.assertEqual(out3[:2], [s0, card_v2])
+
+    def test_epoch_compaction_freezes_summary_across_turns_until_budget_exceeded(self):
+        key = "s:epoch"
+        # 构造 8 轮对话，总长 ~1100 字，首次触顶阈值 700，保留最近 2 轮（~300 字）+ 摘要（~260 字）= ~560 字
+        msgs = _make_long_chat(8)
+        out1, meta1 = compress_history(
+            msgs, max_history_chars=780, keep_recent_turns=2, summary_max_chars=260, session_key=key
+        )
+        self.assertIsNotNone(meta1)
+        self.assertFalse(meta1["epoch_reused"])
+        frozen_summary = out1[2]["content"]
+
+        # 新增第 9 轮（短消息）：仍在 780 预算内，应逐字节复用同一份【前情提要】与切分点
+        msgs_t9 = [
+            *msgs,
+            {"role": "user", "content": "第 9 轮短问"},
+            {"role": "assistant", "content": "第 9 轮短答"},
+        ]
+        out2, meta2 = compress_history(
+            msgs_t9, max_history_chars=780, keep_recent_turns=2, summary_max_chars=260, session_key=key
+        )
+        self.assertIsNotNone(meta2)
+        self.assertTrue(meta2["epoch_reused"])
+        self.assertEqual(out2[2]["content"], frozen_summary)
+        # 除尾部新增 2 条消息外，前面整段（静态前缀 + 前情提要 + 旧 recent）逐条完全一致
+        self.assertEqual(out2[:-2], out1)
+
+        # 继续追加一大段话超过预算 780 -> 自动触发 Epoch 2 重压
+        msgs_t10 = [
+            *msgs_t9,
+            {"role": "user", "content": "很长的新一轮用户消息" * 30},
+            {"role": "assistant", "content": "很长的新一轮助手回复" * 30},
+        ]
+        out3, meta3 = compress_history(
+            msgs_t10, max_history_chars=780, keep_recent_turns=2, summary_max_chars=260, session_key=key
+        )
+        self.assertIsNotNone(meta3)
+        self.assertFalse(meta3["epoch_reused"])
+        self.assertGreater(meta3["compressed_messages"], meta1["compressed_messages"])
+
+        # 若用户编辑了早期历史（older_hash 不匹配），缓存自动失效并重新计算
+        edited = list(msgs_t9)
+        edited[2] = {"role": "user", "content": "被手动改写过的早期消息"}
+        out_edited, meta_edited = compress_history(
+            edited, max_history_chars=780, keep_recent_turns=2, summary_max_chars=260, session_key=key
+        )
+        self.assertIsNotNone(meta_edited)
+        self.assertFalse(meta_edited["epoch_reused"])
+
+    def test_before_request_stabilizes_and_freezes_prefix_end_to_end(self):
+        cfg = dataclasses.replace(
+            load_config(),
+            memory_inject=False,
+            intent_enabled=False,
+            tool_routing_enabled=False,
+            time_inject=False,
+            director_anticliche_enabled=False,
+            cache_stabilize_prefix=True,
+            context_max_history_chars=820,
+            context_keep_recent_turns=2,
+            context_summary_max_chars=260,
+        )
+        s0 = {"role": "system", "content": "Write 鼠宝's next reply in a fictional chat between 鼠宝 and Hayne."}
+        wi1 = {"role": "system", "content": "[背景彩蛋] 外星小白鼠"}
+        wi2 = {"role": "system", "content": "[互动指引] 废话哲学"}
+        s2 = {"role": "system", "content": "# 角色档案：奶茶鼠"}
+        hist = _make_long_chat(7)[2:]  # 去掉默认 system，仅取对话体
+
+        r1 = director.before_request(body={"messages": [s0, wi1, s2, *hist]}, turn_id="t1", config=cfg, scope="鼠宝")
+        cc1 = next(n["context_compress"] for n in r1["notes"] if "context_compress" in n)
+        self.assertFalse(cc1["epoch_reused"])
+
+        r2 = director.before_request(
+            body={"messages": [s0, wi2, s2, *hist, {"role": "user", "content": "短问"}]},
+            turn_id="t2",
+            config=cfg,
+            scope="鼠宝",
+        )
+        pc2 = [n["prefix_cache"] for n in r2["notes"] if "prefix_cache" in n]
+        cc2 = [n["context_compress"] for n in r2["notes"] if "context_compress" in n]
+        self.assertEqual(len(pc2), 1)
+        self.assertEqual(pc2[0]["relocated"], 1)
+        self.assertEqual(len(cc2), 1)
+        self.assertTrue(cc2[0]["epoch_reused"])
+        self.assertEqual(r2["body"]["messages"][:2], [s0, s2])
+        self.assertEqual(r2["body"]["messages"][-1], wi2)
+
+
+class ActionSkeletonAntiClicheTest(unittest.TestCase):
+    def test_detect_cliche_groove_catches_prop_swapped_stage_actions(self):
+        # 复现 2026-12-20 真实日志：换掉道具名（小珍珠 -> 芝士奶盖小碎块）后仍应被动作骨架抓出
+        msgs = [
+            {"role": "system", "content": "角色卡"},
+            {"role": "user", "content": "周报写完啦"},
+            {
+                "role": "assistant",
+                "content": (
+                    "*耳朵轻轻抖了抖，从腮帮子里悄悄掏出一颗小珍珠，轻轻放在你手心，像在说悄悄话。*\n\n"
+                    "\"写完了呀～太棒了！本鼠刚刚在阳台上晒太阳看见一只纸飞机。\""
+                ),
+            },
+            {"role": "user", "content": "好耶，明天吃什么"},
+            {
+                "role": "assistant",
+                "content": (
+                    "*耳朵轻轻抖了抖，从腮帮子里掏出一颗芝士奶盖小碎块，轻轻放在你手心，像在说悄悄话。*\n\n"
+                    "\"芝士蛋糕？本鼠想吃那种会发光的芝士蛋糕哦～\""
+                ),
+            },
+            {"role": "user", "content": "晚安啦"},
+        ]
+        groove = detect_cliche_groove(msgs)
+        self.assertIsNotNone(groove)
+        assert groove is not None
+        self.assertTrue(groove["triggered"])
+        self.assertGreaterEqual(groove.get("action_similarity", 0.0), 0.7)
+        self.assertIn("repeated_phrase", groove)
+
+        # 另一组真实日志：前缀加环境描写（阳光刚好照在奶茶杯上）导致 [:34] 错位，动作骨架仍能抓出
+        msgs2 = [
+            {"role": "user", "content": "下午好"},
+            {
+                "role": "assistant",
+                "content": (
+                    "*阳光刚好照在奶茶杯上，鼠宝的耳朵轻轻一抖，从腮帮子里滚出一颗黑糖珍珠，轻轻落在你手边的笔记本上。*\n\n"
+                    "\"吱～下午好呀！太阳晒得正好。\""
+                ),
+            },
+            {"role": "user", "content": "呼啦呼啦"},
+            {
+                "role": "assistant",
+                "content": (
+                    "*耳朵突然一抖，从腮帮子里滚出一颗黑糖珍珠，像小星星一样在空中划了个圈。*\n\n"
+                    "\"呼啦呼啦嘿～本鼠刚刚在沙发上打了个滚。\""
+                ),
+            },
+            {"role": "user", "content": "哈哈"},
+        ]
+        groove2 = detect_cliche_groove(msgs2)
+        self.assertIsNotNone(groove2)
+        assert groove2 is not None
+        self.assertTrue(groove2["triggered"])
+        self.assertGreaterEqual(groove2.get("action_similarity", 0.0), 0.42)
+
+    def test_detect_cliche_groove_zero_false_positive_on_varied_stage_actions(self):
+        msgs = [
+            {"role": "user", "content": "今天天气怎么样"},
+            {"role": "assistant", "content": "*端起桌上的热拿铁抿了一口，抬头看向窗外飘落的细雨。*\n今天挺冷的。"},
+            {"role": "user", "content": "你在看什么书"},
+            {"role": "assistant", "content": "*合上刚翻完的旧航海日记，顺手把书签夹回第三页。*\n这本书挺有意思。"},
+            {"role": "user", "content": "出门要带伞吗"},
+            {"role": "assistant", "content": "*从背包里翻出一把折伞递给你，嘴角弯起一点笑意。*\n别淋湿啦。"},
+            {"role": "user", "content": "走吧"},
+        ]
+        self.assertIsNone(detect_cliche_groove(msgs))
 
 
 if __name__ == "__main__":

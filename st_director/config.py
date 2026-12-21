@@ -87,6 +87,7 @@ class Config:
     director_anticliche_enabled: bool
     time_inject: bool
     inject_position: str
+    cache_stabilize_prefix: bool
     context_max_history_chars: int
     context_keep_recent_turns: int
     context_summary_max_chars: int
@@ -96,6 +97,7 @@ class Config:
     memory_reasoning_effort: str
     memory_disable_thinking: bool
     memory_json_mode: bool
+    memory_json_schema: bool
     memory_auto_close_loops: bool
     memory_extract_assistant: bool
     memory_auto: bool
@@ -203,6 +205,7 @@ class Config:
             "director_anticliche_enabled": self.director_anticliche_enabled,
             "time_inject": self.time_inject,
             "inject_position": self.inject_position,
+            "cache_stabilize_prefix": self.cache_stabilize_prefix,
             "context_max_history_chars": self.context_max_history_chars,
             "context_keep_recent_turns": self.context_keep_recent_turns,
             "context_summary_max_chars": self.context_summary_max_chars,
@@ -215,6 +218,7 @@ class Config:
             "memory_reasoning_effort": self.memory_reasoning_effort or None,
             "memory_disable_thinking": self.memory_disable_thinking,
             "memory_json_mode": self.memory_json_mode,
+            "memory_json_schema": self.memory_json_schema,
             "memory_auto_close_loops": self.memory_auto_close_loops,
             "memory_extract_assistant": self.memory_extract_assistant,
             "memory_auto": self.memory_auto,
@@ -320,6 +324,8 @@ def load_config() -> Config:
             in ("tail_system", "before_last_user", "merge_first_system")
             else "tail_system"
         ),
+        # KV-Cache 前缀稳定化：把跨轮变化的动态世界书/易变前缀 system 块移至尾部，并启用分段冻结摘要复用
+        cache_stabilize_prefix=_bool(env.get("CACHE_STABILIZE_PREFIX"), True),
         # 长对话滚动上下文压缩（0=关闭；>0 时将超过该字数的较早对话压成紧凑「前情提要」）
         context_max_history_chars=max(0, _num(env.get("CONTEXT_MAX_HISTORY_CHARS"), 0)),
         context_keep_recent_turns=max(1, _num(env.get("CONTEXT_KEEP_RECENT_TURNS"), 6)),
@@ -332,6 +338,8 @@ def load_config() -> Config:
         # 开启后首轮即走该字段，无需先踩一次 reasoning_effort="none" 的 400。
         memory_disable_thinking=_bool(env.get("MEMORY_DISABLE_THINKING"), False),
         memory_json_mode=_bool(env.get("MEMORY_JSON_MODE"), True),
+        # 严格 JSON Schema 约束解码（Ollama / vLLM / OpenAI Structured Outputs；不支持时自动退回 json_object）
+        memory_json_schema=_bool(env.get("MEMORY_JSON_SCHEMA"), True),
         # 确定性规则自动闭合未完成事件（如「周五面试结束了」/「下周体检取消了」）
         memory_auto_close_loops=_bool(env.get("MEMORY_AUTO_CLOSE_LOOPS"), True),
         memory_extract_assistant=_bool(env.get("MEMORY_EXTRACT_ASSISTANT"), False),

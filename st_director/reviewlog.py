@@ -69,6 +69,7 @@ def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
         memory_meta = None
         compress_meta = None
         anticliche_meta = None
+        prefix_cache_meta = None
         for note in notes:
             if not isinstance(note, dict):
                 continue
@@ -85,12 +86,20 @@ def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
                     "graph_hits": int(m.get("graph_hits") or 0),
                     "reranked": bool(m.get("reranked")),
                 }
+            if "prefix_cache" in note and isinstance(note["prefix_cache"], dict):
+                pc = note["prefix_cache"]
+                prefix_cache_meta = {
+                    "relocated": int(pc.get("relocated") or 0),
+                    "kept_prefix": int(pc.get("kept_prefix") or 0),
+                    "relocated_chars": int(pc.get("relocated_chars") or 0),
+                }
             if "context_compress" in note and isinstance(note["context_compress"], dict):
                 cc = note["context_compress"]
                 compress_meta = {
                     "compressed_messages": int(cc.get("compressed_messages") or 0),
                     "saved_chars": int(cc.get("saved_chars") or 0),
                     "summary_chars": int(cc.get("summary_chars") or 0),
+                    **({"epoch_reused": bool(cc["epoch_reused"])} if "epoch_reused" in cc else {}),
                 }
             if "anti_cliche" in note and isinstance(note["anti_cliche"], dict):
                 ac = note["anti_cliche"]
@@ -98,6 +107,11 @@ def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
                     "triggered": bool(ac.get("triggered")),
                     "similarity": float(ac.get("similarity") or 0.0),
                     "opening_similarity": float(ac.get("opening_similarity") or 0.0),
+                    **(
+                        {"action_similarity": float(ac["action_similarity"])}
+                        if "action_similarity" in ac
+                        else {}
+                    ),
                 }
 
         content = response.get("content") or ""
@@ -149,6 +163,7 @@ def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
                 "intent": signals.get("intent"),
                 "intent_source": signals.get("intent_source"),
                 "memory": memory_meta,
+                "prefix_cache": prefix_cache_meta,
                 "context_compress": compress_meta,
                 "anti_cliche": anticliche_meta,
                 "review_blocked": review_blocked,

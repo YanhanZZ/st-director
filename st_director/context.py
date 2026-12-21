@@ -1,19 +1,26 @@
-"""长对话滚动上下文压缩（纯确定性、零额外模型调用、零延迟）。
+"""长对话上下文压缩与 KV-Cache 前缀稳定化（纯确定性、零额外模型调用、零延迟）。
 
-背景：本机 Ollama 默认 `CONTEXT=4096`，聊 12~15 轮后整段历史逼近上下文上限，
-容易引发模型遗忘早先剧情、风格退化或截断。SillyTavern 的默认做法是直接把早期
-消息整条裁掉；本模块在历史对话超过阈值时，把较早的轮次压缩成一条紧凑的
-「【前情提要】」system 消息，保留：
-  1. 开头全部 system 消息（角色卡、世界书、示范对话）
-  2. 最近 `keep_recent_turns` 轮完整对话（绝不拆开 tool_calls 与对应的 tool 回复）
-  3. 末尾已注入的 system 消息（如有）
+背景：
+1. **前缀抖动击穿 KV-Cache**：SillyTavern 的关键词触发 World Info（世界书）常插在
+   `messages[1]`（角色卡之前），导致每次触发切换都在 Prompt 最前端变动，整段角色卡与
+   聊天历史无法复用本地 Ollama / vLLM 的 KV-Cache。`stabilize_prefix` 通过跨轮差异追踪，
+   自动识别跨轮变化的易变 system 块并移至尾部，保持静态角色卡前缀逐字节不变。
+2. **滑窗压缩每轮失效**：当长对话超过 `CONTEXT_MAX_HISTORY_CHARS` 时，若每轮都重算
+   `【前情提要】` 并把最近对话左移，同样会每轮击穿 KV-Cache。传入 `session_key` 时，
+   `compress_history` 启用 **Epoch 分段冻结压缩**：触顶压缩一次后冻结该段摘要与切分锚点，
+   在后续多轮总字数未再次超限时逐字节复用同一份 `【前情提要】`，仅在尾部追加新轮次。
 
-默认关闭（`CONTEXT_MAX_HISTORY_CHARS=0`），按需开启。
+压缩默认关闭（`CONTEXT_MAX_HISTORY_CHARS=0`），按需开启；前缀稳定化默认开启。
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass, field
 
 from .memory.extract import content_to_text
 
@@ -21,6 +28,194 @@ _WS_RE = re.compile(r"\s+")
 _STAR_ACTION_RE = re.compile(r"\*[^*\n]{2,160}\*")
 _PAREN_ACTION_RE = re.compile(r"(?:（[^（）\n]{4,100}）|\([^()\n]{4,100}\))")
 SUMMARY_HEADER = "【前情提要】以下是本场较早对话的压缩摘要，用于保持剧情连贯，不要逐条复述："
+
+_MAX_CACHE_SESSIONS = 64
+_PROMOTE_STABLE_STREAK = 3
+_CACHE_LOCK = threading.Lock()
+
+
+@dataclass
+class _PrefixSessionState:
+    prev_hashes: list[str] = field(default_factory=list)
+    stable_hashes: set[str] = field(default_factory=set)
+    volatile_hashes: set[str] = field(default_factory=set)
+    streaks: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class _CompactionEpoch:
+    split_idx: int
+    older_hash: str
+    summary_text: str
+    summary_budget: int
+    actions_stripped: int
+
+
+_PREFIX_CACHE: OrderedDict[str, _PrefixSessionState] = OrderedDict()
+_COMPACTION_CACHE: OrderedDict[str, _CompactionEpoch] = OrderedDict()
+
+
+def clear_context_caches() -> None:
+    """清空前缀稳定化与分段压缩缓存（供测试隔离使用）。"""
+    with _CACHE_LOCK:
+        _PREFIX_CACHE.clear()
+        _COMPACTION_CACHE.clear()
+
+
+def _lru_put(cache: OrderedDict, key: str, value) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > _MAX_CACHE_SESSIONS:
+        cache.popitem(last=False)
+
+
+def _msg_digest(msg) -> str:
+    if isinstance(msg, dict):
+        role = str(msg.get("role") or "")
+        content = msg.get("content")
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, sort_keys=True)
+        raw = f"{role}\0{text}"
+    else:
+        raw = repr(msg)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _messages_digest(msgs: list) -> str:
+    h = hashlib.sha1()
+    for msg in msgs:
+        h.update(_msg_digest(msg).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()[:20]
+
+
+def context_session_key(messages: list | None, *, scope: str = "") -> str:
+    """为同一角色/会话生成稳定的缓存键（只依赖 scope 与首条非注入 system 消息）。"""
+    first_sys = ""
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") != "system":
+            break
+        text = content_to_text(msg.get("content")).strip()
+        if text:
+            first_sys = _msg_digest(msg)
+            break
+    ns = " ".join(str(scope or "default").split()) or "default"
+    return f"{ns}:{first_sys}" if first_sys else ns
+
+
+def stabilize_prefix(
+    messages: list,
+    *,
+    session_key: str,
+    inject_position: str = "tail_system",
+) -> tuple[list, dict | None]:
+    """跨轮追踪头部 system 消息稳定性，将抖动块（如 SillyTavern 动态世界书）移至尾部以保护 KV-Cache。
+
+    - 不原地修改入参；未发生重排时返回 `(messages, None)`。
+    - `inject_position == "merge_first_system"` 时自动跳过，避免破坏只认首位 system 的上游模板。
+    - 仅根据跨轮真实观察判定易变块，不硬编码特定客户端文案；角色卡被永久修改连续 3 轮后自动重新晋升为稳定前缀。
+    """
+    if (
+        not session_key
+        or inject_position == "merge_first_system"
+        or not isinstance(messages, list)
+        or len(messages) < 3
+    ):
+        return messages, None
+
+    prefix_end = 0
+    while prefix_end < len(messages):
+        msg = messages[prefix_end]
+        if isinstance(msg, dict) and msg.get("role") == "system":
+            prefix_end += 1
+        else:
+            break
+
+    if prefix_end < 2 or prefix_end >= len(messages):
+        return messages, None
+
+    prefix = messages[:prefix_end]
+    rest = messages[prefix_end:]
+    cur_hashes = [_msg_digest(m) for m in prefix]
+    cur_set = set(cur_hashes)
+
+    with _CACHE_LOCK:
+        state = _PREFIX_CACHE.get(session_key)
+        if state is None:
+            state = _PrefixSessionState(
+                prev_hashes=list(cur_hashes),
+                streaks={h: 1 for h in cur_set},
+            )
+            _lru_put(_PREFIX_CACHE, session_key, state)
+            return messages, None
+
+        _PREFIX_CACHE.move_to_end(session_key)
+        prev_set = set(state.prev_hashes)
+
+        # 更新连续出现次数
+        new_streaks: dict[str, int] = {}
+        for h in cur_set:
+            new_streaks[h] = state.streaks.get(h, 0) + 1
+        state.streaks = new_streaks
+
+        # 上一轮出现但本轮消失的头部 system -> 确认为易变块
+        for gone in prev_set - cur_set:
+            state.stable_hashes.discard(gone)
+            state.volatile_hashes.add(gone)
+
+        # 连续两轮以上保留的块 -> 稳定；若曾标记易变，需连续稳定达 _PROMOTE_STABLE_STREAK 轮才重新晋升
+        for stayed in cur_set & prev_set:
+            if stayed not in state.volatile_hashes or state.streaks.get(stayed, 0) >= _PROMOTE_STABLE_STREAK:
+                state.stable_hashes.add(stayed)
+                state.volatile_hashes.discard(stayed)
+
+        # 本轮新冒出的头部 system（例如刚被关键词激活的世界书）-> 标记易变
+        for appeared in cur_set - prev_set:
+            if appeared not in state.stable_hashes:
+                state.volatile_hashes.add(appeared)
+
+        state.prev_hashes = list(cur_hashes)
+
+        kept_prefix: list = []
+        relocated: list = []
+        for msg, h in zip(prefix, cur_hashes):
+            if h in state.volatile_hashes and h not in state.stable_hashes:
+                relocated.append(msg)
+            else:
+                kept_prefix.append(msg)
+
+        # 如果整个头部全部换掉了（例如换了全新提示词），直接重置状态而不做重排
+        if not kept_prefix:
+            state.stable_hashes.clear()
+            state.volatile_hashes.clear()
+            state.streaks = {h: 1 for h in cur_set}
+            return messages, None
+
+    if not relocated:
+        return messages, None
+
+    if inject_position == "before_last_user":
+        last_user_idx = -1
+        for idx in range(len(rest) - 1, -1, -1):
+            msg = rest[idx]
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                last_user_idx = idx
+                break
+        if last_user_idx >= 0:
+            new_messages = [*kept_prefix, *rest[:last_user_idx], *relocated, *rest[last_user_idx:]]
+        else:
+            new_messages = [*kept_prefix, *rest, *relocated]
+    else:
+        new_messages = [*kept_prefix, *rest, *relocated]
+
+    relocated_chars = sum(len(content_to_text(m.get("content"))) for m in relocated if isinstance(m, dict))
+    meta = {
+        "relocated": len(relocated),
+        "kept_prefix": len(kept_prefix),
+        "relocated_chars": relocated_chars,
+    }
+    return new_messages, meta
 
 
 def strip_stage_actions(text: str) -> str:
@@ -68,10 +263,14 @@ def compress_history(
     max_history_chars: int = 0,
     keep_recent_turns: int = 6,
     summary_max_chars: int = 500,
+    session_key: str = "",
 ) -> tuple[list, dict | None]:
     """当对话历史正文字符超过 `max_history_chars` 时，把较早轮次压成一条「前情提要」。
 
-    不原地修改入参；未触发压缩时返回 `(messages, None)`。
+    - 不原地修改入参；未触发压缩时返回 `(messages, None)`。
+    - 传入 `session_key` 时启用 **Epoch 分段冻结缓存**：首次触顶压缩后冻结该摘要与切分点，
+      后续多轮只要 `摘要 + 切分点之后的新消息 <= max_history_chars` 且早期历史未改动，
+      直接逐字节复用同一份「前情提要」与切分点，最大化 KV-Cache 前缀命中率。
     """
     if max_history_chars <= 0 or not isinstance(messages, list) or not messages:
         return messages, None
@@ -108,6 +307,37 @@ def compress_history(
     convo_chars = sum(_msg_chars(m) for m in convo)
     if convo_chars <= max_history_chars:
         return messages, None
+
+    budget = max(80, int(summary_max_chars or 500))
+
+    # 1.5 分段冻结复用：在预算范围内沿用上一轮的切分点与逐字节一致的前情提要，保住 KV-Cache
+    if session_key:
+        with _CACHE_LOCK:
+            cached = _COMPACTION_CACHE.get(session_key)
+            if cached is not None:
+                _COMPACTION_CACHE.move_to_end(session_key)
+        if (
+            cached is not None
+            and cached.summary_budget == budget
+            and 0 < cached.split_idx < len(convo)
+            and _messages_digest(convo[: cached.split_idx]) == cached.older_hash
+        ):
+            recent_cached = convo[cached.split_idx :]
+            projected_chars = len(cached.summary_text) + sum(_msg_chars(m) for m in recent_cached)
+            if projected_chars <= max_history_chars:
+                summary_msg = {"role": "system", "content": cached.summary_text}
+                new_messages = [*prefix, summary_msg, *recent_cached, *suffix]
+                meta = {
+                    "compressed_messages": cached.split_idx,
+                    "kept_messages": len(recent_cached),
+                    "original_chars": convo_chars,
+                    "new_chars": projected_chars,
+                    "saved_chars": max(0, convo_chars - projected_chars),
+                    "summary_chars": len(cached.summary_text),
+                    "epoch_reused": True,
+                    **({"actions_stripped": cached.actions_stripped} if cached.actions_stripped else {}),
+                }
+                return new_messages, meta
 
     # 2. 找到保留最近 keep_recent_turns 轮（按 user 消息计数）的切分点
     keep_turns = max(1, int(keep_recent_turns or 1))
@@ -155,7 +385,6 @@ def compress_history(
         return messages, None
 
     # 在预算内优先保留较近的早期条目（按时间顺序输出）
-    budget = max(80, int(summary_max_chars or 500))
     header = SUMMARY_HEADER
     selected_rev: list[str] = []
     used = len(header)
@@ -174,6 +403,17 @@ def compress_history(
     new_messages = [*prefix, summary_msg, *recent, *suffix]
     new_convo_chars = len(summary_text) + sum(_msg_chars(m) for m in recent)
 
+    if session_key:
+        epoch = _CompactionEpoch(
+            split_idx=split_idx,
+            older_hash=_messages_digest(older),
+            summary_text=summary_text,
+            summary_budget=budget,
+            actions_stripped=actions_stripped,
+        )
+        with _CACHE_LOCK:
+            _lru_put(_COMPACTION_CACHE, session_key, epoch)
+
     meta = {
         "compressed_messages": len(older),
         "kept_messages": len(recent),
@@ -181,6 +421,7 @@ def compress_history(
         "new_chars": new_convo_chars,
         "saved_chars": max(0, convo_chars - new_convo_chars),
         "summary_chars": len(summary_text),
+        **({"epoch_reused": False} if session_key else {}),
         **({"actions_stripped": actions_stripped} if actions_stripped else {}),
     }
     return new_messages, meta

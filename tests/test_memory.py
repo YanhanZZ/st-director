@@ -1334,6 +1334,91 @@ class StructuredUpstreamFallbackTest(unittest.TestCase):
 
         self.assertEqual(calls, 1)
 
+    def test_json_schema_degrades_smoothly_to_json_object_then_plain(self):
+        """make_llm 默认发严格 JSON Schema；上游 400 不认时先降级到 json_object 再去掉 response_format。"""
+        from unittest import mock
+
+        from st_director.memory.extract import EXTRACTION_JSON_SCHEMA, make_llm
+
+        seen: list[dict] = []
+
+        def fake_open(config, body):
+            seen.append(dict(body))
+            rf = body.get("response_format")
+            if isinstance(rf, dict) and rf.get("type") == "json_schema":
+                return self._fake_resp("json_schema not supported"), 400
+            return self._fake_resp(self._ok_body()), 200
+
+        cfg = SimpleNamespace(
+            memory_model="qwen3:1.7b",
+            model_ids=["qwen3:1.7b"],
+            model_map={},
+            upstream_model="",
+            memory_reasoning_effort="none",
+            memory_json_mode=True,
+            memory_json_schema=True,
+            memory_disable_thinking=False,
+        )
+        with mock.patch("st_director.memory.extract.open_upstream", side_effect=fake_open):
+            out = make_llm(cfg)([{"role": "user", "content": "hi"}])
+
+        self.assertEqual(out, '{"facts":[]}')
+        # 1: reasoning_effort + json_schema -> 400
+        # 2: 平滑降级为 reasoning_effort + json_object（不误丢关思考参数）-> 200
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(
+            seen[0].get("response_format"),
+            {"type": "json_schema", "json_schema": EXTRACTION_JSON_SCHEMA},
+        )
+        self.assertEqual(seen[1].get("reasoning_effort"), "none")
+        self.assertEqual(seen[1].get("response_format"), {"type": "json_object"})
+
+    def test_json_schema_succeeds_first_try_and_respects_disable_flag(self):
+        """支持 json_schema 的上游（Ollama / vLLM / OpenAI）首轮即命中；关开关后退回 json_object。"""
+        from unittest import mock
+
+        from st_director.memory.consolidate import CONSOLIDATE_REACT_JSON_SCHEMA, make_consolidate_llm
+        from st_director.memory.extract import EXTRACTION_JSON_SCHEMA, make_llm
+
+        seen_extract: list[dict] = []
+        seen_cons: list[dict] = []
+
+        def fake_open_ext(_cfg, body):
+            seen_extract.append(dict(body))
+            return self._fake_resp(self._ok_body()), 200
+
+        def fake_open_cons(_cfg, body):
+            seen_cons.append(dict(body))
+            return self._fake_resp(self._ok_body('{"thought":"ok","action":"finish","args":{"summary":"done"}}')), 200
+
+        cfg = SimpleNamespace(
+            memory_model="qwen3:1.7b",
+            memory_consolidate_model="",
+            model_ids=["qwen3:1.7b"],
+            model_map={},
+            upstream_model="",
+            memory_reasoning_effort="none",
+            memory_json_mode=True,
+            memory_json_schema=True,
+            memory_disable_thinking=False,
+        )
+        with mock.patch("st_director.memory.extract.open_upstream", side_effect=fake_open_ext):
+            make_llm(cfg)([{"role": "user", "content": "hi"}])
+        with mock.patch("st_director.memory.consolidate.open_upstream", side_effect=fake_open_cons):
+            make_consolidate_llm(cfg)([{"role": "user", "content": "hi"}])
+
+        self.assertEqual(seen_extract[0]["response_format"]["type"], "json_schema")
+        self.assertEqual(seen_extract[0]["response_format"]["json_schema"], EXTRACTION_JSON_SCHEMA)
+        self.assertEqual(seen_cons[0]["response_format"]["type"], "json_schema")
+        self.assertEqual(seen_cons[0]["response_format"]["json_schema"], CONSOLIDATE_REACT_JSON_SCHEMA)
+
+        # 关闭 MEMORY_JSON_SCHEMA 后回退为 json_object
+        cfg_off = SimpleNamespace(**{**cfg.__dict__, "memory_json_schema": False})
+        seen_extract.clear()
+        with mock.patch("st_director.memory.extract.open_upstream", side_effect=fake_open_ext):
+            make_llm(cfg_off)([{"role": "user", "content": "hi"}])
+        self.assertEqual(seen_extract[0]["response_format"], {"type": "json_object"})
+
 
 class OpenLoopsAutoCloseTest(unittest.TestCase):
     """验证未闭合待办（open_loops）的确定性自动闭合逻辑与防误关护栏。"""
