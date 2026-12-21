@@ -20,12 +20,12 @@
 ┌──────────────▼──────────────────────────────────┴──────────────┐
 │  st-director（Python 3.11+ 纯标准库接入与编排层）               │
 │  ├─ 在线前处理 (before_request)                                │
-│  │   滚动上下文压缩 → 安全 → 意图 → 工具分流 → 记忆与状态注入   │
+│  │   KV-Cache 前缀稳定 + Epoch 压缩 → 安全 → 意图/工具 → 记忆/简报 │
 │  ├─ 上游代理与后处理 (server / upstream / after_response)       │
-│  │   loopback 直连 / SSE & tool_calls / 空回复与复读自动重试    │
+│  │   loopback 直连 / JSON Schema 约束 / 空回复与复读自动重试     │
 │  └─ 旁路异步与离线闭环                                          │
-│      JSONL 轨迹日志 → 空闲抽取 + 护栏 + 待办自动闭合 → SQLite   │
-│      离线整理 ReAct Agent (consolidate) · 11 组离线评估 + SEED  │
+│      JSONL 轨迹日志 → 空闲抽取 + 护栏 + 双时态演进 → SQLite      │
+│      Sleep-Time 预编译 + ReAct 整理 · 11 组离线评估 + SEED RL   │
 └──────────────┬─────────────────────────────────────────────────┘
                │
 ┌──────────────▼─────────────────────────────────────────────────┐
@@ -41,18 +41,18 @@
 
 ## 本仓库现在在哪
 
-已覆盖完整在线编排与离线记忆/评估闭环（~20500 行纯标准库运行时 + ~12900 行测试，共 **882 项**离线单测）：
+已覆盖完整在线编排与离线记忆/评估闭环（~22100 行纯标准库运行时 + ~13700 行测试，共 **903 项**离线单测）：
 
-- **接入层（Phase 0）**：OpenAI 兼容代理（流式 / 非流式 / `tool_calls` 透传）、本机 loopback 自动绕过系统代理直连、按模型思考控制与 Ollama 硬编码 `<think>` 模板防泄护栏、`max_tokens` 保底、长对话滚动上下文压缩（`context.py`）、本地时间/时段注入（`TIME_INJECT`）、前后台错峰让路与静默冷却（`BACKGROUND_IDLE_SECONDS`）、无缓冲 JSONL 轨迹日志与结构化 400/422 独立降级链（`upstream.open_structured_upstream`）
-- **记忆与状态层（Phase 1–2）**：空闲后台抽取（支持批次中途让路）+ 确定性护栏（含动作/天气/元问句事实、疑问/戏谑待办、相对日期 `due` 纠偏与工具型时间问句事件拦截）+ `open_loops` 自动闭合 + 事件去重、SQLite 混合召回（字面 + `bge-m3` 向量 + 可选 Adaptive RAG / 指代补全 / 1-Hop 图扩展 / System-1 二阶段 Rerank）、关系/情绪状态机、三端对齐的多角色 `scope`（支持 `MEMORY_SCOPE_STRICT` 与 `memory migrate-scope` 迁移）、按角色隔离且拟稿失败暂缓防裸发的主动触达与多通道送达
-- **离线整理与面板闭环**：后台离线记忆整理 ReAct Agent（`st-director memory consolidate --mode rule|hybrid|react`，事实与事件双去重并内置肯定/否定极性保护）；ST 扩展面板接入 `/memory/diagnostics` 实时诊断条、`/memory/health`、一键整理与行内撤销、主动提醒一键检查/触发（带角色标签）、事实/事件归档恢复及收消息/切角色自动刷新
-- **运行时治理与 RL 评估**：安全边界、意图识别、工具路由、A-B-A 隔轮抗套路动态导演微调（4 轮窗口 + 动态禁用重复意象）、出戏与多轮隔轮自复读检测（3 轮窗口）、空回复自动兜底重试与输出侧审核（含流式首段短缓冲重试与流尾安全闭环补发），`memory feedback --analyze` 真实重答归因分析 + 9 条 CI 基线 + `rag_advanced` 5 组消融 + `real_guards` 24 例负例验证 + SEED 两阶段 Agentic RL 管线
+- **接入与推理优化层（Phase 0）**：OpenAI 兼容代理（流式 / 非流式 / `tool_calls` 透传）、本机 loopback 自动绕过系统代理直连、按模型思考控制与 Ollama 硬编码 `<think>` 模板防泄护栏、`max_tokens` 保底、**KV-Cache 前缀稳定化 + Epoch 分段冻结压缩**（`context.py`，跨轮追踪并尾移抖动的世界书，冻结复用 `【前情提要】` 避免每轮击穿本地前缀缓存）、本地时间/时段注入（`TIME_INJECT`）、前后台错峰让路与静默冷却（`BACKGROUND_IDLE_SECONDS`）、无缓冲 JSONL 轨迹日志与**严格 JSON Schema 约束解码 + 错误感知 400/422 独立降级链**（`upstream.open_structured_upstream`，支持 `json_schema → json_object → plain` 平滑回退且不误丢关思考参数）
+- **记忆与双时态状态层（Phase 1–2）**：空闲后台抽取（支持批次中途让路）+ 确定性护栏（含动作/天气/元问句事实、疑问/戏谑待办、相对日期 `due` 纠偏与工具型时间问句事件拦截）+ `open_loops` 自动闭合 + 事件去重、**双时态记忆账本（Bi-Temporal Memory）**（`facts` 维护 `valid_from` / `valid_until` / `superseded_by`，区分错误否认与事实演进，支持时间点快照 `facts_as_of` 与回溯意图自动召回 `【历史演进】`）、SQLite 混合召回（字面 + `bge-m3` 向量 + 可选 Adaptive RAG / 指代补全 / 1-Hop 图扩展 / System-1 二阶段 Rerank）、关系/情绪状态机、三端对齐的多角色 `scope`（支持 `MEMORY_SCOPE_STRICT` 与 `memory migrate-scope` 迁移）、按角色隔离且拟稿失败暂缓防裸发的主动触达与多通道送达
+- **Sleep-Time 离线计算、整理与面板闭环**：**Sleep-Time Compute**（`sleeptime.py`，空闲期按间隔自动执行规则清理 + 基于 `memory_fingerprint()` 指纹幂等预编译「核心记忆简报」，支持零模型 `rule` 与可选 `llm` 反思回退，热路径可 0ms 读缓存稳定注入）；后台离线记忆整理 ReAct Agent（`st-director memory consolidate --mode rule|hybrid|react`，事实与事件双去重并内置肯定/否定极性保护）；ST 扩展面板接入 `/memory/diagnostics` 实时诊断条、`/memory/health`、一键整理与行内撤销、主动提醒一键检查/触发（带角色标签）、事实/事件归档恢复及收消息/切角色自动刷新
+- **运行时治理与 RL 评估**：安全边界、意图识别、工具路由、A-B-A 隔轮 + **开场舞台动作骨架抗套路**动态导演微调（4 轮窗口 + 剥离修饰词 2-gram Dice 骨架比对 + 动态禁用重复意象）、出戏与多轮隔轮自复读检测（3 轮窗口）、空回复自动兜底重试与输出侧审核（含流式首段短缓冲重试与流尾安全闭环补发），`memory feedback --analyze` 真实重答归因分析 + 9 条 CI 基线 + `rag_advanced` 5 组消融 + `real_guards` 34 例负例验证 + SEED 两阶段 Agentic RL 管线
 
 两个核心扩展点（都在 `st_director/director.py`）：
 
 | 钩子 | 时机 | 做什么 |
 |---|---|---|
-| `before_request` | 转发给上游之前 | 滚动上下文压缩、意图识别、工具分流、本地时间注入（`TIME_INJECT`）、安全检测、检索记忆、注入关系状态 / 导演指令 / A-B-A 抗套路微调 |
+| `before_request` | 转发给上游之前 | KV-Cache 前缀稳定化、Epoch 分段冻结压缩、意图识别、工具分流、本地时间注入（`TIME_INJECT`）、安全检测、检索记忆（含预编译记忆卡与双时态回溯）、注入关系状态 / 导演指令 / A-B-A 与动作骨架抗套路微调 |
 | `after_response` | 响应拼装完成、写日志之前 | 输出侧审核（出戏 / 多轮隔轮自复读 / 内容边界 / 安全闭环）、工具调用审计、落盘 `signals` |
 
 代理本身不需要为这些改动。
