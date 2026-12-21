@@ -265,6 +265,25 @@ def build_parser() -> argparse.ArgumentParser:
     migrate_cmd.add_argument("--to", dest="target_scope", required=True, help="目标角色 scope（如 鼠宝）")
     migrate_cmd.add_argument("--dry-run", action="store_true", help="只预览迁移条数，不写库")
     migrate_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+
+    timeline_cmd = memory_commands.add_parser(
+        "timeline", help="查看双时态事实演进时间线，或查询某个历史时间点（--as-of）有效事实快照"
+    )
+    timeline_cmd.add_argument("--subject", default="", help="按主体过滤（如 用户）")
+    timeline_cmd.add_argument("--predicate", default="", help="按属性过滤（如 职业 / 城市）")
+    timeline_cmd.add_argument("--scope", default="", help="按角色 scope 过滤；留空查全部")
+    timeline_cmd.add_argument("--as-of", default="", help="查询该日期/时间点的历史快照（如 2026-06-01）")
+    timeline_cmd.add_argument("--limit", type=int, default=50)
+    timeline_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+
+    sleeptime_cmd = memory_commands.add_parser(
+        "sleeptime", help="手动执行一次 Sleep-Time 空闲整理与核心记忆简报预编译"
+    )
+    sleeptime_cmd.add_argument("--scope", default="", help="只编译指定角色 scope；留空编译全部活跃 scope")
+    sleeptime_cmd.add_argument("--llm", action="store_true", help="使用本地小模型做自然语言反思编译（默认零模型 rule 模式）")
+    sleeptime_cmd.add_argument("--force", action="store_true", help="忽略指纹缓存强制重新编译")
+    sleeptime_cmd.add_argument("--no-consolidate", action="store_true", help="跳过规则预整理，仅编译记忆卡")
+    sleeptime_cmd.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     return parser
 
 
@@ -318,6 +337,79 @@ def cmd_memory_migrate_scope(config, args) -> int:
         f"事实 {report['facts']}，待办 {report['open_loops']}，事件 {report['episodes']}，"
         f"主动消息 {report['proactive_messages']}（跳过重复 {report['skipped_duplicates']}）"
     )
+    return 0
+
+
+def cmd_memory_timeline(config, args) -> int:
+    """查看双时态事实演进时间线或指定时间点的快照。"""
+    from .memory.store import MemoryStore
+
+    scope = str(getattr(args, "scope", "") or "")
+    strict_scope = bool(scope and scope != "*" and getattr(config, "memory_scope_strict", False))
+    as_of = str(getattr(args, "as_of", "") or "").strip()
+    limit = int(getattr(args, "limit", 50) or 50)
+
+    with MemoryStore(config.memory_db) as store:
+        if as_of:
+            rows = store.facts_as_of(as_of, scope=scope, strict_scope=strict_scope, limit=limit)
+            if getattr(args, "json", False):
+                print(json.dumps({"as_of": as_of, "facts": rows}, ensure_ascii=False, indent=2))
+                return 0
+            print(f"时间点快照 @ {as_of}（共 {len(rows)} 条）：")
+            for r in rows:
+                vf = str(r.get("valid_from") or r.get("turn_ts") or "")[:10]
+                vu = str(r.get("valid_until") or "至今")[:10]
+                print(f"  #{r['id']} [{vf} ~ {vu}] {r['statement']}")
+            return 0
+
+        rows = store.list_fact_history(
+            subject=str(getattr(args, "subject", "") or ""),
+            predicate=str(getattr(args, "predicate", "") or ""),
+            scope=scope,
+            strict_scope=strict_scope,
+            limit=limit,
+        )
+    if getattr(args, "json", False):
+        print(json.dumps({"history": rows}, ensure_ascii=False, indent=2))
+        return 0
+    if not rows:
+        print("暂无事实时间线记录。")
+        return 0
+    print(f"双时态事实时间线（共 {len(rows)} 条）：")
+    for r in rows:
+        vf = str(r.get("valid_from") or r.get("turn_ts") or "")[:10]
+        vu = str(r.get("valid_until") or "至今")[:10]
+        tail = f" -> #{r['superseded_by']}（{r.get('superseded_statement') or ''}）" if r.get("superseded_by") else ""
+        print(f"  #{r['id']} [{vf} ~ {vu}] {r['statement']}{tail}")
+    return 0
+
+
+def cmd_memory_sleeptime(config, args) -> int:
+    """手动执行一次 Sleep-Time 空闲整理与核心记忆简报预编译。"""
+    from .memory.sleeptime import run_sleeptime_cycle
+    from .memory.store import MemoryStore
+
+    with MemoryStore(config.memory_db) as store:
+        result = run_sleeptime_cycle(
+            config,
+            store,
+            scope=str(getattr(args, "scope", "") or ""),
+            use_llm=True if getattr(args, "llm", False) else None,
+            run_consolidate_rule=not bool(getattr(args, "no_consolidate", False)),
+            force=bool(getattr(args, "force", False)),
+        )
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"Sleep-Time 完成：规则清理 {result['consolidated_actions']} 项，"
+        f"更新简报 {result['cards_updated']} 份，跳过未变更 {result['cards_skipped']} 份。"
+    )
+    for item in result["cards"]:
+        print(f"  - [{item['scope']}] {item['status']} ({item['mode']}, {item['chars']} 字)")
+        if item.get("card_text"):
+            for line in str(item["card_text"]).splitlines():
+                print(f"      {line}")
     return 0
 
 
@@ -646,6 +738,8 @@ def main(argv: list[str] | None = None) -> int:
             "feedback": cmd_memory_feedback,
             "consolidate": memory_consolidate.cmd_consolidate,
             "migrate-scope": cmd_memory_migrate_scope,
+            "timeline": cmd_memory_timeline,
+            "sleeptime": cmd_memory_sleeptime,
         }
         return handlers[args.memory_command](config, args)
     return run(config)

@@ -36,9 +36,20 @@ _ADAPTIVE_GREETING_RE = re.compile(
 _ANAPHORA_RE = re.compile(
     r"(他|她|它|他们|她们|这件事|那件事|这事|那事|那个|这个|上次|之前|刚才|那次|后来|进展|搞定了|办完了|怎么样了|好点了吗|还行吗)"
 )
+# 双时态回溯意图：询问过去/曾经/变化前的情况时，额外召回已演进（superseded）的历史事实
+_RETROSPECTIVE_RE = re.compile(
+    r"(以前|之前|曾经|过去|原来|原本|原先|起初|最早|从前|换工作前|搬家前|转行前|改行前|以前做|以前住|以前喜欢|"
+    r"什么时候换|什么时候搬|变过|历史|used\s+to|previously|formerly|before\s+i\s+moved)",
+    re.IGNORECASE,
+)
 _GENERIC_ENTITIES = frozenset(
     {"用户", "助手", "对方", "自己", "我", "你", "他", "她", "它", "东西", "事情", "工作", "生活", "最近", "今天", "明天"}
 )
+
+
+def is_retrospective_query(query: str) -> bool:
+    """判断用户是否在回溯过去或询问事实变化（触发双时态历史演进召回）。"""
+    return bool(_RETROSPECTIVE_RE.search(str(query or "")))
 
 
 def should_skip_retrieval(query: str, intent: str | None = None) -> bool:
@@ -277,12 +288,13 @@ class Selection:
     relevant: list[Pick] = field(default_factory=list)
     episodes: list[Pick] = field(default_factory=list)
     open_loops: list[Pick] = field(default_factory=list)
+    history: list[Pick] = field(default_factory=list)
     adaptive_skipped: bool = False
     reranked: bool = False
     graph_hits: int = 0
 
     def everything(self) -> list[Pick]:
-        return [*self.open_loops, *self.core, *self.relevant, *self.episodes]
+        return [*self.open_loops, *self.core, *self.relevant, *self.episodes, *self.history]
 
     def is_empty(self) -> bool:
         return not self.everything()
@@ -295,6 +307,8 @@ class Selection:
             "relevant": [p.id for p in self.relevant],
             "episodes": [p.id for p in self.episodes],
         }
+        if self.history:
+            note["history"] = [p.id for p in self.history]
         if self.adaptive_skipped:
             note["adaptive_skipped"] = True
         if self.reranked:
@@ -422,6 +436,8 @@ def select(
     rerank_top_n: int = 15,
     rerank_weight: float = 0.6,
     rerank_min_score: float = 0.0,
+    include_history: bool | None = None,
+    history_limit: int = 3,
 ) -> Selection:
     """按四个信号挑记忆。weights = (语义相关, 时间衰减, 情感显著度)。
 
@@ -640,6 +656,40 @@ def select(
         [*selection.open_loops, *selection.core, *selection.relevant],
         top_k,
     )
+
+    # 双时态回溯：用户询问「以前/曾经/之前」时，召回已演进（superseded）的历史事实供时间线回答
+    want_history = is_retrospective_query(query) if include_history is None else bool(include_history)
+    if want_history and history_limit > 0:
+        superseded = store.list_superseded_facts(limit=100, scope=scope, strict_scope=strict_scope)
+        hist_picks: list[Pick] = []
+        for row in superseded:
+            base_text = str(row.get("statement") or "")
+            if not base_text:
+                continue
+            pred = str(row.get("predicate") or "")
+            rel_stmt = relevance(query, base_text, idf)
+            rel_pred = 0.35 if (pred and pred in query) else 0.0
+            rel = max(rel_stmt, rel_pred)
+            # 历史查询时哪怕是宽泛回溯（「我以前有哪些变化」）也能召回最近演进记录，但有相关词的排最前
+            score = rel + 0.1 * float(row.get("confidence") or 0.5)
+            v_from = str(row.get("valid_from") or row.get("turn_ts") or "")[:10]
+            v_until = str(row.get("valid_until") or "")[:10]
+            span = f"{v_from} ~ {v_until}" if (v_from and v_until) else (v_until or v_from)
+            replaced = str(row.get("superseded_statement") or "").strip()
+            suffix = f"（{span}，后变更为：{replaced}）" if replaced else (f"（{span}）" if span else "")
+            hist_picks.append(
+                Pick(
+                    "history",
+                    int(row["id"]),
+                    f"{base_text}{suffix}",
+                    score,
+                    str(row.get("valid_until") or row.get("turn_ts") or ""),
+                    {"relevance": round(rel, 3), "valid_from": v_from, "valid_until": v_until},
+                )
+            )
+        hist_picks.sort(key=lambda p: (p.score, p.turn_ts), reverse=True)
+        selection.history = hist_picks[: max(1, int(history_limit))]
+
     return selection
 
 
@@ -651,6 +701,7 @@ HEADER = (
     "也不要拿它当话题开头。"
 )
 LOOP_HEADER = "【还没完成的事】对方提到过下面这些事。如果合适，可以主动问起进展："
+HISTORY_HEADER = "【历史演进】以下是对方过去曾经成立、后来已变更的记录（仅在聊到过去或变化时参考）："
 
 
 def render(selection: Selection, *, max_chars: int = 600) -> str | None:
@@ -670,6 +721,10 @@ def render(selection: Selection, *, max_chars: int = 600) -> str | None:
             lines.append(f"- {pick.text}（{pick.turn_ts[5:10]}）")
         for pick in selection.episodes:
             lines.append(f"- {pick.text}（{pick.turn_ts[5:10]}）")
+    if selection.history:
+        lines.append(HISTORY_HEADER)
+        for pick in selection.history:
+            lines.append(f"- {pick.text}")
 
     # 预算控制：先保证未闭合事件，再从后往前砍
     while lines and len("\n".join(lines)) > max_chars and len(lines) > 2:

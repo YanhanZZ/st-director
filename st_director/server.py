@@ -468,6 +468,45 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(
                     200, {"turns": recent_diagnostics(self.config.log_dir, limit=diag_limit)}
                 )
+            elif path == "/memory/timeline":
+                strict_scope = bool(scope and scope != "*" and getattr(self.config, "memory_scope_strict", False))
+                as_of = first("as_of", "").strip()
+                if as_of:
+                    self._send_json(
+                        200,
+                        {
+                            "as_of": as_of,
+                            "scope": scope or "*",
+                            "facts": store.facts_as_of(
+                                as_of, scope=scope, strict_scope=strict_scope, limit=limit
+                            ),
+                        },
+                    )
+                else:
+                    self._send_json(
+                        200,
+                        {
+                            "scope": scope or "*",
+                            "history": store.list_fact_history(
+                                subject=first("subject", ""),
+                                predicate=first("predicate", ""),
+                                kind=first("kind", ""),
+                                scope=scope,
+                                strict_scope=strict_scope,
+                                limit=limit,
+                            ),
+                        },
+                    )
+            elif path == "/memory/card":
+                target_scope = scope if (scope and scope != "*") else "default"
+                self._send_json(
+                    200,
+                    {
+                        "scope": target_scope,
+                        "card": store.get_compiled_card(target_scope),
+                        "cards": store.list_compiled_cards(),
+                    },
+                )
             else:
                 self._oai_error(404, f"Unknown route: GET {self.path}", "invalid_request_error", "not_found")
 
@@ -519,6 +558,27 @@ class Handler(BaseHTTPRequestHandler):
                     auto_drop_overdue=auto_drop_overdue,
                 )
             self._send_json(200, report.as_dict())
+            return
+
+        if path == "/memory/sleeptime":
+            from .memory.sleeptime import run_sleeptime_cycle
+
+            payload = body if isinstance(body, dict) else {}
+            scope = str(payload.get("scope") or self._header_scope() or "")
+            use_llm = payload.get("use_llm")
+            use_llm_flag = None if use_llm is None else bool(use_llm)
+            force = bool(payload.get("force", True))
+            run_cons = bool(payload.get("run_consolidate", True))
+            with MemoryStore(self.config.memory_db) as store:
+                result = run_sleeptime_cycle(
+                    self.config,
+                    store,
+                    scope=scope,
+                    use_llm=use_llm_flag,
+                    run_consolidate_rule=run_cons,
+                    force=force,
+                )
+            self._send_json(200, result)
             return
 
         parts = [p for p in path.split("/") if p]  # ['memory', 'facts', '12', 'retract']

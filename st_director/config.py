@@ -137,6 +137,13 @@ class Config:
     memory_consolidate_max_steps: int
     memory_consolidate_max_actions: int
     memory_consolidate_stale_days: int
+    memory_bitemporal_auto_evolve: bool
+    sleeptime_enabled: bool
+    sleeptime_interval_minutes: float
+    sleeptime_use_llm: bool
+    sleeptime_model: str
+    sleeptime_card_inject: bool
+    sleeptime_card_max_chars: int
     relationship_enabled: bool
     relationship_inject: bool
     relationship_max_chars: int
@@ -253,6 +260,13 @@ class Config:
             "memory_consolidate_max_steps": self.memory_consolidate_max_steps,
             "memory_consolidate_max_actions": self.memory_consolidate_max_actions,
             "memory_consolidate_stale_days": self.memory_consolidate_stale_days,
+            "memory_bitemporal_auto_evolve": self.memory_bitemporal_auto_evolve,
+            "sleeptime_enabled": self.sleeptime_enabled,
+            "sleeptime_interval_minutes": self.sleeptime_interval_minutes,
+            "sleeptime_use_llm": self.sleeptime_use_llm,
+            "sleeptime_model": self.sleeptime_model or None,
+            "sleeptime_card_inject": self.sleeptime_card_inject,
+            "sleeptime_card_max_chars": self.sleeptime_card_max_chars,
             "relationship_enabled": self.relationship_enabled,
             "relationship_inject": self.relationship_inject,
             "proactive_enabled": self.proactive_enabled,
@@ -388,6 +402,16 @@ def load_config() -> Config:
         memory_consolidate_max_steps=max(1, _num(env.get("MEMORY_CONSOLIDATE_MAX_STEPS"), 8)),
         memory_consolidate_max_actions=max(1, _num(env.get("MEMORY_CONSOLIDATE_MAX_ACTIONS"), 10)),
         memory_consolidate_stale_days=max(1, _num(env.get("MEMORY_CONSOLIDATE_STALE_DAYS"), 14)),
+        # 双时态自动演进：开启后单值档案属性（职业/城市/公司等）的新值会自动闭合旧值有效期而非悬置冲突
+        memory_bitemporal_auto_evolve=_bool(env.get("MEMORY_BITEMPORAL_AUTO_EVOLVE"), False),
+        # Sleep-Time Compute：空闲期自动跑规则整理 + 预编译核心记忆简报（默认用零模型 rule 编译，不抢 GPU）
+        sleeptime_enabled=_bool(env.get("SLEEPTIME_ENABLED"), True),
+        sleeptime_interval_minutes=max(1.0, float(_num(env.get("SLEEPTIME_INTERVAL_MINUTES"), 30.0))),
+        sleeptime_use_llm=_bool(env.get("SLEEPTIME_USE_LLM"), False),
+        sleeptime_model=env.get("SLEEPTIME_MODEL") or "",
+        # 热路径 0ms 注入预编译记忆简报（按需开启，天然稳定前缀、减少碎片事实列表）
+        sleeptime_card_inject=_bool(env.get("SLEEPTIME_CARD_INJECT"), False),
+        sleeptime_card_max_chars=max(120, _num(env.get("SLEEPTIME_CARD_MAX_CHARS"), 320)),
         relationship_enabled=_bool(env.get("RELATIONSHIP_ENABLED"), True),
         relationship_inject=_bool(env.get("RELATIONSHIP_INJECT"), True),
         relationship_max_chars=_num(env.get("RELATIONSHIP_MAX_CHARS"), 220),

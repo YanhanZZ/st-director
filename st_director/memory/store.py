@@ -25,23 +25,30 @@ from pathlib import Path
 ALLOWED_KINDS = ("user_fact", "user_preference", "promise", "in_fiction", "world_fact")
 # 这两类属于角色/剧情上下文，多角色场景下按 scope 隔离；其余属于用户真实世界档案，跨角色共享
 SCOPED_FACT_KINDS = ("in_fiction", "world_fact")
+# 明确单值生活状态谓词：开启 MEMORY_BITEMPORAL_AUTO_EVOLVE 时，新时间点的取值会自动闭合旧值有效期而非悬置冲突
+SINGLE_VALUE_PREDICATES = frozenset(
+    {"职业", "工作", "城市", "所在城市", "居住地", "现居", "住址", "公司", "单位", "学校", "学历", "年龄", "感情状态", "婚姻状况"}
+)
 DEFAULT_SCOPE = "default"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS facts (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    turn_id     TEXT NOT NULL,
-    turn_ts     TEXT NOT NULL,
-    kind        TEXT NOT NULL,
-    subject     TEXT NOT NULL,
-    predicate   TEXT NOT NULL,
-    object      TEXT NOT NULL,
-    statement   TEXT NOT NULL,
-    confidence  REAL NOT NULL,
-    status      TEXT NOT NULL DEFAULT 'active',
-    note        TEXT,
-    scope       TEXT NOT NULL DEFAULT 'default',
-    created_at  TEXT NOT NULL
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id       TEXT NOT NULL,
+    turn_ts       TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    subject       TEXT NOT NULL,
+    predicate     TEXT NOT NULL,
+    object        TEXT NOT NULL,
+    statement     TEXT NOT NULL,
+    confidence    REAL NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'active',
+    note          TEXT,
+    scope         TEXT NOT NULL DEFAULT 'default',
+    valid_from    TEXT,
+    valid_until   TEXT,
+    superseded_by INTEGER,
+    created_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_facts_key ON facts (kind, subject, predicate);
 CREATE INDEX IF NOT EXISTS idx_facts_turn ON facts (turn_id);
@@ -170,6 +177,17 @@ CREATE TABLE IF NOT EXISTS interest_candidates (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_interest_cand_key
     ON interest_candidates (subject, predicate, object, scope);
+
+CREATE TABLE IF NOT EXISTS compiled_memory_cards (
+    scope          TEXT PRIMARY KEY,
+    card_text      TEXT NOT NULL,
+    source_hash    TEXT NOT NULL,
+    mode           TEXT NOT NULL DEFAULT 'rule',
+    facts_count    INTEGER NOT NULL DEFAULT 0,
+    episodes_count INTEGER NOT NULL DEFAULT 0,
+    loops_count    INTEGER NOT NULL DEFAULT 0,
+    updated_at     TEXT NOT NULL
+);
 """
 
 
@@ -290,11 +308,15 @@ class MemoryStore:
             ("episodes", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
             ("open_loops", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
             ("relationship_events", "scope", "scope TEXT NOT NULL DEFAULT 'default'"),
+            ("facts", "valid_from", "valid_from TEXT"),
+            ("facts", "valid_until", "valid_until TEXT"),
+            ("facts", "superseded_by", "superseded_by INTEGER"),
         ):
             columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if column not in columns:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_episodes_status ON episodes (status)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_facts_validity ON facts (status, valid_until)")
 
     def close(self) -> None:
         self.conn.close()
@@ -356,6 +378,7 @@ class MemoryStore:
         *,
         scope: str = DEFAULT_SCOPE,
         strict_scope: bool = False,
+        auto_evolve: bool = False,
     ) -> AddResult:
         result = AddResult()
         scope_val = normalize_scope(scope)
@@ -381,10 +404,12 @@ class MemoryStore:
                 result.duplicates += 1
                 continue
 
+            valid_from = fact.get("valid_from") or turn_ts or now_iso()
+            valid_until = fact.get("valid_until") or None
             cursor = self.conn.execute(
                 """INSERT INTO facts
-                   (turn_id, turn_ts, kind, subject, predicate, object, statement, confidence, scope, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (turn_id, turn_ts, kind, subject, predicate, object, statement, confidence, scope, valid_from, valid_until, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     turn_id,
                     turn_ts,
@@ -395,24 +420,41 @@ class MemoryStore:
                     normalize(fact.get("statement")) or f"{subject}{predicate}{obj}",
                     float(fact.get("confidence", 0.5)),
                     fact_scope,
+                    valid_from,
+                    valid_until,
                     now_iso(),
                 ),
             )
-            new_id = cursor.lastrowid
+            new_id = int(cursor.lastrowid)
             result.added += 1
 
-            # 冲突：同 (kind, subject, predicate) 但取值不同；戏内事实（或严格模式下的全部事实）仅在同一 scope 内判定冲突
+            # 冲突 / 双时态演进：同 (kind, subject, predicate) 但取值不同
             if use_scope:
                 others = self.conn.execute(
-                    "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND scope=? AND id != ? AND status='active'",
+                    "SELECT id, turn_ts, valid_from FROM facts WHERE kind=? AND subject=? AND predicate=? AND scope=? AND id != ? AND status='active'",
                     (kind, subject, predicate, fact_scope, new_id),
                 ).fetchall()
             else:
                 others = self.conn.execute(
-                    "SELECT id FROM facts WHERE kind=? AND subject=? AND predicate=? AND id != ? AND status='active'",
+                    "SELECT id, turn_ts, valid_from FROM facts WHERE kind=? AND subject=? AND predicate=? AND id != ? AND status='active'",
                     (kind, subject, predicate, new_id),
                 ).fetchall()
+            can_evolve = auto_evolve and predicate in SINGLE_VALUE_PREDICATES
             for other in others:
+                other_ts = str(other["valid_from"] or other["turn_ts"] or "")
+                if can_evolve and valid_from and other_ts and str(valid_from) > other_ts:
+                    self.conn.execute(
+                        "UPDATE facts SET status='retracted', valid_until=?, superseded_by=?, note=? "
+                        "WHERE id=? AND status='active'",
+                        (
+                            valid_from,
+                            new_id,
+                            f"双时态自动演进：被 #{new_id} 替代",
+                            int(other["id"]),
+                        ),
+                    )
+                    self._resolve_conflicts_for(int(other["id"]))
+                    continue
                 a, b = sorted((new_id, other["id"]))
                 exists = self.conn.execute(
                     "SELECT 1 FROM conflicts WHERE fact_a=? AND fact_b=?", (a, b)
@@ -1078,9 +1120,18 @@ class MemoryStore:
             kept.append(a["id"])
         if decision in ("trust_b", "keep_both"):
             kept.append(b["id"])
+        winner = a if decision == "trust_a" else (b if decision == "trust_b" else None)
         for fact in (a, b):
             if fact["id"] not in kept and fact["status"] == "active":
-                if self.retract_fact(fact["id"], note or f"冲突 #{conflict_id} 裁决：{decision}"):
+                reason_note = note or f"冲突 #{conflict_id} 裁决：{decision}"
+                winner_ts = str((winner["valid_from"] or winner["turn_ts"]) if winner is not None else "")
+                loser_ts = str(fact["valid_from"] or fact["turn_ts"] or "")
+                # 采信时间更新的一方时，按双时态规则闭合旧事实有效期并记录 superseded_by，保留历史时间线；
+                # 采信旧方（拒绝新方误抽）则走普通撤回，不把错误抽取混入历史。
+                if winner is not None and winner_ts and loser_ts and winner_ts >= loser_ts:
+                    if self.supersede_fact(fact["id"], winner["id"], valid_until=winner_ts, note=reason_note):
+                        retracted.append(fact["id"])
+                elif self.retract_fact(fact["id"], reason_note):
                     retracted.append(fact["id"])
 
         self.conn.execute(
@@ -1126,13 +1177,34 @@ class MemoryStore:
         if row is None:
             return False
         self.conn.execute(
-            "UPDATE facts SET status='active', note=NULL WHERE id IN (?, ?) AND status='retracted'",
+            "UPDATE facts SET status='active', note=NULL, valid_until=NULL, superseded_by=NULL "
+            "WHERE id IN (?, ?) AND status='retracted'",
             (row["fact_a"], row["fact_b"]),
         )
         cursor = self.conn.execute(
             "UPDATE conflicts SET resolved=0, resolved_by=NULL, decision=NULL, note=NULL WHERE id=?",
             (conflict_id,),
         )
+        self.conn.commit()
+        return cursor.rowcount > 0
+
+    def supersede_fact(
+        self, old_fact_id: int, new_fact_id: int, *, valid_until: str = "", note: str = ""
+    ) -> bool:
+        """双时态演进：优雅闭合旧事实的有效期（valid_until / superseded_by），保留历史轨迹供时间线回溯。"""
+        if int(old_fact_id) == int(new_fact_id):
+            return False
+        newer = self.conn.execute("SELECT id, turn_ts, valid_from FROM facts WHERE id=?", (new_fact_id,)).fetchone()
+        if newer is None:
+            return False
+        until_ts = valid_until or newer["valid_from"] or newer["turn_ts"] or now_iso()
+        cursor = self.conn.execute(
+            "UPDATE facts SET status='retracted', valid_until=?, superseded_by=?, note=? "
+            "WHERE id=? AND status='active'",
+            (until_ts, int(new_fact_id), note or f"已演进为 #{new_fact_id}", int(old_fact_id)),
+        )
+        if cursor.rowcount:
+            self._resolve_conflicts_for(int(old_fact_id))
         self.conn.commit()
         return cursor.rowcount > 0
 
@@ -1147,9 +1219,10 @@ class MemoryStore:
         return cursor.rowcount > 0
 
     def restore_fact(self, fact_id: int, note: str = "") -> bool:
-        """恢复一条被撤回的事实（撤销面板否认或离线整理撤回），并重新同步冲突状态。"""
+        """恢复一条被撤回或被替代的事实（撤销否认/演进），清空失效区间并重新同步冲突状态。"""
         cursor = self.conn.execute(
-            "UPDATE facts SET status='active', note=? WHERE id=? AND status='retracted'",
+            "UPDATE facts SET status='active', note=?, valid_until=NULL, superseded_by=NULL "
+            "WHERE id=? AND status='retracted'",
             (note or None, fact_id),
         )
         if cursor.rowcount:
@@ -1266,6 +1339,192 @@ class MemoryStore:
         params.append(limit)
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
+    def list_superseded_facts(
+        self,
+        limit: int = 100,
+        *,
+        scope: str = "",
+        strict_scope: bool = False,
+    ) -> list[dict]:
+        """列出历史上曾经成立、后来被更新事实替代的双时态记录（排除被否认的错误记忆）。"""
+        sql = """
+            SELECT f.*, nxt.statement AS superseded_statement, nxt.object AS superseded_object
+            FROM facts f
+            LEFT JOIN facts nxt ON nxt.id = f.superseded_by
+            WHERE f.superseded_by IS NOT NULL
+        """
+        params: list = []
+        if scope and scope != "*":
+            if strict_scope:
+                sql += " AND f.scope = ?"
+            else:
+                sql += " AND (f.kind NOT IN ('in_fiction', 'world_fact') OR f.scope = ?)"
+            params.append(normalize_scope(scope))
+        sql += " ORDER BY COALESCE(f.valid_until, f.turn_ts) DESC, f.id DESC LIMIT ?"
+        params.append(limit)
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
+    def list_fact_history(
+        self,
+        *,
+        subject: str = "",
+        predicate: str = "",
+        kind: str = "",
+        scope: str = "",
+        strict_scope: bool = False,
+        limit: int = 100,
+    ) -> list[dict]:
+        """按生效时间线列出事实演进轨迹（包含当前活跃与历史被替代事实，排除误抽否认项）。"""
+        sql = """
+            SELECT f.*, nxt.statement AS superseded_statement
+            FROM facts f
+            LEFT JOIN facts nxt ON nxt.id = f.superseded_by
+            WHERE (f.status = 'active' OR f.superseded_by IS NOT NULL)
+        """
+        params: list = []
+        if subject:
+            sql += " AND f.subject = ?"
+            params.append(normalize(subject))
+        if predicate:
+            sql += " AND f.predicate = ?"
+            params.append(normalize(predicate))
+        if kind:
+            sql += " AND f.kind = ?"
+            params.append(kind)
+        if scope and scope != "*":
+            if strict_scope:
+                sql += " AND f.scope = ?"
+            else:
+                sql += " AND (f.kind NOT IN ('in_fiction', 'world_fact') OR f.scope = ?)"
+            params.append(normalize_scope(scope))
+        sql += " ORDER BY COALESCE(f.valid_from, f.turn_ts) ASC, f.id ASC LIMIT ?"
+        params.append(limit)
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
+    def facts_as_of(
+        self,
+        as_of: str,
+        *,
+        scope: str = "",
+        strict_scope: bool = False,
+        limit: int = 100,
+    ) -> list[dict]:
+        """双时态时间点快照：返回在 `as_of`（ISO 日期或时间戳）那一刻有效的所有事实。"""
+        ts = str(as_of or "").strip()
+        if len(ts) == 10:
+            # 传日期（YYYY-MM-DD）时按当天结束比较，确保当天写入的事实可见
+            ts = f"{ts}T23:59:59Z"
+        sql = """
+            SELECT * FROM facts
+            WHERE (status = 'active' OR superseded_by IS NOT NULL)
+              AND COALESCE(valid_from, turn_ts) <= ?
+              AND (valid_until IS NULL OR valid_until > ?)
+        """
+        params: list = [ts, ts]
+        if scope and scope != "*":
+            if strict_scope:
+                sql += " AND scope = ?"
+            else:
+                sql += " AND (kind NOT IN ('in_fiction', 'world_fact') OR scope = ?)"
+            params.append(normalize_scope(scope))
+        sql += " ORDER BY COALESCE(valid_from, turn_ts) DESC, id DESC LIMIT ?"
+        params.append(limit)
+        return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
+
+    # ---------- Sleep-Time 预编译记忆卡 ----------
+
+    def get_compiled_card(self, scope: str = DEFAULT_SCOPE) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM compiled_memory_cards WHERE scope = ?",
+            (normalize_scope(scope),),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def save_compiled_card(
+        self,
+        scope: str,
+        card_text: str,
+        source_hash: str,
+        *,
+        mode: str = "rule",
+        facts_count: int = 0,
+        episodes_count: int = 0,
+        loops_count: int = 0,
+    ) -> None:
+        scope_val = normalize_scope(scope)
+        self.conn.execute(
+            """INSERT INTO compiled_memory_cards
+               (scope, card_text, source_hash, mode, facts_count, episodes_count, loops_count, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(scope) DO UPDATE SET
+                 card_text      = excluded.card_text,
+                 source_hash    = excluded.source_hash,
+                 mode           = excluded.mode,
+                 facts_count    = excluded.facts_count,
+                 episodes_count = excluded.episodes_count,
+                 loops_count    = excluded.loops_count,
+                 updated_at     = excluded.updated_at""",
+            (
+                scope_val,
+                card_text.strip(),
+                source_hash,
+                mode,
+                int(facts_count),
+                int(episodes_count),
+                int(loops_count),
+                now_iso(),
+            ),
+        )
+        self.conn.commit()
+
+    def delete_compiled_card(self, scope: str = DEFAULT_SCOPE) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM compiled_memory_cards WHERE scope = ?", (normalize_scope(scope),)
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def list_compiled_cards(self) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM compiled_memory_cards ORDER BY updated_at DESC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_active_scopes(self) -> list[str]:
+        """收集记忆库里存在活跃记忆或关系状态的所有 scope。"""
+        scopes: set[str] = set()
+        for sql in (
+            "SELECT DISTINCT scope FROM facts WHERE status='active'",
+            "SELECT DISTINCT scope FROM episodes WHERE status='active'",
+            "SELECT DISTINCT scope FROM open_loops WHERE status='open'",
+            "SELECT DISTINCT scope FROM relationship_scopes",
+        ):
+            for row in self.conn.execute(sql).fetchall():
+                scopes.add(normalize_scope(row["scope"]))
+        if not scopes:
+            rel = self.conn.execute("SELECT turns FROM relationship_state WHERE id=1").fetchone()
+            if rel and int(rel["turns"] or 0) > 0:
+                scopes.add(DEFAULT_SCOPE)
+        return sorted(scopes)
+
+    def memory_fingerprint(self, *, scope: str = "", strict_scope: bool = False) -> str:
+        """为当前记忆快照生成确定性哈希，供 Sleep-Time 判断是否需要重新编译记忆卡。"""
+        import hashlib
+
+        h = hashlib.sha1()
+        query_scope = scope if scope and scope != "*" else ""
+        for row in self.list_facts(limit=100, include_retracted=False, scope=query_scope, strict_scope=strict_scope):
+            h.update(f"F:{row['id']}:{row['statement']}:{row['turn_ts']}\n".encode("utf-8"))
+        for row in self.list_superseded_facts(limit=20, scope=query_scope, strict_scope=strict_scope):
+            h.update(f"H:{row['id']}:{row['valid_until']}:{row['superseded_by']}\n".encode("utf-8"))
+        for row in self.list_episodes(limit=20, scope=query_scope):
+            h.update(f"E:{row['id']}:{row['summary']}:{row['valence']}\n".encode("utf-8"))
+        for row in self.list_open_loops("open", limit=20, scope=query_scope):
+            h.update(f"L:{row['id']}:{row['intent']}:{row['due']}\n".encode("utf-8"))
+        rel = self.get_relationship(scope=query_scope or DEFAULT_SCOPE)
+        h.update(f"R:{rel.get('stage')}:{rel.get('turns')}\n".encode("utf-8"))
+        return h.hexdigest()[:20]
+
     def list_episodes(
         self, limit: int = 200, *, scope: str = "", include_archived: bool = False
     ) -> list[dict]:
@@ -1348,12 +1607,14 @@ class MemoryStore:
         return {
             "facts": count("SELECT COUNT(*) FROM facts WHERE status='active'"),
             "facts_retracted": count("SELECT COUNT(*) FROM facts WHERE status='retracted'"),
+            "facts_superseded": count("SELECT COUNT(*) FROM facts WHERE superseded_by IS NOT NULL"),
             "facts_by_kind": by_kind,
             "episodes": count("SELECT COUNT(*) FROM episodes WHERE status='active'"),
             "episodes_archived": count("SELECT COUNT(*) FROM episodes WHERE status='archived'"),
             "open_loops_open": count("SELECT COUNT(*) FROM open_loops WHERE status='open'"),
             "open_loops_total": count("SELECT COUNT(*) FROM open_loops"),
             "conflicts_unresolved": count("SELECT COUNT(*) FROM conflicts WHERE resolved = 0"),
+            "compiled_cards": count("SELECT COUNT(*) FROM compiled_memory_cards"),
             "turns_processed": count("SELECT COUNT(*) FROM processed_turns"),
             "relationship": self.get_relationship(),
             "proactive_pending": count("SELECT COUNT(*) FROM proactive_messages WHERE status='pending'"),

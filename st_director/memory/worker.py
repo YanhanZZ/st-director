@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 
 from ..config import Config
 from .extract import make_llm
 from .runner import LogCursor, run_extract
+from .sleeptime import run_sleeptime_cycle
 from .store import MemoryStore
 
 FAILED = ("llm_error", "parse_error")
@@ -54,6 +56,7 @@ def run_worker(
     cursor = LogCursor()
     pending: list[dict] = []
     cycles = 0
+    last_sleeptime_at = 0.0
     while max_cycles is None or cycles < max_cycles:
         cycles += 1
         try:
@@ -92,6 +95,24 @@ def run_worker(
                     on_report(
                         f"[memory] 抽取 {len(done)} 轮：事实 +{facts}，事件 +{episodes}，冲突 {conflicts}"
                     )
+
+                # Sleep-Time Compute：空闲期按间隔运行确定性整理与核心记忆简报预编译
+                if getattr(config, "sleeptime_enabled", False) and should_run():
+                    interval_s = max(60.0, float(getattr(config, "sleeptime_interval_minutes", 30.0)) * 60.0)
+                    now_mono = time.monotonic()
+                    if last_sleeptime_at <= 0.0 or (now_mono - last_sleeptime_at) >= interval_s:
+                        with MemoryStore(config.memory_db) as store:
+                            st_res = run_sleeptime_cycle(
+                                config,
+                                store,
+                                should_continue=should_run,
+                            )
+                        last_sleeptime_at = time.monotonic()
+                        if on_report and (st_res["consolidated_actions"] or st_res["cards_updated"]):
+                            on_report(
+                                f"[sleeptime] 规则清理 {st_res['consolidated_actions']} 项，"
+                                f"更新记忆简报 {st_res['cards_updated']} 份"
+                            )
         except Exception as err:  # worker 崩了不能带走代理
             print(f"[memory] 抽取出错：{type(err).__name__}: {err}", file=sys.stderr, flush=True)
         if max_cycles is not None:
