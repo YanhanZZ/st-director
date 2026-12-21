@@ -713,7 +713,10 @@ def extract_turn(
 
     scope = str((record.get("client") or {}).get("scope") or "default")
     strict_scope = bool(getattr(config, "memory_scope_strict", False)) if config is not None else False
-    added = store.add_facts(turn_id, turn_ts, facts, scope=scope, strict_scope=strict_scope)
+    auto_evolve = bool(getattr(config, "memory_bitemporal_auto_evolve", False)) if config is not None else False
+    added = store.add_facts(
+        turn_id, turn_ts, facts, scope=scope, strict_scope=strict_scope, auto_evolve=auto_evolve
+    )
     episodes_added = store.add_episodes(turn_id, turn_ts, episodes, scope=scope)
     loops_added = store.add_open_loops(turn_id, turn_ts, loops, scope=scope) if loops else 0
 

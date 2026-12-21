@@ -22,7 +22,16 @@ from datetime import datetime
 INJECT_POSITIONS = ("tail_system", "before_last_user", "merge_first_system")
 
 _WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
-_SKIP_PERSONA_TAGS = ("【长期记忆】", "【关系状态】", "【安全边界", "【前情提要】", "【当前时间】", "【表达微调】")
+_SKIP_PERSONA_TAGS = (
+    "【长期记忆】",
+    "【核心记忆简报】",
+    "【历史演进】",
+    "【关系状态】",
+    "【安全边界",
+    "【前情提要】",
+    "【当前时间】",
+    "【表达微调】",
+)
 
 # SillyTavern 默认首条主提示词格式：「Write 鼠宝's next reply in a fictional chat between 鼠宝 and Hayne.」
 _ST_CHAR_NAME_RE = re.compile(r"\bWrite\s+([^\r\n']{1,40}?)'s\s+next\s+reply\b", re.IGNORECASE)
@@ -458,16 +467,33 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                     rerank_fn = lambda q, docs: rerank_scores(config, q, docs)
 
                 relationship_text = ""
+                compiled_card = None
+                card_text = ""
+                use_compiled_card = bool(getattr(config, "sleeptime_card_inject", False))
+                strict_scope = bool(getattr(config, "memory_scope_strict", False))
                 with MemoryStore(config.memory_db) as store:
+                    if use_compiled_card:
+                        from .memory.sleeptime import render_compiled_card
+
+                        compiled_card = store.get_compiled_card(scope_val)
+                        if compiled_card is None and scope_val != "default" and not strict_scope:
+                            compiled_card = store.get_compiled_card("default")
+                        if compiled_card is not None:
+                            card_budget = int(getattr(config, "sleeptime_card_max_chars", 320) or 320)
+                            card_text = render_compiled_card(compiled_card, max_chars=card_budget + 120) or ""
+
                     # Adaptive RAG 命中纯寒暄时跳过查询向量计算，省去单卡 embedding 开销
                     vectors = {} if skip_heavy else vector_scores_for(store, query, config)
 
+                    # 若已命中预编译记忆卡，静态核心画像由卡片承载，动态检索只补待办、当前相关事实/事件与历史回溯
+                    eff_core_facts = 0 if card_text else config.memory_core_facts
+                    eff_profile_facts = 0 if card_text else config.memory_profile_facts
                     selection = select(
                         store,
                         query,
                         vector_scores=vectors,
                         embedding_weight=getattr(config, "embedding_weight", 0.5),
-                        core_facts=config.memory_core_facts,
+                        core_facts=eff_core_facts,
                         top_k=config.memory_top_k,
                         open_loops=config.memory_open_loops,
                         half_life_days=config.memory_half_life_days,
@@ -478,9 +504,9 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                             for keyword in config.memory_profile_predicates.split(",")
                             if keyword.strip()
                         ),
-                        profile_facts=config.memory_profile_facts,
+                        profile_facts=eff_profile_facts,
                         scope=query_scope,
-                        strict_scope=bool(getattr(config, "memory_scope_strict", False)),
+                        strict_scope=strict_scope,
                         adaptive_rag=adaptive_rag,
                         intent=intent_label,
                         graph_expand=bool(getattr(config, "memory_graph_expand", False)),
@@ -505,6 +531,8 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                         )
 
                 extra_texts: list[str] = []
+                if card_text:
+                    extra_texts.append(card_text)
                 if text:
                     extra_texts.append(text)
                 if relationship_text:
@@ -516,7 +544,13 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                         "messages": inject_system_messages(messages, extra_texts, position=inject_pos),
                     }
                     note = selection.as_note()
-                    note["chars"] = len(text or "")  # 记忆可能是 None（库里还没有东西），别让 len() 炸掉注入
+                    note["chars"] = len(text or "") + len(card_text or "")
+                    if card_text and compiled_card is not None:
+                        note["compiled_card"] = {
+                            "chars": len(card_text),
+                            "mode": compiled_card.get("mode"),
+                            "updated_at": compiled_card.get("updated_at"),
+                        }
                     if query != raw_query:
                         note["contextual_query_used"] = True
                     notes.append({"memory": note})
