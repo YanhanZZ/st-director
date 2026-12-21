@@ -18,6 +18,64 @@ from .store import ALLOWED_KINDS, normalize
 
 PROMPT_VERSION = "v2+guard"
 
+# OpenAI / Ollama / vLLM 通用严格 JSON Schema（采样层语法约束，100% 强制合法字段名与 kind 枚举）
+EXTRACTION_JSON_SCHEMA: dict = {
+    "name": "memory_extraction",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["facts", "episodes", "open_loops"],
+        "properties": {
+            "facts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["kind", "subject", "predicate", "object", "statement", "confidence"],
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": list(ALLOWED_KINDS),
+                        },
+                        "subject": {"type": "string"},
+                        "predicate": {"type": "string"},
+                        "object": {"type": "string"},
+                        "statement": {"type": "string"},
+                        "confidence": {"type": "number"},
+                    },
+                },
+            },
+            "episodes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["summary", "actors", "valence"],
+                    "properties": {
+                        "summary": {"type": "string"},
+                        "actors": {"type": "array", "items": {"type": "string"}},
+                        "valence": {"type": "number"},
+                    },
+                },
+            },
+            "open_loops": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["subject", "intent", "due"],
+                    "properties": {
+                        "subject": {"type": "string"},
+                        "intent": {"type": "string"},
+                        "due": {"type": ["string", "null"]},
+                    },
+                },
+            },
+        },
+    },
+}
+
 INSTRUCTION = """你是记忆抽取器。从下面这一轮对话中，抽取**明确说出来**的新增事实。不要推测。
 
 只输出 JSON，不要任何解释。格式：
@@ -278,6 +336,7 @@ def call_llm(
     max_tokens: int = 400,
     temperature: float = 0.0,
     json_mode: bool | None = None,
+    json_schema: dict | None = None,
 ) -> str:
     """调一次上游。
 
@@ -293,6 +352,7 @@ def call_llm(
     }
     effort = getattr(config, "memory_reasoning_effort", "none")
     use_json = config.memory_json_mode if json_mode is None else bool(json_mode)
+    use_schema = json_schema if (use_json and getattr(config, "memory_json_schema", True)) else None
     disable_thinking = bool(getattr(config, "memory_disable_thinking", False))
 
     resp, status = open_structured_upstream(
@@ -300,6 +360,7 @@ def call_llm(
         body,
         reasoning_effort=effort,
         json_mode=use_json,
+        json_schema=use_schema,
         disable_thinking=disable_thinking,
         opener=open_upstream,
     )
@@ -334,9 +395,10 @@ def make_llm(config: Config):
     """默认的抽取器：复用 .env 里的上游，模型可用 MEMORY_MODEL 单独指定。"""
     requested = config.memory_model or (config.model_ids[0] if config.model_ids else None)
     model = resolve_model(config, requested)
+    schema = EXTRACTION_JSON_SCHEMA if getattr(config, "memory_json_schema", True) else None
 
     def call(messages: list[dict]) -> str:
-        return call_llm(config, messages, model=model)
+        return call_llm(config, messages, model=model, json_schema=schema)
 
     return call
 

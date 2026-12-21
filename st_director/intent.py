@@ -351,6 +351,23 @@ def classify_with_model(config, text: str) -> Intent:
         }
         effort = getattr(config, "memory_reasoning_effort", "none")
         json_mode = bool(getattr(config, "memory_json_mode", True))
+        use_schema = (
+            {
+                "name": "intent_classification",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["intent", "confidence"],
+                    "properties": {
+                        "intent": {"type": "string", "enum": list(LABELS)},
+                        "confidence": {"type": "number"},
+                    },
+                },
+            }
+            if (json_mode and getattr(config, "memory_json_schema", True))
+            else None
+        )
         disable_thinking = bool(getattr(config, "memory_disable_thinking", False))
 
         resp, status = open_structured_upstream(
@@ -358,6 +375,7 @@ def classify_with_model(config, text: str) -> Intent:
             body,
             reasoning_effort=effort,
             json_mode=json_mode,
+            json_schema=use_schema,
             disable_thinking=disable_thinking,
         )
         if status >= 400:

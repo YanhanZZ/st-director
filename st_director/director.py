@@ -26,6 +26,13 @@ _SKIP_PERSONA_TAGS = ("【长期记忆】", "【关系状态】", "【安全边�
 
 # SillyTavern 默认首条主提示词格式：「Write 鼠宝's next reply in a fictional chat between 鼠宝 and Hayne.」
 _ST_CHAR_NAME_RE = re.compile(r"\bWrite\s+([^\r\n']{1,40}?)'s\s+next\s+reply\b", re.IGNORECASE)
+_OPENING_STAR_ACTION_RE = re.compile(r"^\s*\*([^*\n]{6,160})\*")
+_OPENING_PAREN_ACTION_RE = re.compile(r"^\s*(?:（([^（）\n]{6,120})）|\(([^()\n]{6,120})\))")
+_ACTION_FILLER_RE = re.compile(
+    r"(?:轻轻地|悄悄地|突然间|一下子|忍不住|轻轻|悄悄|突然|忽然|微微|慢慢|缓缓|悄悄咪咪|小心翼翼|软乎乎|"
+    r"了一|一颗|一道|一个|一只|一团|几颗|那颗|这颗|小|的|地|得|了|着)"
+)
+_ACTION_PUNCT_RE = re.compile(r"[\s，。！？、,.!?;:*\"'“”‘’()（）\[\]【】~～…—·-]+")
 _ANTICLICHE_HINT = (
     "【表达微调】前两轮回复的开头动作与意象已出现套路化重复。"
     "本轮请换一种全新的开场动作与表达方式，直接紧扣对方最新这句话自然接话，"
@@ -277,6 +284,34 @@ def _build_anticliche_hint(groove: dict) -> str:
     return _ANTICLICHE_HINT
 
 
+def _extract_opening_action(text: str) -> str:
+    """提取助手回复开头的舞台动作描写（`*...*` 或 `（...）`），供动作骨架抗套路检测。"""
+    raw = str(text or "")
+    match = _OPENING_STAR_ACTION_RE.match(raw)
+    if match:
+        return match.group(1).strip()
+    match = _OPENING_PAREN_ACTION_RE.match(raw)
+    if match:
+        return (match.group(1) or match.group(2) or "").strip()
+    return ""
+
+
+def _action_skeleton(action: str) -> str:
+    """剥离副词/量词/助词等修饰成分，保留动作骨架（部位 + 动作 + 场景）。"""
+    cleaned = _ACTION_PUNCT_RE.sub("", str(action or "")).lower()
+    return _ACTION_FILLER_RE.sub("", cleaned)
+
+
+def _bigram_dice(a: str, b: str) -> float:
+    if len(a) < 2 or len(b) < 2:
+        return 0.0
+    ga = {a[i : i + 2] for i in range(len(a) - 1)}
+    gb = {b[i : i + 2] for i in range(len(b) - 1)}
+    if not ga or not gb:
+        return 0.0
+    return 2.0 * len(ga & gb) / (len(ga) + len(gb))
+
+
 def detect_cliche_groove(
     messages: list | None,
     *,
@@ -284,13 +319,16 @@ def detect_cliche_groove(
     opening_threshold: float = 0.45,
     opening_chars: int = 34,
     min_opening_chars: int = 16,
+    action_threshold: float = 0.42,
+    min_action_chars: int = 8,
     window: int = 4,
 ) -> dict | None:
     """检测最近几轮助手回复是否陷入相邻或隔轮（A-B-A）开场动作/句式套路化（零模型、零延迟）。
 
     扫描最后一条 user 之前的最近 `window`（默认 4）条非空助手回复，对窗口内所有配对做两两比对：
     - 整体 3-gram 相似度 >= `overall_threshold`，或
-    - 归一化后的前 `opening_chars` 字开场白 3-gram 相似度 >= `opening_threshold`
+    - 归一化后的前 `opening_chars` 字开场白 3-gram 相似度 >= `opening_threshold`，或
+    - 剥离修饰词后的开场 `*舞台动作*` 骨架 2-gram Dice 相似度 >= `action_threshold`（防换个道具名绕过字面阈值）
     命中时返回诊断 dict（含 `pair_gap` 与抽出的 `repeated_phrases`），供 `before_request` 注入针对性微调提示。
     """
     if not isinstance(messages, list) or len(messages) < 3:
@@ -320,7 +358,10 @@ def detect_cliche_groove(
     if len(assts) < 2:
         return None
 
-    best_hit: tuple[float, int, int, float, float] | None = None
+    actions = [_extract_opening_action(t) for t in assts]
+    skeletons = [_action_skeleton(act) for act in actions]
+
+    best_hit: tuple[float, int, int, float, float, float] | None = None
     phrases: list[str] = []
     for i in range(len(assts)):
         for j in range(i + 1, len(assts)):
@@ -334,22 +375,31 @@ def detect_cliche_groove(
                 union = g1 | g2
                 if union:
                     opening = len(g1 & g2) / len(union)
-            if overall >= overall_threshold or opening >= opening_threshold:
-                score = max(overall, opening)
-                phrase = _extract_repeated_phrase(a, b)
+            action_sim = 0.0
+            if len(skeletons[i]) >= min_action_chars and len(skeletons[j]) >= min_action_chars:
+                action_sim = _bigram_dice(skeletons[i], skeletons[j])
+            if overall >= overall_threshold or opening >= opening_threshold or action_sim >= action_threshold:
+                score = max(overall, opening, action_sim)
+                phrase = ""
+                if action_sim >= action_threshold and actions[i] and actions[j]:
+                    phrase = _extract_repeated_phrase(actions[i], actions[j], min_len=5)
+                if not phrase:
+                    phrase = _extract_repeated_phrase(a, b)
                 if phrase and not any(phrase in existing or existing in phrase for existing in phrases):
                     phrases.append(phrase)
                 if best_hit is None or score > best_hit[0] or (score == best_hit[0] and i < best_hit[1]):
-                    best_hit = (score, i, j, overall, opening)
+                    best_hit = (score, i, j, overall, opening, action_sim)
 
     if best_hit is not None:
-        _, bi, bj, best_overall, best_opening = best_hit
+        _, bi, bj, best_overall, best_opening, best_action = best_hit
         result: dict = {
             "triggered": True,
             "similarity": round(best_overall, 3),
             "opening_similarity": round(best_opening, 3),
             "pair_gap": bj - bi,
         }
+        if best_action > 0:
+            result["action_similarity"] = round(best_action, 3)
         if phrases:
             result["repeated_phrase"] = phrases[0]
             result["repeated_phrases"] = phrases[:2]
@@ -367,7 +417,31 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
     供后面的路由用——**不改台词、不改记忆、不动工具通路**。
     """
     notes: list[dict] = []
+    # KV-Cache 前缀稳定化：优先于压缩与注入执行，将跨轮抖动的动态世界书移至尾部，保住静态前缀缓存
+    stabilize_enabled = (
+        bool(getattr(config, "cache_stabilize_prefix", False)) if config is not None else False
+    )
+    cache_session_key = ""
+    if stabilize_enabled and isinstance(body.get("messages"), list):
+        try:
+            from .context import context_session_key, stabilize_prefix
+
+            cache_session_key = context_session_key(
+                body["messages"], scope=scope or resolve_scope(body, config)
+            )
+            stabilized_msgs, prefix_meta = stabilize_prefix(
+                body["messages"],
+                session_key=cache_session_key,
+                inject_position=getattr(config, "inject_position", "tail_system"),
+            )
+            if prefix_meta is not None:
+                body = {**body, "messages": stabilized_msgs}
+                notes.append({"prefix_cache": prefix_meta})
+        except Exception as err:  # 前缀稳定化出错不能影响对话
+            notes.append({"hook": "prefixCache", "error": str(err)})
+
     # 长对话滚动上下文压缩：在记忆注入之前处理，把超预算的早期轮次压成紧凑「前情提要」
+    # 开启前缀稳定化时启用 Epoch 分段冻结复用，避免每轮滑窗重算击穿 KV-Cache
     try:
         max_hist = int(getattr(config, "context_max_history_chars", 0) or 0) if config is not None else 0
         if max_hist > 0 and isinstance(body.get("messages"), list):
@@ -378,6 +452,7 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                 max_history_chars=max_hist,
                 keep_recent_turns=int(getattr(config, "context_keep_recent_turns", 6) or 6),
                 summary_max_chars=int(getattr(config, "context_summary_max_chars", 500) or 500),
+                session_key=cache_session_key if stabilize_enabled else "",
             )
             if compress_meta is not None:
                 body = {**body, "messages": compressed_msgs}

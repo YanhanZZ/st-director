@@ -233,17 +233,19 @@ def open_structured_upstream(
     *,
     reasoning_effort: str = "",
     json_mode: bool = True,
+    json_schema: dict | None = None,
     disable_thinking: bool = False,
     timeout: float | None = None,
     opener=None,
 ):
-    """带独立降级链的结构化上游请求（用于记忆抽取 / 意图兜底等）。
+    """带独立降级链的结构化上游请求（用于记忆抽取 / 离线整理 / 意图兜底等）。
 
-    不同上游对「关思考」和「JSON 模式」的字段支持互不相同：
-    - Ollama：认 reasoning_effort="none" + response_format
-    - vLLM 0.11 (Qwen3)：不认 reasoning_effort="none"（返回 400），
-      但认 chat_template_kwargs={"enable_thinking": False} + response_format
-    - OpenAI 官方：不认 reasoning_effort="none" 和 chat_template_kwargs，但认 response_format
+    不同上游对「关思考」和「结构化输出」的字段支持互不相同：
+    - Ollama / vLLM / OpenAI 新版：认 `response_format={"type": "json_schema", "json_schema": ...}`
+      （采样层语法约束解码，100% 强制字段名、类型与枚举值）
+    - 较老的 OpenAI 兼容网关：仅认 `response_format={"type": "json_object"}`
+    - vLLM 0.11 (Qwen3)：不认 `reasoning_effort="none"`（返回 400），
+      但认 `chat_template_kwargs={"enable_thinking": False}` + `response_format`
 
     只在 400 / 422（请求字段不被上游接受）时按字段逐步独立降级，避免一次把
     reasoning_effort 和 response_format 全部丢掉导致 Qwen3 重新开启思考烧光 token：
@@ -253,7 +255,7 @@ def open_structured_upstream(
          若原值是 "none" 且未试过 chat_template_kwargs，则自动切换为
          chat_template_kwargs={"enable_thinking": False} 重试。
       3. 若 400/422 且含 chat_template_kwargs：只去掉 chat_template_kwargs（保留 response_format）。
-      4. 若 400/422 且含 response_format：最后才去掉 response_format 重试。
+      4. 若 400/422 且含 response_format：若为 json_schema 先平滑降级为 json_object，再不行才去掉 response_format。
       5. 401/403/429/5xx 等非参数错误不降级重试，直接返回。
     """
     call = opener or open_upstream
@@ -267,7 +269,10 @@ def open_structured_upstream(
         payload["reasoning_effort"] = reasoning_effort
 
     if json_mode:
-        payload["response_format"] = {"type": "json_object"}
+        if isinstance(json_schema, dict) and json_schema:
+            payload["response_format"] = {"type": "json_schema", "json_schema": json_schema}
+        else:
+            payload["response_format"] = {"type": "json_object"}
 
     while True:
         if timeout is None:
@@ -278,8 +283,29 @@ def open_structured_upstream(
         if status not in (400, 422):
             return resp, status
 
+        if not any(k in payload for k in ("reasoning_effort", "chat_template_kwargs", "response_format")):
+            return resp, status
+
+        err_text = ""
+        try:
+            raw_err = resp.read()
+            if isinstance(raw_err, (bytes, bytearray)):
+                err_text = raw_err.decode("utf-8", "replace").lower()
+            elif isinstance(raw_err, str):
+                err_text = raw_err.lower()
+        except Exception:
+            err_text = ""
+
         next_payload = dict(payload)
-        if "reasoning_effort" in next_payload:
+        rf = next_payload.get("response_format")
+        is_schema = isinstance(rf, dict) and rf.get("type") == "json_schema"
+        schema_rejected = is_schema and any(
+            tok in err_text for tok in ("json_schema", "response_format", "schema")
+        )
+        if schema_rejected:
+            # 上游明确拒收 json_schema 时先平滑降级为 json_object，保留关思考参数
+            next_payload["response_format"] = {"type": "json_object"}
+        elif "reasoning_effort" in next_payload:
             dropped = next_payload.pop("reasoning_effort", None)
             if dropped == "none" and not tried_thinking_kwarg:
                 next_payload["chat_template_kwargs"] = {"enable_thinking": False}
@@ -287,7 +313,10 @@ def open_structured_upstream(
         elif "chat_template_kwargs" in next_payload:
             next_payload.pop("chat_template_kwargs", None)
         elif "response_format" in next_payload:
-            next_payload.pop("response_format", None)
+            if is_schema:
+                next_payload["response_format"] = {"type": "json_object"}
+            else:
+                next_payload.pop("response_format", None)
         else:
             return resp, status
 

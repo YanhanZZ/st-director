@@ -559,4 +559,4 @@ class FallbackSwitchTest(unittest.TestCase):
         self.assertEqual(res.source, "model")
         self.assertEqual(len(seen), 2)
         self.assertEqual(seen[1].get("chat_template_kwargs"), {"enable_thinking": False})
-        self.assertEqual(seen[1].get("response_format"), {"type": "json_object"})
+        self.assertEqual((seen[1].get("response_format") or {}).get("type"), "json_schema")

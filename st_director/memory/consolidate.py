@@ -35,6 +35,41 @@ from .store import MemoryStore, normalize, normalize_episode_summary
 MAX_OBSERVATION_CHARS = 2400
 _PROMOTABLE_KINDS = ("user_fact", "user_preference")
 
+# ReAct 离线整理单步输出 JSON Schema（严格枚举工具名，防止小模型编造不存在的工具）
+CONSOLIDATE_REACT_JSON_SCHEMA: dict = {
+    "name": "memory_consolidate_step",
+    "strict": False,
+    "schema": {
+        "type": "object",
+        "required": ["thought", "action", "args"],
+        "properties": {
+            "thought": {"type": "string"},
+            "action": {
+                "type": "string",
+                "enum": [
+                    "inspect_health",
+                    "list_facts",
+                    "list_episodes",
+                    "list_open_loops",
+                    "list_conflicts",
+                    "find_duplicate_facts",
+                    "find_duplicate_episodes",
+                    "find_stale_loops",
+                    "retract_duplicate_fact",
+                    "retract_noise_fact",
+                    "archive_duplicate_episode",
+                    "archive_noise_episode",
+                    "close_open_loop",
+                    "adjudicate_conflict",
+                    "promote_fact",
+                    "finish",
+                ],
+            },
+            "args": {"type": "object"},
+        },
+    },
+}
+
 REACT_SYSTEM_PROMPT = """你是离线记忆整理代理（Memory Consolidation Agent）。
 你的职责是在后台检查并整理长期记忆库，让记忆保持准确、去重、无过期噪音。
 
@@ -1192,11 +1227,18 @@ def make_consolidate_llm(config, *, model: str = ""):
             "max_tokens": 500,
             "stream": False,
         }
+        use_json = bool(getattr(config, "memory_json_mode", True))
+        use_schema = (
+            CONSOLIDATE_REACT_JSON_SCHEMA
+            if (use_json and getattr(config, "memory_json_schema", True))
+            else None
+        )
         resp, status = open_structured_upstream(
             config,
             body,
             reasoning_effort=getattr(config, "memory_reasoning_effort", "none"),
-            json_mode=bool(getattr(config, "memory_json_mode", True)),
+            json_mode=use_json,
+            json_schema=use_schema,
             disable_thinking=bool(getattr(config, "memory_disable_thinking", False)),
             opener=open_upstream,
         )
