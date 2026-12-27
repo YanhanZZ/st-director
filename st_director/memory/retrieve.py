@@ -738,26 +738,34 @@ def vector_scores_for(
     config,
     *,
     model: str | None = None,
+    status: dict | None = None,
 ) -> dict[tuple[str, int], float]:
     """算查询向量、和记忆向量比一遍，返回重标定后的分数。
 
     返回空 dict 表示「这轮没有向量可用」——调用方照常退回纯字面。
+    若传入 `status` 字典，写入可观测状态（`disabled` / `no_vectors` / `ok` / `fallback` 及 `reason`），
+    方便轨迹日志与诊断面板显式标出「向量降级」。
 
     失败一律降级，不抛异常：向量是增强，不是依赖。
     模型没装、没起来、离线、维度对不上——都退回字面。
     """
     if config is None or not getattr(config, "embedding_enabled", False):
+        if status is not None:
+            status["state"] = "disabled"
+        return {}
+    name = model or getattr(config, "embedding_model", "") or ""
+    if not name:
+        if status is not None:
+            status["state"] = "disabled"
         return {}
     try:
         from ..embedding import cosine, embed_texts, load_vectors
 
-        name = model or getattr(config, "embedding_model", "") or ""
-        if not name:
-            return {}
-
         stored = load_vectors(store, name)
         if not stored:
             # 记忆还没向量化——检索路径不负责算记忆向量（那是入库时的事）
+            if status is not None:
+                status.update({"state": "no_vectors", "model": name})
             return {}
 
         query_timeout = getattr(config, "embedding_query_timeout_s", None)
@@ -772,7 +780,18 @@ def vector_scores_for(
             if key[0] == "episode" and raw < floor:
                 continue  # 事件卡片的门槛：挡住「句式像、内容不像」的
             out[key] = normalize_vector_score(raw)
+        if status is not None:
+            status.update({"state": "ok", "model": name, "stored": len(stored), "hits": len(out)})
         return out
-    except Exception:
-        # 向量不可用就退回字面——不能让检索整个挂掉
+    except Exception as err:
+        # 向量不可用就退回字面——不能让检索整个挂掉，但记下明确降级原因供可观测性展示
+        if status is not None:
+            status.update(
+                {
+                    "state": "fallback",
+                    "fallback": True,
+                    "model": name,
+                    "reason": f"{type(err).__name__}: {str(err)[:160]}",
+                }
+            )
         return {}

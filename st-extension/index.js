@@ -260,10 +260,12 @@ async function refresh({ silent = false } = {}) {
         if (!silent) setStatus('加载中…');
         // 解构的名字必须和下面 Promise.all 的个数一一对应。之前漏了 intents（5 个名字对 6 个请求），
         // renderIntents(intents.intents) 直接 ReferenceError，整个刷新流程抛异常——面板实机验证时抓到的。
-        const [stats, diagnosticsPayload, healthPayload, facts, episodesPayload, loops, conflicts, flagged, intents] = await Promise.all([
+        const [stats, diagnosticsPayload, healthPayload, cardPayload, timelinePayload, facts, episodesPayload, loops, conflicts, flagged, intents] = await Promise.all([
             api('/memory/stats'),
             api('/memory/diagnostics?limit=5').catch(() => ({ turns: [] })),
             api('/memory/health').catch(() => ({ health: null })),
+            api('/memory/card').catch(() => ({ card: null, cards: [] })),
+            api('/memory/timeline?limit=30').catch(() => ({ history: [] })),
             api('/memory/facts?limit=100'),
             api('/memory/episodes?limit=30&include_archived=1').catch(() => ({ episodes: [] })),
             api('/memory/open-loops?status=open'),
@@ -271,12 +273,17 @@ async function refresh({ silent = false } = {}) {
             api('/memory/flagged?limit=20').catch(() => ({ flagged: [] })),
             api('/memory/intents?limit=15').catch(() => ({ intents: [] })),
         ]);
+        const extraStat =
+            (stats.facts_superseded ? ` · 演进 ${stats.facts_superseded}` : '')
+            + (stats.compiled_cards ? ` · 简报 ${stats.compiled_cards}` : '');
         setStatus(
             `事实 ${stats.facts}（已否认 ${stats.facts_retracted}）· 事件 ${stats.episodes} · `
-            + `未闭合 ${stats.open_loops_open} · 冲突 ${stats.conflicts_unresolved}`,
+            + `未闭合 ${stats.open_loops_open} · 冲突 ${stats.conflicts_unresolved}${extraStat}`,
         );
         renderDiagnostics(diagnosticsPayload && diagnosticsPayload.turns ? diagnosticsPayload.turns : []);
         renderHealth(healthPayload && healthPayload.health);
+        renderCard(cardPayload);
+        renderTimeline(timelinePayload);
         renderFacts(facts.facts || []);
         renderEpisodes(episodesPayload.episodes || []);
         renderLoops(loops.open_loops || []);
@@ -360,6 +367,25 @@ function renderDiagnostics(turns) {
     if (latest.safety_appended) {
         tags.push(el('span', { class: 'std-conflict-tag', text: '危机关怀已补发' }));
     }
+    if (latest.prefix_cache && latest.prefix_cache.relocated > 0) {
+        tags.push(el('span', {
+            class: 'std-conflict-tag ok',
+            text: `前缀稳定·尾移${latest.prefix_cache.relocated}`,
+        }));
+    }
+    if (latest.context_compress) {
+        if (latest.context_compress.epoch_reused === true) {
+            tags.push(el('span', { class: 'std-conflict-tag ok', text: 'KV摘要复用' }));
+        } else if (latest.context_compress.epoch_reused === false) {
+            tags.push(el('span', { class: 'std-conflict-tag', text: '新Epoch压缩' }));
+        }
+    }
+    if (latest.memory && latest.memory.compiled_card) {
+        tags.push(el('span', { class: 'std-conflict-tag ok', text: '预编译记忆卡' }));
+    }
+    if (latest.memory && latest.memory.history > 0) {
+        tags.push(el('span', { class: 'std-conflict-tag', text: `双时态回溯+${latest.memory.history}` }));
+    }
     if (latest.memory && latest.memory.adaptive_skipped) {
         tags.push(el('span', { class: 'std-conflict-tag', text: '寒暄跳过重检索' }));
     }
@@ -373,7 +399,19 @@ function renderDiagnostics(turns) {
         tags.push(el('span', { class: 'std-conflict-tag', text: 'Rerank' }));
     }
     if (latest.anti_cliche && latest.anti_cliche.triggered) {
-        tags.push(el('span', { class: 'std-conflict-tag', text: '防套路微调' }));
+        const isActionSkeleton = Number(latest.anti_cliche.action_similarity || 0) >= 0.42;
+        tags.push(el('span', {
+            class: 'std-conflict-tag',
+            text: isActionSkeleton ? '动作骨架抗套路' : '防套路微调',
+        }));
+    }
+    const embedFallback = Boolean(latest.embedding_fallback || (latest.memory && latest.memory.embedding_fallback));
+    if (embedFallback) {
+        tags.push(el('span', {
+            class: 'std-conflict-tag warn',
+            text: '向量降级·纯字面',
+            title: latest.embedding_fallback_reason || '向量服务不可用或超时，已自动退回纯字面检索',
+        }));
     }
 
     const lines = [header];
@@ -385,15 +423,26 @@ function renderDiagnostics(turns) {
     if (latest.reasoning_chars > 0) detailParts.push(`思考 ${Number(latest.reasoning_chars)} 字`);
     if (latest.memory) {
         const m = latest.memory;
+        const histPart = m.history > 0 ? ` / 历史 ${m.history}` : '';
         detailParts.push(
-            `注入 ${m.chars} 字（档案 ${m.core} / 相关 ${m.relevant} / 事件 ${m.episodes} / 待办 ${m.open_loops}）`,
+            `注入 ${m.chars} 字（档案 ${m.core} / 相关 ${m.relevant} / 事件 ${m.episodes} / 待办 ${m.open_loops}${histPart}）`,
         );
+    }
+    if (latest.prefix_cache && latest.prefix_cache.relocated > 0) {
+        detailParts.push(`前缀尾移 ${latest.prefix_cache.relocated_chars} 字`);
     }
     if (latest.context_compress) {
         const cc = latest.context_compress;
         detailParts.push(`前情压缩 ${cc.compressed_messages} 条（省 ${cc.saved_chars} 字）`);
     }
     lines.push(el('div', { class: 'std-item-meta', text: detailParts.join(' · ') }));
+
+    if (embedFallback && latest.embedding_fallback_reason) {
+        lines.push(el('div', {
+            class: 'std-warn-note',
+            text: `向量退回字面：${latest.embedding_fallback_reason}`,
+        }));
+    }
 
     if (latest.error) {
         lines.push(el('div', { class: 'std-error', text: `错误：${latest.error}` }));
@@ -625,6 +674,192 @@ function renderHealth(health) {
         ]),
     );
     renderConsolidateReport(lastConsolidateReport);
+}
+
+// ---------- Sleep-Time 核心记忆简报 ----------
+
+let sleeptimeBusy = false;
+
+async function runSleeptime({ useLlm = false, runConsolidateRule = false } = {}) {
+    if (sleeptimeBusy) return;
+    sleeptimeBusy = true;
+    const ruleBtn = document.getElementById('std_sleeptime_rule');
+    const llmBtn = document.getElementById('std_sleeptime_llm');
+    if (ruleBtn) ruleBtn.disabled = true;
+    if (llmBtn) llmBtn.disabled = true;
+
+    try {
+        setStatus(useLlm ? '正在执行 Sleep-Time 清理与模型反思编译…' : '正在快速预编译核心记忆简报…');
+        const result = await api('/memory/sleeptime', {
+            method: 'POST',
+            body: JSON.stringify({
+                use_llm: Boolean(useLlm),
+                force: true,
+                run_consolidate: Boolean(runConsolidateRule),
+            }),
+        });
+        setStatus(
+            `Sleep-Time 完成：更新简报 ${Number(result.cards_updated || 0)} 份`
+            + (result.consolidated_actions ? ` · 规则清理 ${result.consolidated_actions} 项` : ''),
+        );
+        await refresh();
+    } catch (error) {
+        const prefix = error && error.isNetwork ? '连不上代理' : '预编译失败';
+        setStatus(`${prefix}：${error.message}`, true);
+        console.error('[st-director] sleeptime 出错：', error);
+    } finally {
+        sleeptimeBusy = false;
+        if (ruleBtn) ruleBtn.disabled = false;
+        if (llmBtn) llmBtn.disabled = false;
+    }
+}
+
+function renderCard(payload) {
+    const box = document.getElementById('std_card');
+    if (!box) return;
+    box.replaceChildren();
+
+    const controls = el('div', { class: 'std-item-actions' }, [
+        el('button', {
+            id: 'std_sleeptime_rule',
+            class: 'menu_button',
+            text: '快速编译（零模型）',
+            onclick: () => runSleeptime({ useLlm: false, runConsolidateRule: false }),
+        }),
+        el('button', {
+            id: 'std_sleeptime_llm',
+            class: 'menu_button',
+            text: '清理并反思编译',
+            onclick: () => runSleeptime({ useLlm: true, runConsolidateRule: true }),
+        }),
+    ]);
+
+    const card = payload && payload.card;
+    const fallbackList = (payload && Array.isArray(payload.cards)) ? payload.cards : [];
+    const shown = card || fallbackList[0] || null;
+    if (!shown || !shown.card_text) {
+        box.append(
+            el('div', { class: 'std-item' }, [
+                el('div', { class: 'std-empty', text: '尚未编译核心记忆简报。点下方按钮立即生成，或等待空闲后台自动更新。' }),
+                controls,
+            ]),
+        );
+        return;
+    }
+
+    const modeLabels = { rule: '规则编译', llm: '模型反思', rule_fallback: '规则兜底' };
+    const badgeText = modeLabels[shown.mode] || shown.mode || '已编译';
+    const updated = String(shown.updated_at || '').slice(0, 16).replace('T', ' ');
+    const meta =
+        `角色 ${shown.scope || 'default'} · ${String(shown.card_text).length} 字`
+        + ` · 事实 ${Number(shown.facts_count || 0)} / 事件 ${Number(shown.episodes_count || 0)} / 待办 ${Number(shown.loops_count || 0)}`
+        + (updated ? ` · ${updated}` : '');
+
+    box.append(
+        el('div', { class: 'std-item' }, [
+            el('div', { class: 'std-conflict-side' }, [
+                el('span', { class: 'std-health-badge ok', text: badgeText }),
+                el('span', { class: 'std-item-meta', text: meta }),
+            ]),
+            el('div', { class: 'std-card-text', text: shown.card_text }),
+            controls,
+        ]),
+    );
+}
+
+// ---------- 双时态历史演进时间线 ----------
+
+async function loadTimelineSnapshot(asOf = '') {
+    try {
+        const trimmed = String(asOf || '').trim();
+        const query = trimmed
+            ? `/memory/timeline?as_of=${encodeURIComponent(trimmed)}`
+            : '/memory/timeline?limit=30';
+        const data = await api(query);
+        renderTimeline(data, { asOf: trimmed });
+    } catch (error) {
+        setStatus(`读取时间线失败：${error.message}`, true);
+    }
+}
+
+function renderTimeline(payload, { asOf = '' } = {}) {
+    const box = document.getElementById('std_timeline');
+    if (!box) return;
+    box.replaceChildren();
+
+    const dateInput = el('input', {
+        type: 'text',
+        id: 'std_timeline_asof',
+        value: asOf || (payload && payload.as_of) || '',
+        placeholder: '按日期查快照，如 2026-06-01',
+    });
+    const filterRow = el('div', { class: 'std-row' }, [
+        dateInput,
+        el('button', {
+            class: 'menu_button',
+            text: '查快照',
+            onclick: () => loadTimelineSnapshot(dateInput.value),
+        }),
+        el('button', {
+            class: 'menu_button',
+            text: '全部',
+            onclick: () => loadTimelineSnapshot(''),
+        }),
+    ]);
+
+    const activeAsOf = asOf || (payload && payload.as_of) || '';
+    const rows = activeAsOf
+        ? ((payload && Array.isArray(payload.facts)) ? payload.facts : [])
+        : ((payload && Array.isArray(payload.history)) ? payload.history : []);
+
+    if (!rows.length) {
+        box.append(
+            el('div', { class: 'std-item' }, [
+                filterRow,
+                el('div', {
+                    class: 'std-empty',
+                    text: activeAsOf ? `在 ${activeAsOf} 这一时间点没有有效事实记录。` : '暂无事实演进时间线记录。',
+                }),
+            ]),
+        );
+        return;
+    }
+
+    const evolvedCount = rows.filter((r) => r && r.superseded_by !== null && r.superseded_by !== undefined).length;
+    const summaryText = activeAsOf
+        ? `快照 @ ${activeAsOf}：共 ${rows.length} 条有效事实`
+        : `共 ${rows.length} 条时间线记录（含 ${evolvedCount} 条历史演进）`;
+
+    const list = el('div', { class: 'std-consolidate-actions' });
+    for (const row of rows.slice(0, 30)) {
+        const vf = String(row.valid_from || row.turn_ts || '').slice(0, 10) || '?';
+        const isSuperseded = row.superseded_by !== null && row.superseded_by !== undefined;
+        const vu = isSuperseded ? (String(row.valid_until || '').slice(0, 10) || '?') : '至今';
+        const tail = (isSuperseded && row.superseded_statement)
+            ? ` → 现为：${row.superseded_statement}`
+            : '';
+        list.append(
+            el('div', { class: 'std-conflict-side' }, [
+                el('span', {
+                    class: isSuperseded ? 'std-conflict-tag warn' : 'std-conflict-tag ok',
+                    text: isSuperseded ? '历史' : '有效',
+                }),
+                el('span', {
+                    text: `[${vf} ~ ${vu}] ${row.statement || ''}${tail}`,
+                }),
+            ]),
+        );
+    }
+
+    const details = el('details', { class: 'std-timeline-details' }, [
+        el('summary', { class: 'std-item-meta', text: summaryText }),
+        list,
+    ]);
+    if (activeAsOf || evolvedCount > 0) {
+        details.open = true;
+    }
+
+    box.append(el('div', { class: 'std-item' }, [filterRow, details]));
 }
 
 function renderFacts(facts) {
@@ -1084,11 +1319,13 @@ function buildPanel() {
     for (const [id, title] of [
         ['std_diagnostics', '本轮实时诊断'],
         ['std_health', '记忆健康与离线整理'],
+        ['std_card', '核心记忆简报（Sleep-Time）'],
         ['std_intents', '最近的意图判定'],
         ['std_flagged', '被标记的回复（出戏 / 复读 / 越界）'],
         ['std_proactive', '主动消息（到点的事）'],
         ['std_loops', '还没完成的事'],
         ['std_facts', '长期记忆'],
+        ['std_timeline', '历史演进时间线（Bi-Temporal）'],
         ['std_episodes', '近期事件（episodes）'],
         ['std_conflicts', '待裁决的冲突'],
     ]) {
@@ -1129,6 +1366,8 @@ export async function init() {
         wrapper.append(buildPanel());
         container.append(wrapper);
         renderHealth(null);
+        renderCard(null);
+        renderTimeline(null);
     }
 
     syncAssistantCache();

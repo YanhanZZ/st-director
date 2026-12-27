@@ -558,7 +558,8 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                             card_text = render_compiled_card(compiled_card, max_chars=card_budget + 120) or ""
 
                     # Adaptive RAG 命中纯寒暄时跳过查询向量计算，省去单卡 embedding 开销
-                    vectors = {} if skip_heavy else vector_scores_for(store, query, config)
+                    embed_status: dict = {}
+                    vectors = {} if skip_heavy else vector_scores_for(store, query, config, status=embed_status)
 
                     # 若已命中预编译记忆卡，静态核心画像由卡片承载，动态检索只补待办、当前相关事实/事件与历史回溯
                     eff_core_facts = 0 if card_text else config.memory_core_facts
@@ -628,9 +629,21 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                         }
                     if query != raw_query:
                         note["contextual_query_used"] = True
+                    if embed_status.get("fallback"):
+                        note["embedding_fallback"] = True
+                        note["embedding_fallback_reason"] = embed_status.get("reason") or "unavailable"
                     notes.append({"memory": note})
                     if relationship_text:
                         notes.append({"relationship": {"chars": len(relationship_text)}})
+                elif embed_status.get("fallback"):
+                    notes.append(
+                        {
+                            "embedding_fallback": {
+                                "model": embed_status.get("model"),
+                                "reason": embed_status.get("reason") or "unavailable",
+                            }
+                        }
+                    )
         except Exception as err:  # 注入失败不能影响对话
             notes.append({"memory_error": f"{type(err).__name__}: {err}"})
 
