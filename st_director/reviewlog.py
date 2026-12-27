@@ -70,22 +70,45 @@ def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
         compress_meta = None
         anticliche_meta = None
         prefix_cache_meta = None
+        embedding_fallback = False
+        embedding_fallback_reason = None
         for note in notes:
             if not isinstance(note, dict):
                 continue
             if "memory" in note and isinstance(note["memory"], dict):
                 m = note["memory"]
+                cc_card = m.get("compiled_card") if isinstance(m.get("compiled_card"), dict) else None
+                mem_embed_fb = bool(m.get("embedding_fallback"))
+                if mem_embed_fb:
+                    embedding_fallback = True
+                    embedding_fallback_reason = m.get("embedding_fallback_reason") or embedding_fallback_reason
                 memory_meta = {
                     "chars": int(m.get("chars") or 0),
                     "core": len(m.get("core") or []),
                     "relevant": len(m.get("relevant") or []),
                     "episodes": len(m.get("episodes") or []),
                     "open_loops": len(m.get("open_loops") or []),
+                    "history": len(m.get("history") or []),
                     "adaptive_skipped": bool(m.get("adaptive_skipped")),
                     "contextual_used": bool(m.get("contextual_query_used")),
                     "graph_hits": int(m.get("graph_hits") or 0),
                     "reranked": bool(m.get("reranked")),
+                    **(
+                        {
+                            "compiled_card": {
+                                "chars": int(cc_card.get("chars") or 0),
+                                "mode": cc_card.get("mode"),
+                            }
+                        }
+                        if cc_card is not None
+                        else {}
+                    ),
+                    **({"embedding_fallback": True} if mem_embed_fb else {}),
                 }
+            if "embedding_fallback" in note and isinstance(note["embedding_fallback"], dict):
+                ef = note["embedding_fallback"]
+                embedding_fallback = True
+                embedding_fallback_reason = ef.get("reason") or embedding_fallback_reason
             if "prefix_cache" in note and isinstance(note["prefix_cache"], dict):
                 pc = note["prefix_cache"]
                 prefix_cache_meta = {
@@ -145,6 +168,7 @@ def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
             or review_retried
             or empty_retried
             or safety_appended
+            or embedding_fallback
         ):
             status = "warn"
         else:
@@ -166,6 +190,8 @@ def recent_diagnostics(log_dir: Path | str, limit: int = 5) -> list[dict]:
                 "prefix_cache": prefix_cache_meta,
                 "context_compress": compress_meta,
                 "anti_cliche": anticliche_meta,
+                "embedding_fallback": embedding_fallback,
+                "embedding_fallback_reason": embedding_fallback_reason,
                 "review_blocked": review_blocked,
                 "review_kinds": review_kinds,
                 "review_retried": review_retried,

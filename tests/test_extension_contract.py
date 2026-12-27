@@ -157,8 +157,12 @@ class EndpointExtractionTest(unittest.TestCase):
         found = extension_endpoints()
         for path in (
             "/memory/stats",
+            "/memory/diagnostics",
             "/memory/health",
             "/memory/consolidate",
+            "/memory/card",
+            "/memory/sleeptime",
+            "/memory/timeline",
             "/memory/facts",
             "/memory/episodes",
             "/memory/open-loops",
@@ -185,6 +189,9 @@ class EndpointExtractionTest(unittest.TestCase):
         self.assertIn("GET", found["/proactive/pending"])
         self.assertIn("GET", found["/memory/health"])
         self.assertIn("POST", found["/memory/consolidate"])
+        self.assertIn("GET", found["/memory/card"])
+        self.assertIn("POST", found["/memory/sleeptime"])
+        self.assertIn("GET", found["/memory/timeline"])
         self.assertIn("GET", found["/memory/episodes"])
         self.assertIn("POST", found["/memory/facts/1/restore"])
         self.assertIn("POST", found["/memory/episodes/1/archive"])
@@ -245,6 +252,7 @@ class LiveContractTest(unittest.TestCase):
             "/proactive/ack": {"id": 1, "action": "dismissed"},
             "/proactive/draft": {"id": 1},
             "/memory/consolidate": {"mode": "rule", "dry_run": True},
+            "/memory/sleeptime": {"use_llm": False, "force": True, "run_consolidate": False},
             "/memory/facts/1/edit": {"statement": "x"},
             "/memory/facts/1/retract": {"note": "x"},
             "/memory/facts/1/restore": {"note": "x"},
@@ -266,12 +274,22 @@ class LiveContractTest(unittest.TestCase):
         self.assertGreaterEqual(checked, 14)
 
     def test_read_endpoints_return_json(self):
-        for path in ("/memory/stats", "/memory/health", "/memory/facts", "/memory/episodes",
+        for path in ("/memory/stats", "/memory/diagnostics", "/memory/health", "/memory/card",
+                     "/memory/timeline", "/memory/facts", "/memory/episodes",
                      "/memory/open-loops", "/memory/conflicts", "/memory/flagged",
                      "/memory/intents", "/proactive/pending"):
             status, payload = self.call(path)
             self.assertEqual(status, 200, path)
             json.loads(payload)  # 面板要能解析
+
+    def test_sleeptime_endpoint_returns_report_json(self):
+        status, payload = self.call(
+            "/memory/sleeptime", "POST", {"use_llm": False, "force": True, "run_consolidate": False}
+        )
+        self.assertEqual(status, 200)
+        data = json.loads(payload)
+        self.assertIn("cards_updated", data)
+        self.assertIn("cards", data)
 
     def test_consolidate_endpoint_returns_report_json(self):
         status, payload = self.call("/memory/consolidate", "POST", {"mode": "rule", "dry_run": True})

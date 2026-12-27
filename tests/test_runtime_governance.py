@@ -1300,5 +1300,99 @@ class ActionSkeletonAntiClicheTest(unittest.TestCase):
         self.assertIsNone(detect_cliche_groove(msgs))
 
 
+class EmbeddingFallbackObservabilityTest(unittest.TestCase):
+    def test_vector_scores_for_reports_fallback_status_and_before_request_surfaces_it(self):
+        from st_director.embedding import save_vector
+        from st_director.memory.retrieve import vector_scores_for
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "m.sqlite3"
+            with MemoryStore(db_path) as store:
+                store.add_facts(
+                    "t1",
+                    "2026-12-20T09:00:00Z",
+                    [
+                        {
+                            "kind": "user_fact",
+                            "subject": "用户",
+                            "predicate": "职业",
+                            "object": "插画师",
+                            "statement": "用户是一名插画师",
+                            "confidence": 0.9,
+                        }
+                    ],
+                )
+                fid = store.list_facts(include_retracted=False)[0]["id"]
+                save_vector(store, "fact", int(fid), "bge-m3", [1.0, 0.0, 0.0], "2026-12-20T09:00:00Z")
+                store.conn.commit()
+
+                cfg = dataclasses.replace(
+                    load_config(),
+                    memory_db=db_path,
+                    memory_inject=True,
+                    memory_scope_by_character=False,
+                    memory_scope_strict=False,
+                    embedding_enabled=True,
+                    embedding_model="bge-m3",
+                    intent_enabled=False,
+                    tool_routing_enabled=False,
+                    time_inject=False,
+                    director_anticliche_enabled=False,
+                    cache_stabilize_prefix=False,
+                    context_max_history_chars=0,
+                )
+
+                # 1) vector_scores_for 超时/报错时静默降级返回空 dict，同时填充显式可观测状态
+                status: dict = {}
+                with mock.patch("st_director.embedding.embed_texts", side_effect=TimeoutError("embed timed out")):
+                    scores = vector_scores_for(store, "我做什么工作", cfg, status=status)
+                self.assertEqual(scores, {})
+                self.assertEqual(status.get("state"), "fallback")
+                self.assertTrue(status.get("fallback"))
+                self.assertIn("TimeoutError", status.get("reason") or "")
+
+            # 2) before_request 把 embedding_fallback 记入 notes，并由 recent_diagnostics 透出且标 warn
+            with mock.patch("st_director.embedding.embed_texts", side_effect=TimeoutError("embed timed out")):
+                res = director.before_request(
+                    body={"messages": [{"role": "system", "content": "角色卡"}, {"role": "user", "content": "我做什么工作"}]},
+                    turn_id="t-emb-fb",
+                    config=cfg,
+                )
+            mem_note = next(n["memory"] for n in res["notes"] if isinstance(n, dict) and "memory" in n)
+            self.assertTrue(mem_note.get("embedding_fallback"))
+            self.assertIn("TimeoutError", mem_note.get("embedding_fallback_reason") or "")
+
+            rec = {
+                "turn_id": "t-emb-fb",
+                "ts_start": "2026-12-27T12:00:00.000Z",
+                "duration_ms": 3200,
+                "request": {"model": "qwen3:4b"},
+                "director": {"notes": res["notes"]},
+                "response": {"model": "qwen3:4b", "finish_reason": "stop", "content": "你是插画师呀"},
+                "signals": {},
+                "error": None,
+            }
+            (Path(tmp) / "trajectory-2026-12-27.jsonl").write_text(
+                json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            diag = recent_diagnostics(tmp, limit=1)
+            self.assertEqual(len(diag), 1)
+            self.assertEqual(diag[0]["status"], "warn")
+            self.assertTrue(diag[0]["embedding_fallback"])
+            self.assertIn("TimeoutError", diag[0]["embedding_fallback_reason"] or "")
+            self.assertTrue(diag[0]["memory"]["embedding_fallback"])
+
+    def test_vector_scores_for_no_vectors_does_not_flag_fallback(self):
+        from st_director.memory.retrieve import vector_scores_for
+
+        with MemoryStore(":memory:") as store:
+            cfg = dataclasses.replace(load_config(), embedding_enabled=True, embedding_model="bge-m3")
+            status: dict = {}
+            scores = vector_scores_for(store, "你好", cfg, status=status)
+            self.assertEqual(scores, {})
+            self.assertEqual(status.get("state"), "no_vectors")
+            self.assertFalse(status.get("fallback", False))
+
+
 if __name__ == "__main__":
     unittest.main()
