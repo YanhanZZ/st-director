@@ -1230,6 +1230,41 @@ class KVCachePrefixAndEpochCompactionTest(unittest.TestCase):
         self.assertEqual(r2["body"]["messages"][:2], [s0, s2])
         self.assertEqual(r2["body"]["messages"][-1], wi2)
 
+    def test_stabilize_prefix_multislot_gate_keeps_two_large_wi_and_relocates_on_third(self):
+        s0 = {"role": "system", "content": "main"}
+        s2 = {"role": "system", "content": "card"}
+        big_a = {"role": "system", "content": "[大世界书A] " + "背景设定" * 350}  # ~1400 chars > 800
+        big_b = {"role": "system", "content": "[大世界书B] " + "互动指引" * 350}  # ~1400 chars > 800
+        big_c = {"role": "system", "content": "[大世界书C] " + "新场景设定" * 300}  # ~1500 chars > 800
+        key = "s:multislot"
+
+        # Turn 1 (big_a) & Turn 2 (big_b) & Turn 3 (big_a): 仅 2 种超大世界书交替，保留原位吃 Ollama 多 Slot
+        out1, meta1 = stabilize_prefix([s0, big_a, s2, {"role": "user", "content": "u1"}], session_key=key)
+        self.assertIsNone(meta1)
+        out2, meta2 = stabilize_prefix([s0, big_b, s2, {"role": "user", "content": "u2"}], session_key=key)
+        self.assertIsNone(meta2)
+        self.assertEqual(out2[1], big_b)
+        out3, meta3 = stabilize_prefix([s0, big_a, s2, {"role": "user", "content": "u3"}], session_key=key)
+        self.assertIsNone(meta3)
+        self.assertEqual(out3[1], big_a)
+
+        # Turn 4 (big_c): 第 3 种变体出现 -> 确认击穿多 Slot，立刻开启尾移保护长对话前缀
+        out4, meta4 = stabilize_prefix([s0, big_c, s2, {"role": "user", "content": "u4"}], session_key=key)
+        self.assertIsNotNone(meta4)
+        self.assertEqual(meta4["relocated"], 1)
+        self.assertEqual(meta4["volatile_variants"], 3)
+        self.assertEqual(out4[:2], [s0, s2])
+        self.assertEqual(out4[-1], big_c)
+
+        # 显式设 max_relocate_chars=0（单 Slot 部署）时，2 种超大世界书也会立即尾移
+        clear_context_caches()
+        stabilize_prefix([s0, big_a, s2, {"role": "user", "content": "u1"}], session_key=key, max_relocate_chars=0)
+        out_single, meta_single = stabilize_prefix(
+            [s0, big_b, s2, {"role": "user", "content": "u2"}], session_key=key, max_relocate_chars=0
+        )
+        self.assertIsNotNone(meta_single)
+        self.assertEqual(out_single[-1], big_b)
+
 
 class ActionSkeletonAntiClicheTest(unittest.TestCase):
     def test_detect_cliche_groove_catches_prop_swapped_stage_actions(self):

@@ -88,6 +88,7 @@ class Config:
     time_inject: bool
     inject_position: str
     cache_stabilize_prefix: bool
+    cache_stabilize_max_relocate_chars: int
     context_max_history_chars: int
     context_keep_recent_turns: int
     context_summary_max_chars: int
@@ -213,6 +214,7 @@ class Config:
             "time_inject": self.time_inject,
             "inject_position": self.inject_position,
             "cache_stabilize_prefix": self.cache_stabilize_prefix,
+            "cache_stabilize_max_relocate_chars": self.cache_stabilize_max_relocate_chars,
             "context_max_history_chars": self.context_max_history_chars,
             "context_keep_recent_turns": self.context_keep_recent_turns,
             "context_summary_max_chars": self.context_summary_max_chars,
@@ -340,6 +342,8 @@ def load_config() -> Config:
         ),
         # KV-Cache 前缀稳定化：把跨轮变化的动态世界书/易变前缀 system 块移至尾部，并启用分段冻结摘要复用
         cache_stabilize_prefix=_bool(env.get("CACHE_STABILIZE_PREFIX"), True),
+        # 多 Slot 自适应尾移阈值（字符数，0=总是尾移；默认 800：2 种以内超大世界书留原位吃 Ollama 多 Slot，>=3 种或中小块立即尾移）
+        cache_stabilize_max_relocate_chars=max(0, _num(env.get("CACHE_STABILIZE_MAX_RELOCATE_CHARS"), 800)),
         # 长对话滚动上下文压缩（0=关闭；>0 时将超过该字数的较早对话压成紧凑「前情提要」）
         context_max_history_chars=max(0, _num(env.get("CONTEXT_MAX_HISTORY_CHARS"), 0)),
         context_keep_recent_turns=max(1, _num(env.get("CONTEXT_KEEP_RECENT_TURNS"), 6)),

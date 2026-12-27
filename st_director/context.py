@@ -31,6 +31,8 @@ SUMMARY_HEADER = "【前情提要】以下是本场较早对话的压缩摘要�
 
 _MAX_CACHE_SESSIONS = 64
 _PROMOTE_STABLE_STREAK = 3
+DEFAULT_MAX_RELOCATE_CHARS = 800
+DEFAULT_MULTISLOT_THRESHOLD = 2
 _CACHE_LOCK = threading.Lock()
 
 
@@ -109,12 +111,18 @@ def stabilize_prefix(
     *,
     session_key: str,
     inject_position: str = "tail_system",
+    max_relocate_chars: int = DEFAULT_MAX_RELOCATE_CHARS,
+    multislot_threshold: int = DEFAULT_MULTISLOT_THRESHOLD,
 ) -> tuple[list, dict | None]:
     """跨轮追踪头部 system 消息稳定性，将抖动块（如 SillyTavern 动态世界书）移至尾部以保护 KV-Cache。
 
     - 不原地修改入参；未发生重排时返回 `(messages, None)`。
     - `inject_position == "merge_first_system"` 时自动跳过，避免破坏只认首位 system 的上游模板。
     - 仅根据跨轮真实观察判定易变块，不硬编码特定客户端文案；角色卡被永久修改连续 3 轮后自动重新晋升为稳定前缀。
+    - **多 Slot 感知自适应门控**：当本轮待尾移块超过 `max_relocate_chars`（默认 800 字，设 0 表示不限制）
+      且累计观测到的易变变体不超过 `multislot_threshold`（默认 2 种）时，保留原位以利用 Ollama 并行
+      KV-Cache Slot 分别缓存，避免每轮在尾部重算超大世界书；一旦变体数超过槽位数（确认击穿多 Slot）
+      或易变块较小，则立即尾移保护长对话前缀。
     """
     if (
         not session_key
@@ -192,7 +200,19 @@ def stabilize_prefix(
             state.streaks = {h: 1 for h in cur_set}
             return messages, None
 
+        volatile_variant_count = len(state.volatile_hashes)
+
     if not relocated:
+        return messages, None
+
+    relocated_chars = sum(len(content_to_text(m.get("content"))) for m in relocated if isinstance(m, dict))
+    # 多 Slot 感知自适应门控：仅 2 种以内超大易变块交替时，原位可命中 Ollama 并行 Slot；
+    # 尾移反倒每轮要在尾部重算大段世界书，故暂缓尾移直到变体数超出 Slot 上限。
+    if (
+        max_relocate_chars > 0
+        and relocated_chars > max_relocate_chars
+        and volatile_variant_count <= max(0, int(multislot_threshold))
+    ):
         return messages, None
 
     if inject_position == "before_last_user":
@@ -209,11 +229,11 @@ def stabilize_prefix(
     else:
         new_messages = [*kept_prefix, *rest, *relocated]
 
-    relocated_chars = sum(len(content_to_text(m.get("content"))) for m in relocated if isinstance(m, dict))
     meta = {
         "relocated": len(relocated),
         "kept_prefix": len(kept_prefix),
         "relocated_chars": relocated_chars,
+        "volatile_variants": volatile_variant_count,
     }
     return new_messages, meta
 
