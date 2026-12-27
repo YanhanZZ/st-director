@@ -442,6 +442,7 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                 body["messages"],
                 session_key=cache_session_key,
                 inject_position=getattr(config, "inject_position", "tail_system"),
+                max_relocate_chars=int(getattr(config, "cache_stabilize_max_relocate_chars", 800)),
             )
             if prefix_meta is not None:
                 body = {**body, "messages": stabilized_msgs}
