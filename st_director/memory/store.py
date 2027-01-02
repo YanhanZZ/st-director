@@ -1296,15 +1296,81 @@ class MemoryStore:
         self.conn.commit()
         return cursor.rowcount > 0
 
-    def close_open_loop(self, loop_id: int, status: str = "done", note: str = "") -> bool:
+    def close_open_loop(
+        self,
+        loop_id: int,
+        status: str = "done",
+        note: str = "",
+        *,
+        cascade_episodes: bool = True,
+    ) -> bool:
         if status not in ("done", "dropped"):
             return False
+        loop_row = self.conn.execute(
+            "SELECT id, intent, scope, turn_id, turn_ts FROM open_loops WHERE id=? AND status='open'",
+            (loop_id,),
+        ).fetchone()
+        if loop_row is None:
+            return False
+        closed_ts = now_iso()
         cursor = self.conn.execute(
             "UPDATE open_loops SET status=?, closed_at=?, note=? WHERE id=? AND status='open'",
-            (status, now_iso(), note or None, loop_id),
+            (status, closed_ts, note or None, loop_id),
         )
+        if cursor.rowcount and cascade_episodes:
+            self._cascade_archive_episodes_for_loop(
+                loop_id=int(loop_row["id"]),
+                intent=str(loop_row["intent"] or ""),
+                scope=normalize_scope(loop_row["scope"]),
+                loop_turn_id=str(loop_row["turn_id"] or ""),
+                closed_ts=closed_ts,
+                status=status,
+            )
         self.conn.commit()
         return cursor.rowcount > 0
+
+    def _cascade_archive_episodes_for_loop(
+        self,
+        *,
+        loop_id: int,
+        intent: str,
+        scope: str,
+        loop_turn_id: str,
+        closed_ts: str,
+        status: str,
+    ) -> int:
+        """待办闭合时，联动归档同 scope 下指向该待办的未完成/进行态事件卡片（可逆，不删已完成记录）。"""
+        from ..embedding import delete_vectors_for
+        from .extract import _extract_loop_core, _topic_matches, is_completed_text
+
+        core = _extract_loop_core(intent)
+        if len(core) < 2:
+            return 0
+        rows = self.conn.execute(
+            "SELECT id, turn_id, turn_ts, summary FROM episodes WHERE status='active' AND scope=?",
+            (scope,),
+        ).fetchall()
+        status_zh = "完成" if status == "done" else "取消"
+        ep_note = f"随待办 #{loop_id}（{intent}）{status_zh}自动归档"
+        archived = 0
+        for ep in rows:
+            summary = str(ep["summary"] or "")
+            if not summary or is_completed_text(summary):
+                continue
+            ep_ts = str(ep["turn_ts"] or "")
+            if closed_ts and ep_ts and ep_ts > closed_ts and str(ep["turn_id"] or "") != loop_turn_id:
+                continue
+            if not _topic_matches(summary, core):
+                continue
+            ep_id = int(ep["id"])
+            cur = self.conn.execute(
+                "UPDATE episodes SET status='archived', note=? WHERE id=? AND status='active'",
+                (ep_note, ep_id),
+            )
+            if cur.rowcount:
+                delete_vectors_for(self, "episode", ep_id)
+                archived += 1
+        return archived
 
     # ---------- 读取 ----------
 

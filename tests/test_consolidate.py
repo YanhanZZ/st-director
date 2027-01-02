@@ -585,6 +585,199 @@ class EpisodeDedupAndArchiveTest(unittest.TestCase):
         fact_pairs = find_duplicate_facts(self.store, threshold=0.65)
         self.assertEqual(fact_pairs, [])
 
+    def test_completed_episode_beats_in_progress_and_blocks_reverse_archive(self):
+        from st_director.memory.consolidate import find_duplicate_episodes
+
+        self.store.add_episodes(
+            "t1",
+            "2026-12-18T12:17:00Z",
+            [{"summary": "用户正在写周报", "actors": ["用户"], "valence": 0.6}],
+            scope="鼠宝",
+        )
+        self.store.add_episodes(
+            "t2",
+            "2026-12-18T12:18:00Z",
+            [{"summary": "用户正在写周报并完成", "actors": ["用户"], "valence": 0.0}],
+            scope="鼠宝",
+        )
+        eps = {ep["summary"]: ep["id"] for ep in self.store.list_episodes(scope="鼠宝")}
+        ep_doing = eps["用户正在写周报"]
+        ep_done = eps["用户正在写周报并完成"]
+
+        # 即便进行态情绪价更高，去重排序也必须保留已完成态、归档进行态
+        pairs = find_duplicate_episodes(self.store, threshold=0.75, max_day_gap=2, scope="鼠宝")
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0]["keep_id"], ep_done)
+        self.assertEqual(pairs[0]["drop_id"], ep_doing)
+
+        # LLM/ReAct 反向请求「保留进行态、归档完成态」必须被工具护栏硬拒绝
+        tk = ConsolidationToolkit(self.store, dry_run=False, scope="鼠宝")
+        obs, mutated = tk.execute(
+            "archive_duplicate_episode",
+            {"keep_id": ep_doing, "drop_id": ep_done, "reason": "重复事件"},
+        )
+        self.assertFalse(obs["ok"])
+        self.assertFalse(mutated)
+        self.assertIn("拒绝", obs["error"])
+
+    def test_close_open_loop_cascades_archive_of_unfinished_episodes_only(self):
+        self.store.add_open_loops(
+            "t1",
+            "2026-12-18T12:00:00Z",
+            [{"subject": "用户", "intent": "写周报", "due": None}],
+            scope="鼠宝",
+        )
+        self.store.add_episodes(
+            "t1",
+            "2026-12-18T12:00:00Z",
+            [{"summary": "用户说今晚八点半要写完周报", "actors": ["用户"], "valence": 0.6}],
+            scope="鼠宝",
+        )
+        self.store.add_episodes(
+            "t2",
+            "2026-12-18T12:17:00Z",
+            [
+                {"summary": "用户正在写周报", "actors": ["用户"], "valence": 0.6},
+                {"summary": "用户正在写周报并完成", "actors": ["用户"], "valence": 0.0},
+                {"summary": "用户刚吃完晚饭，好饱哦", "actors": ["用户"], "valence": 0.5},
+            ],
+            scope="鼠宝",
+        )
+        loop_id = self.store.list_open_loops("open", scope="鼠宝")[0]["id"]
+        self.assertTrue(self.store.close_open_loop(loop_id, "done", "已完成"))
+
+        active_summaries = {ep["summary"] for ep in self.store.list_episodes(scope="鼠宝")}
+        self.assertNotIn("用户说今晚八点半要写完周报", active_summaries)
+        self.assertNotIn("用户正在写周报", active_summaries)
+        # 已完成记录与无关事件必须保留
+        self.assertIn("用户正在写周报并完成", active_summaries)
+        self.assertIn("用户刚吃完晚饭，好饱哦", active_summaries)
+
+    def test_rule_consolidate_cleans_legacy_closed_loop_episodes_and_dateless_stale_loop(self):
+        self.store.add_open_loops(
+            "t1",
+            "2026-12-18T12:00:00Z",
+            [
+                {"subject": "用户", "intent": "写周报", "due": None},
+                {"subject": "用户", "intent": "买圣诞树", "due": None},
+            ],
+            scope="鼠宝",
+        )
+        self.store.add_episodes(
+            "t1",
+            "2026-12-18T12:00:00Z",
+            [{"summary": "用户说今晚八点半要写完周报", "actors": ["用户"], "valence": 0.6}],
+            scope="鼠宝",
+        )
+        self.store.add_episodes(
+            "t2",
+            "2026-12-18T12:17:00Z",
+            [{"summary": "用户正在写周报", "actors": ["用户"], "valence": 0.6}],
+            scope="鼠宝",
+        )
+        loops = {l["intent"]: l["id"] for l in self.store.list_open_loops("open", scope="鼠宝")}
+        # 模拟旧版只关闭了待办、未联动归档遗留事件
+        self.assertTrue(
+            self.store.close_open_loop(loops["写周报"], "done", "旧版关闭", cascade_episodes=False)
+        )
+        self.assertEqual(len(self.store.list_episodes(scope="鼠宝")), 2)
+
+        # 无截止日期且超 14 天的待办应被 find_stale_loops 识别
+        stale = find_stale_loops(self.store, today=date(2027, 1, 2), stale_days=14, scope="鼠宝")
+        self.assertEqual([s["intent"] for s in stale], ["买圣诞树"])
+
+        report = run_consolidate(
+            self.store,
+            mode="rule",
+            dry_run=False,
+            scope="鼠宝",
+            today=date(2027, 1, 2),
+            stale_days=14,
+            auto_drop_overdue=True,
+        )
+        self.assertEqual(self.store.list_open_loops("open", scope="鼠宝"), [])
+        self.assertEqual(self.store.list_episodes(scope="鼠宝"), [])
+        self.assertGreaterEqual(len(report.actions), 3)
+
+    def test_select_filters_stale_open_loops_and_director_skips_stale_compiled_card(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+
+        from st_director import director
+        from st_director.memory.retrieve import select
+        from st_director.memory.sleeptime import CARD_HEADER, run_sleeptime_cycle
+
+        self.store.add_open_loops(
+            "t1",
+            "2026-12-10T10:00:00Z",
+            [
+                {"subject": "用户", "intent": "超期叫起床", "due": "2026-12-15"},
+                {"subject": "用户", "intent": "陈旧无期限周报", "due": None},
+            ],
+            scope="鼠宝",
+        )
+        self.store.add_open_loops(
+            "t2",
+            "2027-01-01T10:00:00Z",
+            [{"subject": "用户", "intent": "后天看电影", "due": "2027-01-04"}],
+            scope="鼠宝",
+        )
+        now = datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc)
+        sel_filtered = select(
+            self.store, "你好", now=now, open_loops=5, open_loop_max_stale_days=14, scope="鼠宝"
+        )
+        self.assertEqual([p.text for p in sel_filtered.open_loops], ["后天看电影"])
+
+        sel_unfiltered = select(
+            self.store, "你好", now=now, open_loops=5, open_loop_max_stale_days=0, scope="鼠宝"
+        )
+        self.assertEqual(len(sel_unfiltered.open_loops), 3)
+
+        # 预编译记忆卡后关闭待办 -> 下一轮 director.before_request 应立刻识别卡片过期并跳过，不再注入已闭合待办
+        cfg = SimpleNamespace(
+            memory_db=Path(self.tmp.name) / "memory.sqlite3",
+            memory_inject=True,
+            memory_core_facts=3,
+            memory_top_k=5,
+            memory_open_loops=5,
+            memory_open_loop_max_stale_days=14,
+            memory_half_life_days=30.0,
+            memory_min_score=0.15,
+            memory_weights=(0.5, 0.3, 0.2),
+            memory_profile_predicates="职业,城市",
+            memory_profile_facts=5,
+            memory_inject_max_chars=600,
+            memory_scope_strict=True,
+            sleeptime_enabled=True,
+            sleeptime_use_llm=False,
+            sleeptime_card_inject=True,
+            sleeptime_card_max_chars=320,
+            embedding_enabled=False,
+            intent_enabled=False,
+            tool_routing_enabled=False,
+            time_inject=False,
+            director_anticliche_enabled=False,
+        )
+        run_sleeptime_cycle(cfg, self.store, scope="鼠宝")
+        self.assertIn("后天看电影", self.store.get_compiled_card("鼠宝")["card_text"])
+
+        fresh_loop_id = next(
+            l["id"] for l in self.store.list_open_loops("open", scope="鼠宝") if l["intent"] == "后天看电影"
+        )
+        self.store.close_open_loop(fresh_loop_id, "done", "看完了")
+
+        body = {
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "角色卡"},
+                {"role": "user", "content": "晚上好"},
+            ],
+        }
+        res = director.before_request(body=body, turn_id="t-next", config=cfg, scope="鼠宝")
+        injected = "\n".join(str(m.get("content", "")) for m in res["body"]["messages"])
+        self.assertNotIn(CARD_HEADER, injected)
+        self.assertNotIn("后天看电影", injected)
+
 
 if __name__ == "__main__":
     unittest.main()

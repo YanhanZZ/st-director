@@ -18,7 +18,15 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 
 from ..upstream import open_structured_upstream, open_upstream, resolve_model
-from .extract import _extract_json_object, _is_ai_identity, clip, detect_closed_loops
+from .extract import (
+    _extract_json_object,
+    _extract_loop_core,
+    _is_ai_identity,
+    _topic_matches,
+    clip,
+    detect_closed_loops,
+    is_completed_text,
+)
 from .guards import (
     META_QUESTION_PREDICATES,
     OPEN_LOOP_QUESTION_MARKERS,
@@ -353,7 +361,9 @@ def find_duplicate_episodes(
     def _rank_key(ep: dict) -> tuple:
         val = abs(float(ep.get("valence") or 0.0))
         summary = str(ep.get("summary") or "")
-        return (1 if val > 1e-6 else 0, round(val, 3), len(summary), int(ep["id"]))
+        # 已完成/已取消的状态总结永远优先于进行态/计划态，避免把「写完」归档进「正在写」
+        completed = 1 if is_completed_text(summary) else 0
+        return (completed, 1 if val > 1e-6 else 0, round(val, 3), len(summary), int(ep["id"]))
 
     ordered = sorted(episodes, key=_rank_key, reverse=True)
     dropped: set[int] = set()
@@ -467,7 +477,7 @@ def find_stale_loops(
             findings.append(ep_match)
             continue
 
-        # 2) 检查 due 是否已超期 >= stale_days 天
+        # 2) 检查 due 是否已超期 >= stale_days 天；无 due 但长期未闭合也按 turn_ts 兜底判定
         due_date = _parse_date(loop.get("due"))
         if due_date is not None:
             overdue_days = (ref_day - due_date).days
@@ -483,6 +493,22 @@ def find_stale_loops(
                         "detail": f"截止日期 {loop.get('due')} 已超期 {overdue_days} 天",
                     }
                 )
+        else:
+            created_date = _parse_date(loop.get("turn_ts") or loop.get("created_at"))
+            if created_date is not None:
+                age_days = (ref_day - created_date).days
+                if age_days >= stale_days:
+                    findings.append(
+                        {
+                            "loop_id": loop_id,
+                            "intent": loop.get("intent"),
+                            "due": None,
+                            "reason_kind": "overdue",
+                            "overdue_days": age_days,
+                            "suggested_status": "dropped",
+                            "detail": f"无截止日期且已创建 {age_days} 天未闭合",
+                        }
+                    )
     return findings
 
 
@@ -557,7 +583,9 @@ def find_noise_entries(
                 break
 
     noise_episodes: list[dict] = []
-    for row in store.list_episodes(limit=500, scope=scope):
+    seen_ep_ids: set[int] = set()
+    active_episodes = store.list_episodes(limit=500, scope=scope)
+    for row in active_episodes:
         summary = str(row.get("summary") or "").strip()
         reason = ""
         if _EPISODE_UTILITY_RE.match(summary):
@@ -565,13 +593,57 @@ def find_noise_entries(
         elif _EPISODE_QUESTION_SPEECH_ACT_RE.match(summary):
             reason = "纯提问言语行为"
         if reason:
+            eid = int(row["id"])
+            seen_ep_ids.add(eid)
             noise_episodes.append(
                 {
-                    "id": int(row["id"]),
+                    "id": eid,
                     "summary": summary,
                     "reason": reason,
                 }
             )
+            if len(noise_episodes) >= limit:
+                break
+
+    # 扫描已闭合待办（done / dropped）遗留的未完成/进行态事件卡片，防止已完成事项继续被事件召回反复提起
+    if len(noise_episodes) < limit:
+        closed_loops = [
+            *store.list_open_loops("done", limit=100, scope=scope),
+            *store.list_open_loops("dropped", limit=100, scope=scope),
+        ]
+        for loop in closed_loops:
+            intent = str(loop.get("intent") or "").strip()
+            core = _extract_loop_core(intent)
+            if len(core) < 2:
+                continue
+            loop_scope = str(loop.get("scope") or "default")
+            loop_turn = str(loop.get("turn_id") or "")
+            closed_ts = str(loop.get("closed_at") or "")
+            status_zh = "完成" if loop.get("status") == "done" else "取消"
+            for row in active_episodes:
+                eid = int(row["id"])
+                if eid in seen_ep_ids:
+                    continue
+                if str(row.get("scope") or "default") != loop_scope:
+                    continue
+                summary = str(row.get("summary") or "").strip()
+                if not summary or is_completed_text(summary):
+                    continue
+                ep_ts = str(row.get("turn_ts") or "")
+                if closed_ts and ep_ts and ep_ts > closed_ts and str(row.get("turn_id") or "") != loop_turn:
+                    continue
+                if not _topic_matches(summary, core):
+                    continue
+                seen_ep_ids.add(eid)
+                noise_episodes.append(
+                    {
+                        "id": eid,
+                        "summary": summary,
+                        "reason": f"关联待办 #{int(loop['id'])}（{intent}）已{status_zh}，归档过时进行态事件",
+                    }
+                )
+                if len(noise_episodes) >= limit:
+                    break
             if len(noise_episodes) >= limit:
                 break
 
@@ -916,6 +988,14 @@ class ConsolidationToolkit:
             return {"ok": False, "error": f"待归档事件 #{drop_id} 不存在或非活跃"}, False
         if str(keep["scope"] or "default") != str(drop["scope"] or "default"):
             return {"ok": False, "error": "不能跨角色 scope 归档事件"}, False
+        if is_completed_text(drop["summary"]) and not is_completed_text(keep["summary"]):
+            return {
+                "ok": False,
+                "error": (
+                    f"拒绝将已完成/取消的事件 #{drop_id}「{drop['summary']}」归档至未完成事件 "
+                    f"#{keep_id}「{keep['summary']}」，请反向保留已完成事件"
+                ),
+            }, False
 
         reason = clip(normalize(params.get("reason")) or "重复事件", 120)
         note = f"由整理代理归档至 #{keep_id}：{reason}"

@@ -115,6 +115,7 @@ class Config:
     memory_profile_facts: int
     memory_top_k: int
     memory_open_loops: int
+    memory_open_loop_max_stale_days: int
     memory_half_life_days: float
     memory_min_score: float
     memory_weights: tuple[float, float, float]
@@ -241,6 +242,7 @@ class Config:
             "memory_profile_facts": self.memory_profile_facts,
             "memory_top_k": self.memory_top_k,
             "memory_open_loops": self.memory_open_loops,
+            "memory_open_loop_max_stale_days": self.memory_open_loop_max_stale_days,
             "memory_adaptive_rag": self.memory_adaptive_rag,
             "memory_contextual_query": self.memory_contextual_query,
             "memory_graph_expand": self.memory_graph_expand,
@@ -378,6 +380,8 @@ def load_config() -> Config:
         memory_profile_facts=_num(env.get("MEMORY_PROFILE_FACTS"), 5),
         memory_top_k=_num(env.get("MEMORY_TOP_K"), 5),
         memory_open_loops=_num(env.get("MEMORY_OPEN_LOOPS"), 5),
+        # 超过该天数的超期/无期限陈旧待办不再在每轮硬注入【还没完成的事】（0 表示关闭）
+        memory_open_loop_max_stale_days=max(0, _num(env.get("MEMORY_OPEN_LOOP_MAX_STALE_DAYS"), 14)),
         memory_half_life_days=_num(env.get("MEMORY_HALF_LIFE_DAYS"), 30.0),
         memory_min_score=_num(env.get("MEMORY_MIN_SCORE"), 0.35),
         memory_weights=_parse_weights(env.get("MEMORY_WEIGHTS"), (0.7, 0.2, 0.1)),

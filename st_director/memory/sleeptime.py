@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 
 from ..upstream import open_structured_upstream, open_upstream, resolve_model
 from .consolidate import run_consolidate
 from .extract import clip
+from .retrieve import is_stale_open_loop
 from .store import DEFAULT_SCOPE, MemoryStore, normalize, normalize_scope
 
 CARD_HEADER = (
@@ -58,12 +60,19 @@ def compile_card_rule(
     strict_scope: bool = False,
     profile_predicates: tuple[str, ...] = _DEFAULT_PROFILE_PREDS,
     max_chars: int = 320,
+    max_loop_stale_days: int = 0,
+    today: date | None = None,
 ) -> tuple[str, dict]:
     """零模型确定性编译核心记忆简报，返回 `(card_text, counts)`。"""
     query_scope = scope if scope and scope != "*" else ""
     facts = store.list_facts(limit=120, include_retracted=False, scope=query_scope, strict_scope=strict_scope)
     episodes = store.list_episodes(limit=40, scope=query_scope)
-    loops = store.list_open_loops("open", limit=10, scope=query_scope)
+    raw_loops = store.list_open_loops("open", limit=20 if max_loop_stale_days > 0 else 10, scope=query_scope)
+    if max_loop_stale_days > 0:
+        ref_day = today or date.today()
+        loops = [l for l in raw_loops if not is_stale_open_loop(l, ref_day, max_loop_stale_days)][:10]
+    else:
+        loops = raw_loops[:10]
     superseded = store.list_superseded_facts(limit=10, scope=query_scope, strict_scope=strict_scope)
     rel = store.get_relationship(scope=query_scope or DEFAULT_SCOPE)
 
@@ -201,6 +210,7 @@ def compile_card_llm(
     strict_scope: bool = False,
     profile_predicates: tuple[str, ...] = _DEFAULT_PROFILE_PREDS,
     max_chars: int = 320,
+    max_loop_stale_days: int = 0,
     llm=None,
 ) -> tuple[str, dict, str]:
     """用本地小模型把结构化记忆素材凝练成自然简报；失败或输出不合格时自动回退 rule 模式。"""
@@ -210,6 +220,7 @@ def compile_card_llm(
         strict_scope=strict_scope,
         profile_predicates=profile_predicates,
         max_chars=max(max_chars, 500),
+        max_loop_stale_days=max_loop_stale_days,
     )
     if not rule_text:
         return "", counts, "empty"
@@ -266,6 +277,7 @@ def run_sleeptime_cycle(
     want_llm = bool(getattr(config, "sleeptime_use_llm", False)) if use_llm is None else bool(use_llm)
     strict_scope = bool(getattr(config, "memory_scope_strict", False))
     card_budget = int(max_chars or getattr(config, "sleeptime_card_max_chars", 320) or 320)
+    max_loop_stale_days = int(getattr(config, "memory_open_loop_max_stale_days", 0) or 0)
     raw_preds = getattr(config, "memory_profile_predicates", "") or ""
     profile_preds = tuple(k.strip() for k in raw_preds.split(",") if k.strip()) or _DEFAULT_PROFILE_PREDS
 
@@ -322,6 +334,7 @@ def run_sleeptime_cycle(
                 strict_scope=strict_scope,
                 profile_predicates=profile_preds,
                 max_chars=card_budget,
+                max_loop_stale_days=max_loop_stale_days,
                 llm=llm,
             )
         else:
@@ -331,6 +344,7 @@ def run_sleeptime_cycle(
                 strict_scope=strict_scope,
                 profile_predicates=profile_preds,
                 max_chars=card_budget,
+                max_loop_stale_days=max_loop_stale_days,
             )
             mode_used = "rule" if card_text else "empty"
 

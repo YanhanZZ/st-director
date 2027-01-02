@@ -562,17 +562,17 @@ _DROPPED_NEGATION_RE = re.compile(
     r"(?:没取消|没有取消|不会取消|别取消|没放弃|没有放弃|不会放弃|别放弃|没推掉|没黄)"
 )
 _DROPPED_MARKERS = (
-    "取消了", "被取消", "临时取消", "不去了", "不办了", "不考了", "不面了",
+    "取消了", "被取消", "临时取消", "已取消", "不去了", "不办了", "不考了", "不面了",
     "不做了", "不交了", "放弃了", "黄了", "泡汤了", "推掉了", "没去成",
     "鸽了", "作废了", "告吹了", "算了不去", "不打算去",
     "cancelled", "canceled", "dropped",
 )
 _DONE_MARKERS = (
-    "办完了", "办好了", "办妥了", "搞定了", "做完了", "写完了", "交完了",
-    "交上去了", "已经交了", "终于交了", "结束了", "考完了", "考过了",
-    "面完了", "面试完了", "面过了", "看完了", "体检完了", "通过了",
+    "办完了", "办好了", "办妥了", "已办完", "搞定了", "已搞定", "做完了", "已做完",
+    "写完了", "已写完", "交完了", "交上去了", "已经交了", "终于交了", "结束了", "已结束",
+    "考完了", "考过了", "面完了", "面试完了", "面过了", "看完了", "体检完了", "通过了",
     "顺利通过", "顺利结束", "顺利完成", "顺利过了", "终于过了", "已经过了",
-    "完成了", "已经完成", "做成了", "拿到了", "成功了", "去过了",
+    "完成了", "已经完成", "已完成", "并完成", "做成了", "拿到了", "成功了", "去过了",
     "告一段落", "尘埃落定", "解决了", "处理完了", "买到了", "买好了",
     "订好了", "约好了", "出差回来", "旅游回来", "旅行回来", "面试回来",
     "体检回来", "复查回来", "finished", "completed", "passed",
@@ -658,6 +658,18 @@ def _sentence_closure_signal(sentence: str) -> tuple[str, str] | None:
     if done_hit is not None:
         return ("done", done_hit)
     return None
+
+
+def is_completed_text(text: str | None) -> bool:
+    """判断一段事件摘要或发言是否明确表达了某事已完成/已取消。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    for sentence in _SENTENCE_SPLIT_RE.split(raw):
+        s = sentence.strip()
+        if s and _sentence_closure_signal(s) is not None:
+            return True
+    return False
 
 
 def detect_closed_loops(user_text: str, open_loops: list[dict]) -> list[tuple[int, str, str]]:
