@@ -544,18 +544,30 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                 relationship_text = ""
                 compiled_card = None
                 card_text = ""
+                card_stale = False
                 use_compiled_card = bool(getattr(config, "sleeptime_card_inject", False))
                 strict_scope = bool(getattr(config, "memory_scope_strict", False))
                 with MemoryStore(config.memory_db) as store:
                     if use_compiled_card:
                         from .memory.sleeptime import render_compiled_card
 
+                        card_scope_used = scope_val
                         compiled_card = store.get_compiled_card(scope_val)
                         if compiled_card is None and scope_val != "default" and not strict_scope:
                             compiled_card = store.get_compiled_card("default")
+                            card_scope_used = "default"
                         if compiled_card is not None:
-                            card_budget = int(getattr(config, "sleeptime_card_max_chars", 320) or 320)
-                            card_text = render_compiled_card(compiled_card, max_chars=card_budget + 120) or ""
+                            card_query_scope = "" if card_scope_used == "default" else card_scope_used
+                            live_fp = store.memory_fingerprint(
+                                scope=card_query_scope, strict_scope=strict_scope
+                            )
+                            if compiled_card.get("source_hash") and compiled_card.get("source_hash") != live_fp:
+                                # 记忆库已变动（如待办刚闭合或事件归档），跳过过期缓存卡，无缝退回实时检索
+                                card_stale = True
+                                compiled_card = None
+                            else:
+                                card_budget = int(getattr(config, "sleeptime_card_max_chars", 320) or 320)
+                                card_text = render_compiled_card(compiled_card, max_chars=card_budget + 120) or ""
 
                     # Adaptive RAG 命中纯寒暄时跳过查询向量计算，省去单卡 embedding 开销
                     vectors = {} if skip_heavy else vector_scores_for(store, query, config)
@@ -571,6 +583,9 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                         core_facts=eff_core_facts,
                         top_k=config.memory_top_k,
                         open_loops=config.memory_open_loops,
+                        open_loop_max_stale_days=int(
+                            getattr(config, "memory_open_loop_max_stale_days", 0) or 0
+                        ),
                         half_life_days=config.memory_half_life_days,
                         min_score=config.memory_min_score,
                         weights=config.memory_weights,
@@ -626,6 +641,8 @@ def before_request(*, body: dict, turn_id: str, config=None, scope: str = "") ->
                             "mode": compiled_card.get("mode"),
                             "updated_at": compiled_card.get("updated_at"),
                         }
+                    elif card_stale:
+                        note["compiled_card_stale"] = True
                     if query != raw_query:
                         note["contextual_query_used"] = True
                     notes.append({"memory": note})

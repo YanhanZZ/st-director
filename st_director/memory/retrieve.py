@@ -19,7 +19,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from .store import MemoryStore
 
@@ -411,6 +411,31 @@ def normalize_vector_score(cosine: float) -> float:
     return VECTOR_TARGET * (cosine - VECTOR_FLOOR) / span
 
 
+def _parse_iso_date(value: str | None) -> date | None:
+    if not value:
+        return None
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", str(value).strip())
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def is_stale_open_loop(row: dict, ref_day: date, max_stale_days: int) -> bool:
+    """判断一条未闭合待办是否已超期/陈旧过久，避免反复在每轮对话里硬塞过时事项。"""
+    if max_stale_days <= 0:
+        return False
+    due_date = _parse_iso_date(row.get("due"))
+    if due_date is not None:
+        return (ref_day - due_date).days >= max_stale_days
+    created_date = _parse_iso_date(row.get("turn_ts") or row.get("created_at"))
+    if created_date is not None:
+        return (ref_day - created_date).days >= max_stale_days
+    return False
+
+
 def select(
     store: MemoryStore,
     query: str,
@@ -419,6 +444,7 @@ def select(
     core_facts: int = 3,
     top_k: int = 5,
     open_loops: int = 3,
+    open_loop_max_stale_days: int = 0,
     half_life_days: float = 30.0,
     min_score: float = 0.15,
     weights: tuple[float, float, float] = (0.5, 0.3, 0.2),
@@ -479,7 +505,20 @@ def select(
     w_rel, w_rec, w_sal = weights
     selection = Selection()
 
-    loops = store.list_open_loops("open", limit=open_loops, scope=scope)
+    if open_loops > 0:
+        fetch_limit = max(open_loops * 3, 20) if open_loop_max_stale_days > 0 else open_loops
+        raw_loops = store.list_open_loops("open", limit=fetch_limit, scope=scope)
+        if open_loop_max_stale_days > 0:
+            ref_day = now.date()
+            loops = [
+                row
+                for row in raw_loops
+                if not is_stale_open_loop(row, ref_day, open_loop_max_stale_days)
+            ][:open_loops]
+        else:
+            loops = raw_loops[:open_loops]
+    else:
+        loops = []
     selection.open_loops = [
         Pick("open_loop", row["id"], row["intent"], 1.0, row["turn_ts"], {"boost": "open_loop"}, row["due"])
         for row in loops
